@@ -7293,12 +7293,14 @@ fn snapshot(app: &App) -> Result<Snapshot, CoreError> {
             );
             (server, availability)
         });
-        let managed_mods = app.managed_mods(record.id).map_or(0, |mods| mods.len());
+        let mods = app
+            .host_mod_count(InstalledHost::Instance(record.id))
+            .unwrap_or(0);
         let launch_state = app.launch_state(record.id)?;
         let mut presentation = InstancePresentation::from_record(
             record,
             linked.len(),
-            managed_mods,
+            mods,
             launch_state.as_ref(),
             connections,
         );

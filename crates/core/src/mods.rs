@@ -1770,6 +1770,24 @@ impl App {
             .collect())
     }
 
+    /// How many mods one host has, counting what its recipe records and every
+    /// jar in `mods/`, enabled or not: the number the mod list shows.
+    ///
+    /// A directory read and the recipe only, so it is cheap enough for a list of
+    /// hosts; nothing is hashed and no catalog is asked.
+    pub fn host_mod_count(&self, host: InstalledHost) -> CoreResult<usize> {
+        let layout = self.host_layout(host)?;
+        let recorded: Vec<ManagedModEntry> = layout
+            .recipe
+            .as_ref()
+            .map(|recipe| recipe.recorded_mods_for(host.side()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|recorded| ManagedModEntry::from_recorded(recorded, &layout.game_dir))
+            .collect();
+        Ok(recorded.len() + hand_placed_mods(&layout.game_dir, &recorded).len())
+    }
+
     /// Every mod one host has, from durable state alone.
     pub fn host_mod_snapshot(&self, host: InstalledHost) -> CoreResult<ManagedModSnapshot> {
         let layout = self.host_layout(host)?;
@@ -5375,6 +5393,39 @@ mod tests {
             app.managed_mods(record.id).expect("mods"),
             Vec::new(),
             "a preference is not desired state, so nothing was added to the instance"
+        );
+    }
+
+    #[test]
+    fn the_mod_count_matches_the_list_for_hand_placed_enabled_and_disabled_jars() {
+        let root = tempfile::tempdir().expect("temp");
+        let app = app_rooted_at(root.path());
+        let record = app
+            .create_client_for_test(ephervex_storage::NewClient::new(
+                "Count repro",
+                "1.21.1",
+                ephervex_model::LoaderSelection::exact(
+                    ephervex_model::LoaderKind::NeoForge,
+                    "21.1.250",
+                ),
+            ))
+            .expect("create");
+        let host = InstalledHost::Instance(record.id);
+        assert_eq!(app.host_mod_count(host).expect("count"), 0);
+
+        let mods = ephervex_storage::metadata::client_game_dir(&record.root).join("mods");
+        std::fs::create_dir_all(&mods).expect("mods dir");
+        std::fs::write(mods.join("one.jar"), b"jar").expect("jar");
+        std::fs::write(mods.join("two.jar"), b"jar").expect("jar");
+        std::fs::write(mods.join("three.jar.disabled"), b"jar").expect("jar");
+        std::fs::write(mods.join("readme.txt"), b"text").expect("not a mod");
+
+        let listed = app.host_mod_snapshot(host).expect("snapshot").mods.len();
+        assert_eq!(listed, 3);
+        assert_eq!(
+            app.host_mod_count(host).expect("count"),
+            listed,
+            "the header counts the mods the list shows"
         );
     }
 

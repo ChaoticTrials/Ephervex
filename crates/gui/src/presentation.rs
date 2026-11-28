@@ -245,7 +245,7 @@ pub struct InstancePresentation {
     pub stoppable_linked_servers: usize,
     /// How many linked servers may be running where Ephervex cannot stop them.
     pub unstoppable_linked_servers: usize,
-    pub managed_mods: usize,
+    pub mods: usize,
     /// Whether a recorded reason keeps the instance from launching.
     pub needs_attention: bool,
     /// Each recorded reason that keeps the instance from launching, in the
@@ -324,7 +324,7 @@ impl InstancePresentation {
     pub fn from_record(
         record: &ClientRecord,
         linked_servers: usize,
-        managed_mods: usize,
+        mods: usize,
         launch_state: Option<&ephervex_core::LaunchState>,
         connections: impl IntoIterator<
             Item = (ServerRecord, Result<LaunchAndConnectAvailability, String>),
@@ -362,7 +362,7 @@ impl InstancePresentation {
             linked_servers,
             stoppable_linked_servers: 0,
             unstoppable_linked_servers: 0,
-            managed_mods,
+            mods,
             needs_attention: record.launch_blocked(),
             problems,
             warnings,
