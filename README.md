@@ -82,10 +82,11 @@ interface backed by the same GUI-independent application core.
 
 ### Packs and mods
 
-* Modrinth `.mrpack` and CurseForge modpack analysis and import, from a file,
-  an HTTPS address, or an `ephervex://` link with a per-host trust prompt, with
-  optional-file selection, layered overrides, secure extraction, verified
-  downloads, and retained source recipes;
+* Modrinth `.mrpack`, CurseForge modpack, and Prism or MultiMC instance export
+  analysis and import, from a file, an HTTPS address, or an `ephervex://` link
+  with a per-host trust prompt, with optional-file selection, layered
+  overrides, secure extraction, verified downloads, and retained source
+  recipes;
 * a Packs view and `ephervex packs` listing the resource packs, shader packs,
   and data packs an imported modpack placed, with the world that owns each data
   pack;
@@ -153,8 +154,11 @@ interface backed by the same GUI-independent application core.
 
 ## Modpacks and mods
 
-Ephervex imports Modrinth `.mrpack` files and CurseForge modpack exports into
-one provider-neutral recipe.
+Ephervex imports Modrinth `.mrpack` files, CurseForge modpack exports, and
+Prism or MultiMC instance exports into one provider-neutral recipe. An instance
+export ships its mods in its game directory, so importing one needs no
+provider; only its name and its Minecraft and Forge or NeoForge versions are
+read from the launcher's own files.
 
 Ephervex retains that recipe after import so later workflows, including
 linked-server reconstruction, do not depend on the original archive still being
@@ -267,8 +271,9 @@ shell configuration files or install completion scripts automatically.
   newer, and Vanilla, Forge, and NeoForge. Forge builds for Minecraft 1.12.2
   older than 14.23.5.2851 use an older installer format and are not supported.
 * Fabric, Quilt, snapshots, pre-releases, release candidates, Windows, and
-  macOS are outside the current supported scope. Prism and MultiMC exports are
-  recognized but refused.
+  macOS are outside the current supported scope. A Prism or MultiMC instance
+  that uses Fabric, Quilt, a library override, custom patch, or jar mod, or a
+  customized Minecraft, Forge, or NeoForge component is refused.
 
 ## Installing
 

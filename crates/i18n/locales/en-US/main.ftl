@@ -1238,7 +1238,7 @@ error-pack-archive-invalid = That file is not a readable archive.
 .action = A pack is a ZIP file. Check that { $path } downloaded completely.
 
 error-pack-format-unrecognized = Ephervex does not recognize that file as a modpack.
-.action = Choose a Modrinth `.mrpack` file, a CurseForge modpack export, or a crash report or `latest.log` with mod hashes.
+.action = Choose a Modrinth `.mrpack` file, a CurseForge modpack export, a Prism or MultiMC instance export, or a crash report or `latest.log` with mod hashes.
 
 error-pack-mod-list-hashes-missing = { $path } has no mod list with file hashes.
 .action = Ephervex rebuilds a pack from a crash report or `latest.log` only when its mod list records a SHA1 and Murmur2 hash for each mod, as LibX writes it.
@@ -1252,7 +1252,7 @@ error-pack-mod-list-loader-missing = { $path } does not say which Forge or NeoFo
 # A recognized but unsupported format is said out loud rather than reported as
 # a broken file.
 error-pack-format-unsupported = This build of Ephervex cannot import { $format } packs.
-.action = Use a Modrinth `.mrpack` file or a CurseForge modpack export, which this build supports.
+.action = Use a Modrinth `.mrpack` file, a CurseForge modpack export, or a Prism instance export, which this build supports.
 
 error-pack-manifest-missing = The pack is missing the file that describes it.
 .action = Ephervex expected { $entry } inside the archive.
@@ -1277,6 +1277,15 @@ error-pack-loader-unsupported = { $loader } is not a mod loader Ephervex support
 
 error-pack-loader-ambiguous = The pack declares two different mod loaders.
 .action = { $first } and { $second } cannot both apply. Ephervex will not pick one on the pack author's behalf.
+
+error-pack-component-unsupported = The instance selects { $component }, which Ephervex does not reproduce.
+.action = Ephervex imports the Minecraft version and the Forge or NeoForge build an instance pins. Library overrides, custom patches, and jar mods are not imported.
+
+error-pack-component-customized = The instance customizes { $component }.
+.action = Ephervex installs the version an instance pins and does not reproduce a customized version file. Revert the customization in the launcher the instance came from, then export it again.
+
+error-pack-component-duplicated = The instance lists { $component } more than once.
+.action = Ephervex cannot tell which version is meant. Remove the extra entry in the launcher the instance came from.
 
 error-pack-entry-unsafe = The pack contains a file path that would write outside the instance.
 .action = Ephervex refused the whole pack. Please report this to whoever produced it.

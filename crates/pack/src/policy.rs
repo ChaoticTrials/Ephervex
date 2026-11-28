@@ -56,14 +56,15 @@ impl PackPolicy {
 
     /// The policy for one recognized format.
     ///
-    /// Prism resolves to an empty allowlist: an unsupported format permits
-    /// nothing rather than inheriting another provider's policy.
+    /// A format that names no download address resolves to an empty allowlist:
+    /// it permits nothing rather than inheriting another provider's policy.
     #[must_use]
     pub fn for_format(format: PackFormat) -> Self {
         match format {
             PackFormat::ModrinthPack => Self::modrinth(),
             PackFormat::CurseForgePack => Self::curseforge(),
-            // A mod list names no address: its files come from the catalogs.
+            // An instance export ships its mods and a mod list names its files
+            // by hash, so neither names an address.
             PackFormat::PrismExport | PackFormat::LoggedModList => Self {
                 limits: ExtractionLimits::default(),
                 allowlist: DomainAllowlist::empty(),
@@ -91,7 +92,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unsupported_format_permits_no_download_hosts() {
+    fn a_format_that_names_no_address_permits_no_download_hosts() {
         let policy = PackPolicy::for_format(PackFormat::PrismExport);
         assert_eq!(policy.allowlist.hosts().len(), 0);
     }

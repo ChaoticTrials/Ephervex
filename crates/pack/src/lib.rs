@@ -20,9 +20,9 @@
 //! ([`import::parse_with`], which dispatches on [`detect::PackFormat`]).
 //! Everything downstream - [`recipe::PackRecipe`], [`install`], [`store`] - is
 //! provider-neutral because provider-specific formats are not the shape of the
-//! problem. [`modrinth`] and [`curseforge`] are the two arms of that dispatch,
-//! and adding the second changed neither the recipe, the installer, the
-//! retained-source layout, nor anything above this crate.
+//! problem. [`modrinth`], [`curseforge`], and [`prism`] are the arms of that
+//! dispatch, and adding a later one changed neither the recipe, the installer,
+//! the retained-source layout, nor anything above this crate.
 //!
 //! The two formats differ in one way the boundary had to absorb. A Modrinth
 //! index describes its own files completely; a CurseForge manifest names them
@@ -67,6 +67,7 @@ pub mod modrinth;
 pub mod mutate;
 pub mod path;
 pub mod policy;
+pub mod prism;
 pub mod recipe;
 pub mod server_pack;
 pub mod store;

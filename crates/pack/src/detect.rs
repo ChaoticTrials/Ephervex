@@ -8,10 +8,10 @@
 //! archive *contains*, so a `.mrpack` renamed to `.zip` and a CurseForge export
 //! renamed to `.mrpack` are both identified correctly.
 //!
-//! Other formats are still recognized here even though only Modrinth packs are
-//! supported. A precise unsupported-format error is more useful than "this is
-//! not a pack." Recognition does not make that format part of the supported
-//! import scope, and the recognizer remains provider-independent plumbing.
+//! A format is recognized here whether or not this build can import it. A
+//! precise unsupported-format error is more useful than "this is not a pack."
+//! Recognition does not make a format part of the supported import scope, and
+//! the recognizer remains provider-independent plumbing.
 
 use std::fmt;
 use std::path::Path;
@@ -69,7 +69,7 @@ impl PackFormat {
     pub const fn is_implemented(self) -> bool {
         matches!(
             self,
-            Self::ModrinthPack | Self::CurseForgePack | Self::LoggedModList
+            Self::ModrinthPack | Self::CurseForgePack | Self::PrismExport | Self::LoggedModList
         )
     }
 
@@ -104,6 +104,9 @@ pub const MODRINTH_INDEX: &str = "modrinth.index.json";
 pub const CURSEFORGE_MANIFEST: &str = "manifest.json";
 /// `mmc-pack.json` - the component list in a Prism-compatible export.
 pub const PRISM_PACK: &str = "mmc-pack.json";
+/// `instance.cfg` - the settings file beside the component list in a
+/// Prism-compatible export.
+pub const INSTANCE_CONFIG: &str = "instance.cfg";
 
 /// Where in an archive a recognized pack keeps its own files.
 ///
@@ -239,15 +242,13 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_pack_formats_are_recognized_before_import() {
-        // A recognized but unsupported Prism export must not be reported as an
-        // unrecognized archive.
+    fn a_prism_export_is_identified_by_its_component_list() {
         assert_eq!(
             identify(["mmc-pack.json", "instance.cfg", "minecraft/options.txt"]),
             Some(PackFormat::PrismExport)
         );
-        assert!(!PackFormat::PrismExport.is_implemented());
-        assert!(PackFormat::ModrinthPack.is_implemented());
+        assert!(PackFormat::PrismExport.is_implemented());
+        assert!(!PackFormat::PrismExport.needs_provider_credential());
     }
 
     #[test]

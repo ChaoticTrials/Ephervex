@@ -13,9 +13,9 @@
 //!   warnings, because the alternative is a launcher quietly approximating a
 //!   reproduction that then reproduces something else.
 //! * **Recognized but unsupported formats.** [`PackError::FormatUnsupported`]
-//!   reports a CurseForge or Prism archive by its detected format. Detection is
-//!   provider-independent, so the user is told what the file is rather than
-//!   being told it is not a pack.
+//!   reports a recognized format that has no importer by its detected format.
+//!   Detection is provider-independent, so the user is told what the file is
+//!   rather than being told it is not a pack.
 
 use std::path::PathBuf;
 
@@ -108,6 +108,21 @@ pub enum PackError {
     /// Fabric, Quilt, or anything else outside the supported set
     #[error("`{loader}` is not a mod loader Ephervex supports")]
     LoaderUnsupported { loader: String },
+
+    /// A launcher instance that selects a component Ephervex does not
+    /// reproduce, such as a library override, a custom patch, or a jar mod.
+    #[error("the instance selects `{component}`, which Ephervex does not reproduce")]
+    ComponentUnsupported { component: String },
+
+    /// A launcher instance that carries its own version file for a component,
+    /// which replaces the stock version and is not reproduced.
+    #[error("the instance customizes `{component}`")]
+    ComponentCustomized { component: String },
+
+    /// A launcher instance that lists one component more than once, so there
+    /// is no single version to reproduce.
+    #[error("the instance lists `{component}` more than once")]
+    ComponentDuplicated { component: String },
 
     /// A pack declaring both Forge and NeoForge is ambiguous rather than
     /// clever, so Ephervex treats it as invalid.
@@ -462,6 +477,9 @@ impl PackError {
             Self::MinecraftDependencyMissing => "error-pack-minecraft-missing",
             Self::LoaderUnsupported { .. } => "error-pack-loader-unsupported",
             Self::LoaderAmbiguous { .. } => "error-pack-loader-ambiguous",
+            Self::ComponentUnsupported { .. } => "error-pack-component-unsupported",
+            Self::ComponentCustomized { .. } => "error-pack-component-customized",
+            Self::ComponentDuplicated { .. } => "error-pack-component-duplicated",
             Self::EntryPathUnsafe { .. } => "error-pack-entry-unsafe",
             Self::EntryReserved { .. } => "error-pack-entry-reserved",
             Self::EntryTypeUnsupported { .. } => "error-pack-entry-type-unsupported",
@@ -618,6 +636,9 @@ impl PackError {
             Self::LoaderAmbiguous { first, second } => {
                 vec![("first", first.clone()), ("second", second.clone())]
             }
+            Self::ComponentUnsupported { component }
+            | Self::ComponentCustomized { component }
+            | Self::ComponentDuplicated { component } => vec![("component", component.clone())],
             Self::ManifestInvalid { entry, .. }
             | Self::EntryPathUnsafe { entry }
             | Self::EntryReserved { entry }
@@ -880,6 +901,15 @@ mod tests {
             PackError::LoaderAmbiguous {
                 first: "forge".to_owned(),
                 second: "neoforge".to_owned(),
+            },
+            PackError::ComponentUnsupported {
+                component: "org.lwjgl3".to_owned(),
+            },
+            PackError::ComponentCustomized {
+                component: "net.minecraftforge".to_owned(),
+            },
+            PackError::ComponentDuplicated {
+                component: "net.minecraft".to_owned(),
             },
             PackError::EntryPathUnsafe {
                 entry: "../x".to_owned(),

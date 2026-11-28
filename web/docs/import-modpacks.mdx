@@ -1,6 +1,6 @@
 ---
 title: Import Modpacks
-description: Import Modrinth and CurseForge packs from files or links, or rebuild one from a crash report.
+description: Import Modrinth packs, CurseForge packs, and Prism or MultiMC instances from files or links, or rebuild one from a crash report.
 ---
 
 import Tabs from '@theme/Tabs';
@@ -10,17 +10,40 @@ import {manualDownloadCallouts} from '@site/src/components/screenshot-callouts';
 
 # Import Modpacks
 
-Ephervex imports Modrinth `.mrpack` archives and CurseForge modpack exports,
-and can rebuild a pack from a crash report or `latest.log` whose mod list
-records each mod's hashes. It reads the pack's Minecraft release and loader
-selection rather than choosing newer versions for you. Other launcher exports, including Prism and MultiMC,
-are not supported. The archive is identified by its contents, so changing its
-file extension does not change its format. Release builds include the
+Ephervex imports Modrinth `.mrpack` archives, CurseForge modpack exports, and
+Prism or MultiMC instance exports, and can rebuild a pack from a crash report or
+`latest.log` whose mod list records each mod's hashes. It reads the pack's
+Minecraft release and loader selection rather than choosing newer versions for
+you. The archive is identified by its contents, so changing its file extension
+does not change its format. Release builds include the
 CurseForge API access needed for imports; no key setup is required.
 
 A pack that pins a Forge build for Minecraft 1.12.2 older than 14.23.5.2851 is
 refused before anything is downloaded, because those builds use an older
 installer format that Ephervex does not support.
+
+## Prism and MultiMC instances
+
+Export the instance from Prism Launcher or MultiMC (Export Instance) and import
+the resulting `.zip`. The mods, configs, worlds, and other files in the
+instance's game directory are copied into the new instance as they are, and the
+Minecraft version and the Forge or NeoForge build come from the instance's
+component list.
+
+Only the instance's name is read from its settings. Its Java path, launch
+commands, memory, and window settings are not imported, and a command in an
+imported instance is never run.
+
+An instance is refused rather than approximated when it uses Fabric or Quilt,
+or selects a component other than Minecraft, Forge, or NeoForge, such as an
+LWJGL version override, a custom patch, or a jar mod. It is also refused when
+the Minecraft, Forge, or NeoForge component is customized in the launcher
+(the instance carries its own version file for it), because Ephervex installs
+the pinned version and does not reproduce a modified one. Revert the
+customization and export the instance again.
+
+An instance export says nothing about which of its mods a server can run, so a
+server created from an imported instance does not include them.
 
 <ThemeScreenshot state="import-modpack-ready" alt="Desktop import review showing the pack, Minecraft release, loader, optional files, and storage choices" />
 

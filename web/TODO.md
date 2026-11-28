@@ -222,8 +222,8 @@ features show one tab or a short note.
   browser has a Modrinth/CurseForge switch, and `ephervex mod search
   --provider curseforge` exists. It also says updates are unavailable, but a
   per-mod version change and removal exist. Bulk update-all does not.
-- Fabric and Quilt are not supported. Prism/MultiMC exports are recognized
-  and refused.
+- Fabric and Quilt are not supported, so a Prism/MultiMC instance that uses
+  either is refused.
 - The desktop UI is `en-US` only.
 
 ## 8. Wait for planned changes before documenting

@@ -23,9 +23,9 @@
 //! # Why detection and orchestration are provider-independent
 //!
 //! Only [`parse_with`] knows a provider exists, and it dispatches on a
-//! [`PackFormat`]. `modrinth` and `curseforge` are its two arms, and nothing in
-//! the pipeline, the recipe, the installer, or the retained-source layout had
-//! to learn a new vocabulary for the second.
+//! [`PackFormat`]. `modrinth`, `curseforge`, and `prism` are its arms, and
+//! nothing in the pipeline, the recipe, the installer, or the retained-source
+//! layout had to learn a new vocabulary for the later ones.
 //!
 //! One thing the pipeline does have to know: a format may name files its own
 //! manifest cannot describe. [`analyze`] reports those as
@@ -52,6 +52,7 @@ use crate::logged_mods::{
 };
 use crate::modrinth::{self, ParsedPack};
 use crate::policy::PackPolicy;
+use crate::prism::{self, ParsedInstance};
 use crate::recipe::{
     BlockedProviderFile, DuplicateProviderFile, OptionalComponent, OptionalSelection,
     OverrideScope, PackRecipe, PackSide, PendingProviderFile, SideRequirement,
@@ -588,10 +589,27 @@ pub fn parse_with(
                 missing_logged_files: Vec::new(),
             })
         }
-        // Not an archive, so never identified as one.
-        PackFormat::PrismExport | PackFormat::LoggedModList => {
-            Err(PackError::FormatUnsupported { format })
+        PackFormat::PrismExport => {
+            // The mods are jars in the game directory, so nothing here names a
+            // download address either.
+            let ParsedInstance {
+                recipe,
+                manifest: _,
+            } = prism::read(archive)?;
+            Ok(PackAnalysis {
+                format,
+                recipe,
+                pending: Vec::new(),
+                rejected_urls: Vec::new(),
+                blocked: Vec::new(),
+                attention: Vec::new(),
+                duplicate_files: Vec::new(),
+                logged_mods: None,
+                missing_logged_files: Vec::new(),
+            })
         }
+        // Not an archive, so never identified as one.
+        PackFormat::LoggedModList => Err(PackError::FormatUnsupported { format }),
     }
 }
 
@@ -1350,7 +1368,7 @@ mod tests {
     }
 
     #[test]
-    fn a_recognized_but_unsupported_format_is_not_reported_as_unrecognized() {
+    fn a_prism_export_without_a_game_version_is_refused_rather_than_unrecognized() {
         let dir = tempfile::tempdir().expect("temp dir");
         let archive = dir.path().join("instance.zip");
         zip_file(
@@ -1361,14 +1379,8 @@ mod tests {
             ],
         );
 
-        let error = analyze(&archive, &PackPolicy::default()).expect_err("unsupported format");
-        assert!(matches!(
-            error,
-            PackError::FormatUnsupported {
-                format: PackFormat::PrismExport
-            }
-        ));
-        assert_eq!(error.message_id(), "error-pack-format-unsupported");
+        let error = analyze(&archive, &PackPolicy::default()).expect_err("no game version");
+        assert!(matches!(error, PackError::MinecraftDependencyMissing));
     }
 
     /// A minimal but complete CurseForge export manifest.

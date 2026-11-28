@@ -586,15 +586,26 @@ impl PackArchive {
     /// detection selected. It is read and charged once; asking again returns
     /// the same bytes.
     pub fn read_manifest(&mut self, name: &'static str) -> PackResult<Vec<u8>> {
+        self.read_optional_manifest(name)?
+            .ok_or(PackError::ManifestMissing { entry: name })
+    }
+
+    /// [`Self::read_manifest`] for a file the pack may not carry.
+    ///
+    /// `None` when the archive has no such file beside the pack's own.
+    pub(crate) fn read_optional_manifest(
+        &mut self,
+        name: &'static str,
+    ) -> PackResult<Option<Vec<u8>>> {
         if let Some(bytes) = self.manifests.get(name) {
-            return Ok(bytes.clone());
+            return Ok(Some(bytes.clone()));
         }
-        let index = self
-            .file_index(&self.under_pack_root(name))
-            .ok_or(PackError::ManifestMissing { entry: name })?;
+        let Some(index) = self.file_index(&self.under_pack_root(name)) else {
+            return Ok(None);
+        };
         let bytes = self.read_into_memory(index)?;
         self.manifests.insert(name, bytes.clone());
-        Ok(bytes)
+        Ok(Some(bytes))
     }
 
     /// Reads the file entry at `name`, counted from the archive's own root
