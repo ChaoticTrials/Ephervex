@@ -62,6 +62,7 @@ mod mod_toggle_state;
 mod mod_version_badges;
 mod mods_list_card_height;
 mod mods_list_keyboard_focus;
+mod mods_list_viewport_follows_its_mods;
 mod outlined_edges;
 mod pack_content_surface;
 mod pack_link_dialog;

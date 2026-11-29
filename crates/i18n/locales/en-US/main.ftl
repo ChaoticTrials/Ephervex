@@ -3381,6 +3381,7 @@ gui-mod-turn-off-alone = Turn Off Only This Mod
 gui-mod-turn-on-alone = Turn On Only This Mod
 gui-mod-delete-alone = Delete Only This JAR...
 gui-mod-switch-alone-tooltip = Shift+click changes only this mod and leaves the mods that need it, or that it needs, as they are. The right-click menu offers the same.
+gui-mod-switch-pending-tooltip = Applying the change...
 gui-mod-bin-alone-tooltip = Shift+click deletes only this JAR and leaves the mods that need it as they are.
 gui-mod-requires = Requires
 gui-mod-required-by = Required by

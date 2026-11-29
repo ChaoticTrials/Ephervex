@@ -1,10 +1,22 @@
 // Globals whose answers come from the Rust side: localized text and validation rules.
 
+import { ModRow } from "models.slint";
+
 export global GuiI18n {
     pure callback text(string) -> string;
     pure callback count(string, int) -> string;
     pure callback value(string, string) -> string;
     pure callback values(string, string, string) -> string;
+}
+
+// Where a mod sits in a list. A list that is replaced or re-sorted keeps its
+// viewport on the same mod by asking where that mod went, which markup cannot
+// search for.
+export global ModRows {
+    // The 1-based position of the row for the mod at `path`, or 0 when no row
+    // has it. Zero is the answer an unwired lookup gives, so it means "none"
+    // rather than "first".
+    pure callback number-of(string, [ModRow]) -> int;
 }
 
 // The images hosts show as icons. A row names one by its position here

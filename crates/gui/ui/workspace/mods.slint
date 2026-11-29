@@ -5,7 +5,7 @@ import { ModArtwork } from "../components/artwork.slint";
 import { ContextTouchArea, PopupMenu } from "../components/menus.slint";
 import { AppButton, BusySpinner, EmptyState, IconButton, Pill, TextField, Toggle } from "../components/controls.slint";
 import { BodyText, Heading } from "../components/text.slint";
-import { GuiI18n } from "../globals.slint";
+import { GuiI18n, ModRows } from "../globals.slint";
 import { HostView, ImpactRow, LinkedTargetRow, ModRow, RelationRow } from "../models.slint";
 import { Theme } from "../theme.slint";
 
@@ -242,7 +242,10 @@ export component ModCard inherits Rectangle {
     // Tab or Shift+Tab left this row for its neighbor.
     callback step-focus(forward: bool);
     callback focus-taken();
-    callback focus-entered();
+    // A control took the focus; the flag is whether it is the row's last one.
+    callback focus-entered(at-end: bool);
+    // The control holding the focus was handed another mod by a change to the list.
+    callback focus-reused();
     // Restore replaces the switch and the bin once the jar is gone.
     property <bool> has-stops: root.togglable || root.item.can-delete-file || root.item.can-remove;
     property <bool> shows-restore: root.has-stops && root.item.deleted;
@@ -356,8 +359,8 @@ export component ModCard inherits Rectangle {
                     holds-focus: restore.has-keyboard-focus;
                     leave(forward) => { root.step-focus(forward); }
                     focus-requested => { restore.focus-control(); root.focus-taken(); }
-                    entered => { root.focus-entered(); }
-                    reused => { restore.clear-keyboard-focus(); }
+                    entered => { root.focus-entered(true); }
+                    reused => { restore.clear-keyboard-focus(); root.focus-reused(); }
                     restore := AppButton { text: GuiI18n.text("gui-restore-mod"); compact: true; clicked => { root.restore-file(root.item.logical-path); } }
                 }
             }
@@ -371,13 +374,14 @@ export component ModCard inherits Rectangle {
                     holds-focus: loads.has-keyboard-focus;
                     leave(forward) => { root.step-focus(forward); }
                     focus-requested => { loads.focus-control(); root.focus-taken(); }
-                    entered => { root.focus-entered(); }
-                    reused => { loads.clear-keyboard-focus(); }
+                    entered => { root.focus-entered(!root.shows-bin); }
+                    reused => { loads.clear-keyboard-focus(); root.focus-reused(); }
                     loads := Toggle {
                         checked: root.item.enabled;
+                        pending: root.item.pending;
                         sets-its-own-position: false;
                         accessible-name: GuiI18n.value("gui-mod-loads", root.item.title);
-                        tooltip: GuiI18n.text("gui-mod-switch-alone-tooltip");
+                        tooltip: root.item.pending ? GuiI18n.text("gui-mod-switch-pending-tooltip") : GuiI18n.text("gui-mod-switch-alone-tooltip");
                         toggled(on) => { root.toggle(root.item.logical-path, on, loads.with-shift); }
                         context-requested(x, y) => { root.open-menu(x, y); }
                     }
@@ -393,8 +397,8 @@ export component ModCard inherits Rectangle {
                     holds-focus: bin.has-keyboard-focus;
                     leave(forward) => { root.step-focus(forward); }
                     focus-requested => { bin.focus-control(); root.focus-taken(); }
-                    entered => { root.focus-entered(); }
-                    reused => { bin.clear-keyboard-focus(); }
+                    entered => { root.focus-entered(true); }
+                    reused => { bin.clear-keyboard-focus(); root.focus-reused(); }
                     bin := IconButton {
                         icon: @image-url("../../../../assets/icons/trash.svg");
                         accessible-name: GuiI18n.value(root.item.can-delete-file && !root.bin-removes ? "gui-delete-mod" : "gui-remove-mod", root.item.title);
@@ -472,6 +476,83 @@ export component ManagedModsPanel inherits Rectangle {
             // The row being focused (-1 for none); it takes focus itself once built.
             property <int> focus-request: -1;
             property <bool> focus-request-from-end: false;
+            // The viewport is a pixel offset, so a list that is replaced or
+            // re-sorted would show other mods in the same place. It is kept on
+            // one mod instead: the one the user last acted on or focused while
+            // it is in view, otherwise the first one in view. `anchor-shift` is
+            // how far the viewport's top is below that row's top. A list that
+            // has not been scrolled is anchored to nothing and stays at its top.
+            property <string> anchor-path;
+            property <length> anchor-shift;
+            property <string> anchor-host;
+            // The mod whose control last took the focus, and whether that was
+            // the row's last control, so the focus can follow it to its new row.
+            property <string> focused-path;
+            property <bool> focused-at-end;
+            // The focused control was handed another mod and has not been
+            // given back to the mod it was on.
+            property <bool> refocus-wanted;
+            // The `host.mods-order` the anchor was last reconciled with. Until
+            // it catches up with the host's, the viewport may sit over rows that
+            // are not the ones the anchor was taken from.
+            property <int> order: root.host.mods-order;
+            property <int> reconciled-order: root.host.mods-order;
+            property <length> scroll-y: mod-list.content-y;
+            property <int> top-row: Math.max(0, Math.floor(-mod-list.content-y / Theme.mod-row-height));
+            function row-number(path: string) -> int { return ModRows.number-of(path, root.host.mods); }
+            function anchor-on(path: string) {
+                mod-card.anchor-host = root.host.id;
+                mod-card.anchor-path = path;
+                mod-card.anchor-shift = -mod-list.content-y - (mod-card.row-number(path) - 1) * Theme.mod-row-height;
+            }
+            function follow-top() {
+                if (mod-list.content-y < 0px) {
+                    mod-card.anchor-on(root.host.mods[mod-card.top-row].logical-path);
+                } else {
+                    mod-card.anchor-path = "";
+                }
+            }
+            // Notes what the viewport shows after the user, or a scroll step, moved it.
+            function remember() {
+                if (mod-card.reconciled-order != mod-card.order) {
+                    return;
+                }
+                mod-card.refocus-wanted = false;
+                let at = mod-card.row-number(mod-card.anchor-path) - 1;
+                let shift = -mod-list.content-y - at * Theme.mod-row-height;
+                if (mod-card.anchor-host == root.host.id && at >= 0 && shift < Theme.mod-row-height && shift > -mod-list.visible-height) {
+                    mod-card.anchor-shift = shift;
+                } else {
+                    mod-card.follow-top();
+                }
+            }
+            // Gives the focus back to the mod it was on, when that row is in view.
+            function refocus() {
+                if (!mod-card.refocus-wanted) {
+                    return;
+                }
+                mod-card.refocus-wanted = false;
+                let at = mod-card.row-number(mod-card.focused-path) - 1;
+                if (at >= 0 && at * Theme.mod-row-height >= -mod-list.content-y && (at + 1) * Theme.mod-row-height <= -mod-list.content-y + mod-list.visible-height) {
+                    mod-card.focus-request-from-end = mod-card.focused-at-end;
+                    mod-card.focus-request = at;
+                }
+            }
+            // The list changed which mods it shows or in what order: moves the
+            // viewport so the anchored mod stays where it was on screen.
+            function reconcile() {
+                mod-card.reconciled-order = mod-card.order;
+                let at = mod-card.row-number(mod-card.anchor-path) - 1;
+                if (mod-card.anchor-host == root.host.id && at >= 0) {
+                    let reach = Math.max(0px, mod-list.content-height - mod-list.visible-height);
+                    mod-list.content-y = Math.clamp(-(at * Theme.mod-row-height + mod-card.anchor-shift), -reach, 0px);
+                } else {
+                    mod-card.follow-top();
+                }
+                mod-card.refocus();
+            }
+            changed scroll-y => { mod-card.remember(); }
+            changed order => { mod-card.reconcile(); }
             // Scrolls the least that shows the whole row.
             function bring-into-view(row: int) {
                 if (row * Theme.mod-row-height < -mod-list.content-y) {
@@ -527,11 +608,22 @@ export component ManagedModsPanel inherits Rectangle {
                             focus-request-from-end: mod-card.focus-request-from-end;
                             step-focus(forward) => { mod-card.focus-row(index + (forward ? 1 : -1), !forward); }
                             focus-taken => { mod-card.focus-request = -1; }
-                            focus-entered => { mod-card.bring-into-view(index); }
-                            manage(path) => { root.manage(path); }
-                            toggle(path, on, alone) => { root.toggle(path, on, alone); }
-                            restore-file(path) => { root.restore-file(path); }
-                            delete-file(path, title, alone) => { root.delete-file(mod, path, title, alone); }
+                            focus-entered(at-end) => {
+                                mod-card.bring-into-view(index);
+                                mod-card.focused-path = mod.logical-path;
+                                mod-card.focused-at-end = at-end;
+                                mod-card.anchor-on(mod.logical-path);
+                            }
+                            focus-reused => {
+                                mod-card.refocus-wanted = true;
+                                if (mod-card.reconciled-order == mod-card.order) {
+                                    mod-card.refocus();
+                                }
+                            }
+                            manage(path) => { mod-card.anchor-on(path); root.manage(path); }
+                            toggle(path, on, alone) => { mod-card.anchor-on(path); root.toggle(path, on, alone); }
+                            restore-file(path) => { mod-card.anchor-on(path); root.restore-file(path); }
+                            delete-file(path, title, alone) => { mod-card.anchor-on(path); root.delete-file(mod, path, title, alone); }
                         }
                         if index > 0 : Rectangle { y: 0; height: Theme.chip-border-width; background: Theme.border-strong.with-alpha(0.25); }
                     }

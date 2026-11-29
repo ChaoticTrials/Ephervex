@@ -45,7 +45,7 @@ use crate::settings_drafts::{DraftField, SettingsDrafts, SettingsSave};
 use crate::ui::{
     AccountRow, ActivityRow, AppWindow, BlockedFileRow, DiagnosticRow, DiskUsageRow, GuiI18n,
     HostView, ImpactRow, ImportDuplicateRow, ImportOptionRow, InstanceRow, IsolationCandidateRow,
-    JavaRow, LicenseRow, LinkedTargetRow, LocalModClashRow, LogChunk, MenuRow, ModRow,
+    JavaRow, LicenseRow, LinkedTargetRow, LocalModClashRow, LogChunk, MenuRow, ModRow, ModRows,
     ModSearchRow, ModVersionRow, NameRules, PackContentRow, PendingEntityRow, PromoteServerRow,
     PropertyRules, RelationRow, RunningRow, ServerPackRules, ServerPropertyGroup,
     ServerPropertyRow, ServerRow, SnapshotRow, Theme, ThemeSwatch, WindowSizePreview,
@@ -5064,10 +5064,40 @@ fn next_mod_search_request_id(counter: &Cell<u64>) -> Option<u64> {
     Some(next)
 }
 
+/// A mod's switch: it shows the position it asked for at once, and its row says
+/// so until the list with the change arrives.
+fn register_mod_switch(ui: &AppWindow, commands: &Sender<Command>, workspace: &Workspace) {
+    let sender = commands.clone();
+    let lists = workspace.clone();
+    ui.on_set_mod_enabled(move |kind, host, path, enabled, alone| {
+        let Some(host) = backend::parse_mod_host(&kind, &host) else {
+            return;
+        };
+        if !lists
+            .mods
+            .borrow_mut()
+            .toggle_requested(host, path.as_str(), enabled)
+        {
+            return;
+        }
+        mod_views::publish(&lists, &lists.mods.borrow(), host);
+        send(
+            &sender,
+            Command::SetModEnabled {
+                host,
+                path: mod_path_key::decode(path.as_str()),
+                enabled,
+                alone,
+            },
+        );
+    });
+}
+
 /// The actions that change an instance's mods, kept apart from the ones that
 /// only look at them.
 fn register_mod_mutations(ui: &AppWindow, commands: &Sender<Command>, workspace: &Workspace) {
     register_loader_change(ui, commands);
+    register_mod_switch(ui, commands, workspace);
 
     let sender = commands.clone();
     let handle = ui.as_weak();
@@ -5383,22 +5413,6 @@ fn register_mod_state_actions(
         );
     });
 
-    let sender = commands.clone();
-    ui.on_set_mod_enabled(move |kind, host, path, enabled, alone| {
-        let Some(host) = backend::parse_mod_host(&kind, &host) else {
-            return;
-        };
-        send(
-            &sender,
-            Command::SetModEnabled {
-                host,
-                path: mod_path_key::decode(path.as_str()),
-                enabled,
-                alone,
-            },
-        );
-    });
-
     register_dependency_actions(ui, commands);
 }
 
@@ -5493,6 +5507,16 @@ fn register_dependency_actions(ui: &AppWindow, commands: &Sender<Command>) {
             },
         );
     });
+}
+
+/// Takes a switch out of its pending state because a dialog asks before the
+/// change is made, so no list follows.
+fn end_toggle_wait(workspace: &Workspace, host_kind: &str, host_id: &str, path: &str) {
+    if let Some(host) = backend::parse_mod_host(host_kind, host_id)
+        && workspace.mods.borrow_mut().toggle_declined(host, path)
+    {
+        mod_views::publish(workspace, &workspace.mods.borrow(), host);
+    }
 }
 
 /// Shows what turning a mod off, or deleting its jar, would do to the rest.
@@ -7003,6 +7027,7 @@ fn register_server_actions(ui: &AppWindow, commands: &Sender<Command>, workspace
     });
 
     register_name_rules(ui);
+    register_mod_rows(ui);
     register_server_pack_rules(ui);
     register_server_property_actions(ui, commands, workspace);
 
@@ -7139,6 +7164,13 @@ fn register_server_console(
 fn register_name_rules(ui: &AppWindow) {
     ui.global::<NameRules>()
         .on_linked_server_name(|client| backend::suggested_server_name(&client).into());
+}
+
+/// Where a mod sits in a list, for the markup that keeps a scrolled list on
+/// the same mod when its rows move.
+fn register_mod_rows(ui: &AppWindow) {
+    ui.global::<ModRows>()
+        .on_number_of(|path, rows| mod_views::row_number(&rows, path.as_str()));
 }
 
 /// Why the create-server dialog's selection disagrees with its server files,
@@ -9488,6 +9520,11 @@ fn apply_event(
                 mod_views::publish(workspace, &workspace.mods.borrow(), host);
             }
         }
+        Event::ModListUnavailable(host) => {
+            if workspace.mods.borrow_mut().toggles_abandoned(host) {
+                mod_views::publish(workspace, &workspace.mods.borrow(), host);
+            }
+        }
         Event::ModLookup(lookup) => {
             let host = lookup.host;
             let known = match lookup.outcome {
@@ -9867,8 +9904,14 @@ fn apply_event(
             let token = workspace.undo_offers.borrow_mut().offer(undo);
             ui.invoke_present_undoable_toast(message.into(), token);
         }
-        Event::ModImpact(impact) => apply_mod_impact(ui, &impact),
-        Event::ModRequirements(needs) => apply_mod_requirements(ui, &needs),
+        Event::ModImpact(impact) => {
+            end_toggle_wait(workspace, &impact.host_kind, &impact.host_id, &impact.path);
+            apply_mod_impact(ui, &impact);
+        }
+        Event::ModRequirements(needs) => {
+            end_toggle_wait(workspace, &needs.host_kind, &needs.host_id, &needs.path);
+            apply_mod_requirements(ui, &needs);
+        }
         Event::ModalError { scope, message } => apply_modal_error(ui, scope, message),
         Event::HostError {
             host,
@@ -12422,6 +12465,7 @@ fn managed_mod_rows(rows: Vec<ManagedModData>) -> Vec<ModRow> {
             pack_owned: row.pack_owned,
             suspect_reason: row.suspect_reason.into(),
             suspect_confidence: row.suspect_confidence.into(),
+            pending: false,
         })
         .collect()
 }
@@ -14944,10 +14988,11 @@ mod tests {
         let odd = PathBuf::from(std::ffi::OsString::from_vec(b"mods/odd\xff.jar".to_vec()));
         let key = SharedString::from(mod_path_key::encode(&odd));
         let ui = test_window();
-        let (sender, commands) = std::sync::mpsc::channel();
+        let (workspace, commands) = test_workspace_sending(&ui);
+        register_mod_mutations(&ui, &workspace.commands, &workspace);
         register_mod_state_actions(
             &ui,
-            &sender,
+            &workspace.commands,
             &Rc::new(RefCell::new(LocalModDrop::default())),
         );
         let id = SharedString::from(ephervex_model::InstanceId::new().to_string());
@@ -21002,6 +21047,167 @@ mod tests {
         assert!(on_screen(&ui, &loads), "and after it fails");
         assert!(!on_screen(&ui, &lookup("gui-mods-refreshing")));
         assert!(on_screen(&ui, &lookup("gui-mod-lookup-failed")));
+    }
+
+    /// What a row says apart from its artwork, which never compares equal.
+    fn gist(row: &ModRow) -> (String, String, bool, bool) {
+        (
+            row.logical_path.to_string(),
+            row.title.to_string(),
+            row.enabled,
+            row.pending,
+        )
+    }
+
+    /// The rows of the first host view, as a pane reads them.
+    fn shown_rows(ui: &AppWindow) -> (ModelRc<ModRow>, Vec<ModRow>) {
+        let mods = ui.get_host_views().row_data(0).expect("a host view").mods;
+        let rows = mods.iter().collect();
+        (mods, rows)
+    }
+
+    /// Pressing a switch marks that row and no other, and the list that
+    /// answers changes that row in the model already on screen, in the same
+    /// order, so nothing else is rebuilt or moved.
+    #[test]
+    fn a_toggle_changes_only_its_row_in_the_list_on_screen() {
+        let (ui, workspace, commands, server) = server_mods_window();
+        register_mod_mutations(&ui, &workspace.commands, &workspace);
+        let mut first = server_mod("alpha", false);
+        first.title = "Alpha".to_owned();
+        let mut second = server_mod("beta", false);
+        second.title = "Beta".to_owned();
+        deliver_listing(
+            &ui,
+            &workspace,
+            server,
+            0,
+            vec![first.clone(), second.clone()],
+        );
+        render();
+        let (model_before, before) = shown_rows(&ui);
+
+        ui.invoke_set_mod_enabled(
+            "server".into(),
+            server.id().into(),
+            "mods/alpha.jar".into(),
+            false,
+            false,
+        );
+        render();
+
+        let sent: Vec<_> = commands
+            .try_iter()
+            .filter(|command| matches!(command, Command::SetModEnabled { .. }))
+            .collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [Command::SetModEnabled { enabled: false, .. }]
+            ),
+            "{sent:?}"
+        );
+        let (model_pending, pending) = shown_rows(&ui);
+        assert!(
+            std::ptr::eq(
+                model_before
+                    .as_any()
+                    .downcast_ref::<VecModel<ModRow>>()
+                    .expect("a vec model"),
+                model_pending
+                    .as_any()
+                    .downcast_ref::<VecModel<ModRow>>()
+                    .expect("a vec model"),
+            ),
+            "the list on screen was replaced instead of updated"
+        );
+        assert!(pending[0].pending && !pending[1].pending);
+        assert_eq!(pending[0].enabled, before[0].enabled, "not changed yet");
+        assert_eq!(gist(&pending[1]), gist(&before[1]));
+
+        first.enabled = false;
+        deliver_listing(&ui, &workspace, server, 0, vec![first, second]);
+        render();
+
+        let (model_after, after) = shown_rows(&ui);
+        assert!(std::ptr::eq(
+            model_before
+                .as_any()
+                .downcast_ref::<VecModel<ModRow>>()
+                .expect("a vec model"),
+            model_after
+                .as_any()
+                .downcast_ref::<VecModel<ModRow>>()
+                .expect("a vec model"),
+        ));
+        assert!(!after[0].enabled && !after[0].pending);
+        assert_eq!(
+            gist(&after[1]),
+            gist(&before[1]),
+            "the other row did not change"
+        );
+        assert_eq!(
+            after
+                .iter()
+                .map(|row| row.title.to_string())
+                .collect::<Vec<_>>(),
+            ["Alpha", "Beta"]
+        );
+    }
+
+    /// A toggle that a dialog answers first does not leave its switch waiting.
+    #[test]
+    fn a_toggle_that_opens_the_impact_dialog_stops_waiting() {
+        let (ui, workspace, _commands, server) = server_mods_window();
+        register_mod_mutations(&ui, &workspace.commands, &workspace);
+        deliver_listing(&ui, &workspace, server, 0, vec![server_mod("alpha", false)]);
+        ui.invoke_set_mod_enabled(
+            "server".into(),
+            server.id().into(),
+            "mods/alpha.jar".into(),
+            false,
+            false,
+        );
+        assert!(shown_rows(&ui).1[0].pending);
+
+        deliver_event(
+            &ui,
+            &workspace,
+            Event::ModImpact(Box::new(ModImpactPresentation {
+                host_kind: "server".to_owned(),
+                host_id: server.id(),
+                path: "mods/alpha.jar".to_owned(),
+                name: "Alpha".to_owned(),
+                deleting: false,
+                breaks: Vec::new(),
+                degrades: Vec::new(),
+                unknown: Vec::new(),
+                unidentifiable: Vec::new(),
+            })),
+        );
+
+        assert!(!shown_rows(&ui).1[0].pending);
+    }
+
+    /// The markup asks where a mod sits to keep a scrolled list on it.
+    #[test]
+    fn the_markup_finds_a_mods_row_by_its_path() {
+        let ui = test_window();
+        register_mod_rows(&ui);
+        let rows = ModelRc::new(VecModel::from(vec![
+            ModRow {
+                logical_path: "mods/a.jar".into(),
+                ..ModRow::default()
+            },
+            ModRow {
+                logical_path: "mods/b.jar".into(),
+                ..ModRow::default()
+            },
+        ]));
+
+        let rules = ui.global::<ModRows>();
+        assert_eq!(rules.invoke_number_of("mods/b.jar".into(), rows.clone()), 2);
+        assert_eq!(rules.invoke_number_of("mods/none.jar".into(), rows), 0);
     }
 
     /// A jar deleted from the list turns into its restore row at once, without

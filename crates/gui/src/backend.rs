@@ -2162,6 +2162,9 @@ pub enum Event {
     /// A provider lookup for a host's mods started or failed, so the list can
     /// say it is refreshing and keep what it already shows if the lookup fails.
     ModLookup(ModLookupData),
+    /// A host's mod list could not be read after a change, so nothing answers
+    /// the switches that asked for one.
+    ModListUnavailable(InstalledHost),
     /// What a set of dropped files would do, and what has to be asked first.
     LocalModPlan(LocalModPlanData),
     /// The mods a copy would inherit without their jars, so the user can say
@@ -7884,6 +7887,7 @@ fn send_host_mods(
         }
         Err(error) => {
             send_error(events, &error);
+            let _ = events.send(Event::ModListUnavailable(host));
             // A refresh the window is waiting on ends here instead of never.
             if force {
                 send_mod_lookup_failure(events, host, next_mod_lookup_sequence());
@@ -15075,6 +15079,8 @@ fn set_mod_enabled(
             }
             Err(error) => {
                 send_error(events, &error);
+                // The list on screen waits for this answer.
+                send_host_mods(app, host, events, refreshed, false);
                 return;
             }
         }
@@ -15110,6 +15116,8 @@ fn set_mod_enabled(
             }
             Err(error) => {
                 send_error(events, &error);
+                // The list on screen waits for this answer.
+                send_host_mods(app, host, events, refreshed, false);
                 return;
             }
         }

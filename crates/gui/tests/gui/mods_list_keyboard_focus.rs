@@ -30,7 +30,7 @@ const OUTLINE_REACH: f32 = 4.0;
 
 const PASSES: usize = 1;
 
-fn mod_row(title: &str) -> ModRow {
+pub(crate) fn mod_row(title: &str) -> ModRow {
     ModRow {
         project_id: title.into(),
         logical_path: format!("mods/{title}.jar").into(),
@@ -56,18 +56,19 @@ fn mod_row(title: &str) -> ModRow {
         restriction: SharedString::default(),
         suspect_reason: SharedString::default(),
         suspect_confidence: SharedString::default(),
+        pending: false,
     }
 }
 
-fn title(index: usize) -> String {
+pub(crate) fn title(index: usize) -> String {
     format!("Mod {index:03}")
 }
 
-fn rows(count: usize) -> Vec<ModRow> {
+pub(crate) fn rows(count: usize) -> Vec<ModRow> {
     (0..count).map(|index| mod_row(&title(index))).collect()
 }
 
-fn loads(title: &str) -> String {
+pub(crate) fn loads(title: &str) -> String {
     lookup_args("gui-mod-loads", [("value", Arg::from(title))])
 }
 
@@ -76,7 +77,7 @@ fn removes(title: &str) -> String {
 }
 
 /// Opens the Mods tab on `rows`, the way the controller keeps the list.
-fn show(rows: &[ModRow]) -> (AppWindow, Rc<VecModel<ModRow>>) {
+pub(crate) fn show(rows: &[ModRow]) -> (AppWindow, Rc<VecModel<ModRow>>) {
     let ui = support::test_window();
     support::show_client(
         &ui,
@@ -93,14 +94,14 @@ fn show(rows: &[ModRow]) -> (AppWindow, Rc<VecModel<ModRow>>) {
 }
 
 /// Renders until the rows a scroll brought in have run what they asked for.
-fn settle(ui: &AppWindow) {
+pub(crate) fn settle(ui: &AppWindow) {
     for _ in 0..PASSES {
         slint::platform::update_timers_and_animations();
         let _: SharedPixelBuffer<slint::Rgba8Pixel> = ui.window().take_snapshot().expect("render");
     }
 }
 
-fn press(ui: &AppWindow, key: Key) {
+pub(crate) fn press(ui: &AppWindow, key: Key) {
     let text = SharedString::from(key);
     ui.window()
         .dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
@@ -117,9 +118,9 @@ fn press_text(ui: &AppWindow, text: &str) {
     settle(ui);
 }
 
-type Geometry = (f32, f32, f32, f32);
+pub(crate) type Geometry = (f32, f32, f32, f32);
 
-fn geometry(element: &ElementHandle) -> Geometry {
+pub(crate) fn geometry(element: &ElementHandle) -> Geometry {
     let at = element.absolute_position();
     let size = element.size();
     (at.x, at.y, size.width, size.height)
@@ -175,7 +176,7 @@ fn focused_labels(ui: &AppWindow) -> Vec<String> {
 }
 
 /// The one control that has the focus, by its label.
-fn focused(ui: &AppWindow) -> Option<String> {
+pub(crate) fn focused(ui: &AppWindow) -> Option<String> {
     let mut labels = focused_labels(ui);
     assert!(
         labels.len() <= 1,
@@ -186,7 +187,7 @@ fn focused(ui: &AppWindow) -> Option<String> {
 
 /// The list the mods are shown in: the one over a mod's switch. A switch the
 /// list clips at its top edge can sit just above the list's own box.
-fn list(ui: &AppWindow) -> ElementHandle {
+pub(crate) fn list(ui: &AppWindow) -> ElementHandle {
     let switch = ElementQuery::from_root(ui)
         .match_descendants()
         .match_accessible_role(AccessibleRole::Checkbox)
@@ -227,7 +228,7 @@ fn outline_in_view(ui: &AppWindow, bounds: Geometry) -> bool {
 }
 
 /// Presses Tab until `label` has the focus.
-fn tab_to(ui: &AppWindow, label: &str) {
+pub(crate) fn tab_to(ui: &AppWindow, label: &str) {
     for _ in 0..TAB_LIMIT {
         press(ui, Key::Tab);
         if focused(ui).as_deref() == Some(label) {
@@ -237,7 +238,7 @@ fn tab_to(ui: &AppWindow, label: &str) {
     panic!("Tab never reached {label}");
 }
 
-fn scroll_list(ui: &AppWindow, delta: f32) {
+pub(crate) fn scroll_list(ui: &AppWindow, delta: f32) {
     let list = list(ui);
     let (x, y, width, height) = geometry(&list);
     ui.window().dispatch_event(WindowEvent::PointerScrolled {

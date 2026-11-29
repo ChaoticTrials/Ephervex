@@ -7,7 +7,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ephervex_gui::ui::{
-    AppWindow, GuiI18n, HostView, InstanceRow, ServerRow, Theme, WorkspacePaneRow,
+    AppWindow, GuiI18n, HostView, InstanceRow, ModRows, ServerRow, Theme, WorkspacePaneRow,
     WorkspaceSurfaceRow,
 };
 use ephervex_gui::workspace_layout::Surface;
@@ -105,6 +105,7 @@ pub(crate) fn test_window() -> AppWindow {
     })));
     let ui = AppWindow::new().expect("window");
     install_i18n(&ui);
+    install_mod_rows(&ui);
     ui.window()
         .set_size(PhysicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1));
     ui.show().expect("show");
@@ -160,6 +161,18 @@ pub(crate) fn set_narrowest_with_side_column(ui: &AppWindow) {
     let width = ui.global::<Theme>().get_shell_side_inline_width().ceil() as u32;
     let (_, height) = minimum_size(ui);
     ui.window().set_size(PhysicalSize::new(width, height));
+}
+
+/// Answers where a mod sits in a list, as the controller does.
+pub(crate) fn install_mod_rows(ui: &AppWindow) {
+    ui.global::<ModRows>().on_number_of(|path, rows| {
+        (0..rows.row_count())
+            .find(|&index| {
+                rows.row_data(index)
+                    .is_some_and(|row| row.logical_path == path)
+            })
+            .map_or(0, |index| i32::try_from(index + 1).unwrap_or(0))
+    });
 }
 
 /// Answers the window's text lookups from the bundled English messages.

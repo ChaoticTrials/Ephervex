@@ -624,6 +624,10 @@ export component Toggle inherits Rectangle {
     in property <string> accessible-name;
     // What hover says about the switch beyond its name; empty for none.
     in property <string> tooltip;
+    // A change was asked for and has not been answered. The knob shows the
+    // position that was asked for, dimmed, and presses are ignored until the
+    // answer arrives and says where the switch really is.
+    in property <bool> pending: false;
     // Whether clicking this switch *is* the change, or only asks for it.
     //
     // A settings switch decides its own position: the click is the change.
@@ -642,13 +646,15 @@ export component Toggle inherits Rectangle {
     callback toggled(bool);
     // A press of the secondary button over the switch, in window coordinates.
     callback context-requested(x: length, y: length);
-    private property <float> visible-strength: root.enabled ? 1 : Theme.disabled-opacity;
+    private property <float> visible-strength: root.enabled && !root.pending ? 1 : Theme.disabled-opacity;
+    // Where the knob sits: at the asked-for position while a change is pending.
+    private property <bool> knob-on: root.checked != root.pending;
     width: 42px;
     height: 24px;
     horizontal-stretch: 0;
     accessible-role: checkbox;
     accessible-checked: checked;
-    accessible-enabled: enabled;
+    accessible-enabled: enabled && !pending;
     accessible-label: accessible-name;
     accessible-action-default => { if root.enabled { root.with-shift = false; root.request(); } }
     // Disabled colors mix toward the card color, not `opacity`, which renderers
@@ -656,10 +662,10 @@ export component Toggle inherits Rectangle {
     Outlined {
         radius: root.height / 2;
         snap-size: true;
-        fill: (root.checked ? Theme.toggle-on : Theme.bar).mix(Theme.surface, root.visible-strength);
+        fill: (root.knob-on ? Theme.toggle-on : Theme.bar).mix(Theme.surface, root.visible-strength);
         outline: Theme.border-strong.mix(Theme.surface, root.visible-strength);
         Outlined {
-            x: root.checked ? root.width - self.width - 4px : 4px;
+            x: root.knob-on ? root.width - self.width - 4px : 4px;
             y: (root.height - self.height) / 2;
             width: 16px; height: 16px;
             radius: 8px;
@@ -676,12 +682,15 @@ export component Toggle inherits Rectangle {
     public function clear-keyboard-focus() { keys.clear-focus(); }
     toggle-area := ContextTouchArea {
         enabled: root.enabled;
-        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.not-allowed;
+        mouse-cursor: root.pending ? MouseCursor.progress : root.enabled ? MouseCursor.pointer : MouseCursor.not-allowed;
         clicked => { root.with-shift = toggle-area.shift-pressed; root.request(); }
         context-requested(x, y) => { root.context-requested(x, y); }
     }
     HoverNote { text: root.tooltip; hovered: toggle-area.has-hover; pointer-x: toggle-area.mouse-x; pointer-y: toggle-area.mouse-y; }
     function request() {
+        if root.pending {
+            return;
+        }
         if root.sets-its-own-position {
             root.checked = !root.checked;
             root.toggled(root.checked);

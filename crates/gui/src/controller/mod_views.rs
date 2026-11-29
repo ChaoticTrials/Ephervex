@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use ephervex_core::InstalledHost;
 use ephervex_model::ModProvider;
-use slint::SharedString;
+use slint::{Model as _, ModelRc, SharedString};
 
 use super::workspace::reuse;
 use super::{
@@ -108,6 +108,55 @@ impl Lookups {
     }
 }
 
+/// The switches pressed and not yet answered with a list. Each shows the
+/// position it asked for until the launcher says where the mod really is.
+#[derive(Debug, Default)]
+struct Toggles {
+    /// The state each pressed mod's switch asked for, by logical path.
+    asked: HashMap<String, bool>,
+    /// Presses the backend has not answered yet. A press ends in a recorded
+    /// list, or in a dialog that asks before changing anything.
+    unanswered: usize,
+}
+
+impl Toggles {
+    fn press(&mut self, path: &str, enabled: bool) {
+        self.asked.insert(path.to_owned(), enabled);
+        self.unanswered += 1;
+    }
+
+    /// A recorded list arrived. A press it shows as done is over; the rest
+    /// wait for their own list, unless no press is left to wait for.
+    fn answered(&mut self, rows: &[ModRow]) {
+        self.unanswered = self.unanswered.saturating_sub(1);
+        if self.unanswered == 0 {
+            self.asked.clear();
+            return;
+        }
+        let states: HashMap<&str, bool> = rows
+            .iter()
+            .map(|row| (row.logical_path.as_str(), row.enabled))
+            .collect();
+        self.asked
+            .retain(|path, enabled| states.get(path.as_str()).is_some_and(|now| now != enabled));
+    }
+
+    /// A dialog took over from a press, so nothing was changed for it.
+    fn declined(&mut self, path: &str) {
+        self.asked.remove(path);
+        self.unanswered = self.unanswered.saturating_sub(1);
+        if self.unanswered == 0 {
+            self.asked.clear();
+        }
+    }
+
+    /// No list is coming for any press.
+    fn abandoned(&mut self) {
+        self.asked.clear();
+        self.unanswered = 0;
+    }
+}
+
 /// What one host's Mods surface shows.
 #[derive(Debug, Default)]
 pub(super) struct HostMods {
@@ -116,6 +165,7 @@ pub(super) struct HostMods {
     query: String,
     notice: String,
     lookups: Lookups,
+    toggles: Toggles,
     mods_are_the_users: bool,
     browser: Browser,
     /// The exact target searched for an instance a pack import has not
@@ -210,10 +260,42 @@ impl ModViews {
         } else {
             keep_known_versions(rows, &mods.rows)
         };
+        // Every change to a host's mods answers with its recorded list.
+        if lookup == 0 {
+            mods.toggles.answered(&rows);
+        }
         mods.rows = rows;
         mods.notice = notice;
         mods.mods_are_the_users = mods_are_the_users;
         mark_installed(mods);
+        true
+    }
+
+    /// Records that a mod's switch was pressed, and answers whether to send
+    /// the change. A switch already waiting for an answer sends nothing more.
+    pub(super) fn toggle_requested(
+        &mut self,
+        host: InstalledHost,
+        path: &str,
+        enabled: bool,
+    ) -> bool {
+        let Some(mods) = self.hosts.get_mut(&host) else {
+            return true;
+        };
+        if mods.toggles.asked.contains_key(path) {
+            return false;
+        }
+        mods.toggles.press(path, enabled);
+        true
+    }
+
+    /// Notes that the change for `path` is waiting on a dialog instead of
+    /// being applied, which ends the switch's wait.
+    pub(super) fn toggle_declined(&mut self, host: InstalledHost, path: &str) -> bool {
+        let Some(mods) = self.hosts.get_mut(&host) else {
+            return false;
+        };
+        mods.toggles.declined(path);
         true
     }
 
@@ -262,6 +344,16 @@ impl ModViews {
             lookups.started = sequence;
             lookups.failure = message;
         }
+        true
+    }
+
+    /// Notes that no list will answer the switches pressed so far, so none of
+    /// them keeps waiting.
+    pub(super) fn toggles_abandoned(&mut self, host: InstalledHost) -> bool {
+        let Some(mods) = self.hosts.get_mut(&host) else {
+            return false;
+        };
+        mods.toggles.abandoned();
         true
     }
 
@@ -564,6 +656,29 @@ fn keep_known(row: &mut ModRow, old: &ModRow) {
     }
 }
 
+/// Whether the list on screen has the same mods in the same order as `rows`.
+fn lists_same_mods_in_order(shown: &ModelRc<ModRow>, rows: &[ModRow]) -> bool {
+    shown.row_count() == rows.len()
+        && rows.iter().enumerate().all(|(index, row)| {
+            shown
+                .row_data(index)
+                .is_some_and(|old| old.logical_path == row.logical_path)
+        })
+}
+
+/// The 1-based position of the row for the mod at `path`, or 0 for none.
+///
+/// The markup keeps a scrolled list on the same mod when rows move, and asks
+/// for the mod's new place with this.
+pub(super) fn row_number(rows: &ModelRc<ModRow>, path: &str) -> i32 {
+    (0..rows.row_count())
+        .find(|&index| {
+            rows.row_data(index)
+                .is_some_and(|row| row.logical_path == path)
+        })
+        .map_or(0, |index| to_i32(index + 1))
+}
+
 /// Marks the results a host already has.
 fn mark_installed(mods: &mut HostMods) {
     let managed = mods
@@ -598,7 +713,14 @@ pub(super) fn publish(workspace: &Workspace, views: &ModViews, host: InstalledHo
 }
 
 fn write_view(view: &mut HostView, mods: &HostMods) {
-    view.mods = reuse(&view.mods, matching_mods(&mods.rows, &mods.query));
+    let mut rows = matching_mods(&mods.rows, &mods.query);
+    for row in &mut rows {
+        row.pending = mods.toggles.asked.contains_key(row.logical_path.as_str());
+    }
+    if !lists_same_mods_in_order(&view.mods, &rows) {
+        view.mods_order = view.mods_order.wrapping_add(1);
+    }
+    view.mods = reuse(&view.mods, rows);
     view.mods_query = mods.query.as_str().into();
     // A failed refresh is said until another starts, unless the list has
     // something of its own to say.
@@ -1036,5 +1158,244 @@ mod tests {
         let mods = views.host(host).expect("shown");
         assert_eq!(mods.rows[0].version, "4.0.2");
         assert!(mods.rows[0].version_known);
+    }
+
+    /// What a pane shows for `host`, written the way publishing writes it.
+    fn written(views: &ModViews, host: InstalledHost, view: &mut HostView) {
+        write_view(view, views.host(host).expect("shown"));
+    }
+
+    fn pending_paths(view: &HostView) -> Vec<String> {
+        view.mods
+            .iter()
+            .filter(|row| row.pending)
+            .map(|row| row.logical_path.to_string())
+            .collect()
+    }
+
+    fn on(path: &str) -> ModRow {
+        ModRow {
+            enabled: true,
+            ..recorded(path, path)
+        }
+    }
+
+    fn off(path: &str) -> ModRow {
+        ModRow {
+            enabled: false,
+            ..recorded(path, path)
+        }
+    }
+
+    #[test]
+    fn a_pressed_switch_is_pending_until_the_list_with_its_change_arrives() {
+        let (mut views, host) = shown_host();
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 0);
+        let mut view = HostView::default();
+
+        assert!(views.toggle_requested(host, "mods/a.jar", false));
+        written(&views, host, &mut view);
+        assert_eq!(pending_paths(&view), ["mods/a.jar"]);
+        assert!(
+            view.mods.row_data(0).expect("row").enabled,
+            "the row still says what the list said"
+        );
+
+        views.apply_list(host, vec![off("mods/a.jar")], String::new(), true, 0);
+        written(&views, host, &mut view);
+        assert!(pending_paths(&view).is_empty());
+        assert!(!view.mods.row_data(0).expect("row").enabled);
+    }
+
+    #[test]
+    fn a_lookup_reply_does_not_end_a_pending_switch() {
+        let (mut views, host) = shown_host();
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 0);
+        views.toggle_requested(host, "mods/a.jar", false);
+        views.lookup_started(host, 1);
+
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 1);
+
+        let mut view = HostView::default();
+        written(&views, host, &mut view);
+        assert_eq!(pending_paths(&view), ["mods/a.jar"]);
+    }
+
+    #[test]
+    fn a_switch_pressed_while_pending_sends_nothing_more() {
+        let (mut views, host) = shown_host();
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 0);
+
+        assert!(views.toggle_requested(host, "mods/a.jar", false));
+        assert!(!views.toggle_requested(host, "mods/a.jar", true));
+    }
+
+    #[test]
+    fn each_pressed_switch_waits_for_its_own_list() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![on("mods/a.jar"), on("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        views.toggle_requested(host, "mods/a.jar", false);
+        views.toggle_requested(host, "mods/b.jar", false);
+        let mut view = HostView::default();
+
+        // The first change is on disk; the second has not been made yet.
+        views.apply_list(
+            host,
+            vec![off("mods/a.jar"), on("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+        assert_eq!(pending_paths(&view), ["mods/b.jar"]);
+
+        views.apply_list(
+            host,
+            vec![off("mods/a.jar"), off("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+        assert!(pending_paths(&view).is_empty());
+    }
+
+    #[test]
+    fn a_refused_change_leaves_the_switch_where_the_list_says() {
+        let (mut views, host) = shown_host();
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 0);
+        views.toggle_requested(host, "mods/a.jar", false);
+
+        // The launcher refused: the recorded list is the same as before.
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 0);
+
+        let mut view = HostView::default();
+        written(&views, host, &mut view);
+        assert!(pending_paths(&view).is_empty());
+        assert!(view.mods.row_data(0).expect("row").enabled);
+    }
+
+    #[test]
+    fn a_dialog_that_asks_first_ends_the_wait_of_the_switch() {
+        let (mut views, host) = shown_host();
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 0);
+        views.toggle_requested(host, "mods/a.jar", false);
+
+        assert!(views.toggle_declined(host, "mods/a.jar"));
+
+        let mut view = HostView::default();
+        written(&views, host, &mut view);
+        assert!(pending_paths(&view).is_empty());
+        assert!(
+            views.toggle_requested(host, "mods/a.jar", false),
+            "the switch can be pressed again"
+        );
+    }
+
+    #[test]
+    fn a_dialog_ending_the_last_wait_releases_a_switch_whose_change_did_not_happen() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![on("mods/a.jar"), on("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        views.toggle_requested(host, "mods/a.jar", false);
+        views.toggle_requested(host, "mods/b.jar", false);
+        // The first change failed: its list shows the mod as it was.
+        views.apply_list(
+            host,
+            vec![on("mods/a.jar"), on("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        views.toggle_declined(host, "mods/b.jar");
+
+        let mut view = HostView::default();
+        written(&views, host, &mut view);
+        assert!(pending_paths(&view).is_empty());
+    }
+
+    #[test]
+    fn a_list_that_cannot_be_read_releases_every_waiting_switch() {
+        let (mut views, host) = shown_host();
+        views.apply_list(host, vec![on("mods/a.jar")], String::new(), true, 0);
+        views.toggle_requested(host, "mods/a.jar", false);
+
+        assert!(views.toggles_abandoned(host));
+
+        let mut view = HostView::default();
+        written(&views, host, &mut view);
+        assert!(pending_paths(&view).is_empty());
+        assert!(views.toggle_requested(host, "mods/a.jar", false));
+    }
+
+    #[test]
+    fn the_order_counter_moves_only_when_the_mods_shown_or_their_order_change() {
+        let (mut views, host) = shown_host();
+        let mut view = HostView::default();
+        views.apply_list(
+            host,
+            vec![on("mods/a.jar"), on("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+        let first = view.mods_order;
+
+        // A switch changing state and a title arriving leave the order alone.
+        let mut renamed = off("mods/a.jar");
+        renamed.title = "Alpha".into();
+        views.apply_list(
+            host,
+            vec![renamed, on("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+        assert_eq!(view.mods_order, first);
+
+        views.apply_list(
+            host,
+            vec![on("mods/b.jar"), on("mods/a.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+        assert_ne!(view.mods_order, first, "a re-sort");
+        let sorted = view.mods_order;
+
+        views.filter(host, "b.jar");
+        written(&views, host, &mut view);
+        assert_ne!(view.mods_order, sorted, "a mod leaving the list");
+    }
+
+    #[test]
+    fn a_mods_place_in_a_list_is_found_by_its_path() {
+        let (mut views, host) = shown_host();
+        let mut view = HostView::default();
+        views.apply_list(
+            host,
+            vec![on("mods/a.jar"), on("mods/b.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+
+        assert_eq!(row_number(&view.mods, "mods/b.jar"), 2);
+        assert_eq!(row_number(&view.mods, "mods/missing.jar"), 0);
     }
 }

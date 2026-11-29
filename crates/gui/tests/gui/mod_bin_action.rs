@@ -238,6 +238,7 @@ fn row(can_remove: bool, can_delete_file: bool) -> ModRow {
         restriction: SharedString::default(),
         suspect_reason: SharedString::default(),
         suspect_confidence: SharedString::default(),
+        pending: false,
     }
 }
 

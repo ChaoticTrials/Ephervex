@@ -533,6 +533,7 @@ fn managed_mod() -> ModRow {
         restriction: SharedString::default(),
         suspect_reason: SharedString::default(),
         suspect_confidence: SharedString::default(),
+        pending: false,
     }
 }
 

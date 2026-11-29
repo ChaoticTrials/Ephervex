@@ -298,6 +298,9 @@ export struct ModRow {
     // "high", "medium", or "low". Stated evidence outranks inferred, and
     // the row is weighted accordingly.
     suspect-confidence: string,
+    // The switch was pressed and the launcher has not answered yet, so the
+    // switch shows the position it asked for and ignores another press.
+    pending: bool,
 }
 
 export struct IsolationCandidateRow {
@@ -951,6 +954,9 @@ export struct HostView {
     // Whether a provider lookup for the list's names, artwork, and versions
     // is running or about to be.
     mods-refreshing: bool,
+    // Counts every change to which mods the list shows or in what order, so a
+    // list on screen can keep its viewport on the same mods.
+    mods-order: int,
     // A client's catalog browser: the catalog shown, the search on
     // screen, and its results.
     browser-provider: string,
