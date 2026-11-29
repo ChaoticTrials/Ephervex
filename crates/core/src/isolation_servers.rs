@@ -681,6 +681,7 @@ impl App {
             {
                 return Err(IsolationError::HostRunning {
                     host: followed.plan.name.clone(),
+                    running: InstalledHost::Server(followed.plan.server),
                 }
                 .into());
             }

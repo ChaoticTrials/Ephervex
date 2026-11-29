@@ -742,19 +742,10 @@ impl App {
     }
 
     fn refuse_snapshot_while_running(&self, host: InstalledHost) -> Result<(), SnapshotError> {
-        let running = match host {
-            InstalledHost::Instance(id) => self
-                .launch_state(id)
-                .map_err(snapshot_core_error)?
-                .is_some(),
-            InstalledHost::Server(id) => self
-                .server_status(id)
-                .map_err(snapshot_core_error)?
-                .runtime
-                .may_be_running(),
-        };
-        if running {
-            Err(SnapshotError::HostRunning { host: host.id() })
+        if self.host_is_running(host).map_err(snapshot_core_error)? {
+            Err(SnapshotError::HostRunning {
+                host: self.host_display_name(host),
+            })
         } else {
             Ok(())
         }
@@ -2316,7 +2307,10 @@ mod tests {
             )
             .expect_err("running host must be refused");
 
-        assert!(matches!(error, SnapshotError::HostRunning { .. }));
+        assert!(
+            matches!(&error, SnapshotError::HostRunning { host } if host == "running client"),
+            "the refusal names the client by its name, not its id: {error:?}"
+        );
         assert!(
             ephervex_storage::metadata::snapshots_dir(&client.root)
                 .read_dir()

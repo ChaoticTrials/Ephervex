@@ -819,6 +819,25 @@ impl App {
         Ok(self.registry().server(id)?)
     }
 
+    /// The name a host is shown under, or its id when its record cannot be read.
+    pub(crate) fn host_display_name(&self, host: InstalledHost) -> String {
+        match host {
+            InstalledHost::Instance(id) => self.client(id).map(|record| record.name),
+            InstalledHost::Server(id) => self.server(id).map(|record| record.name),
+        }
+        .unwrap_or_else(|_| host.id())
+    }
+
+    /// Whether the host has a game or server process that may still be running.
+    ///
+    /// Workflows that rewrite a host's files refuse while this holds.
+    pub fn host_is_running(&self, host: InstalledHost) -> CoreResult<bool> {
+        Ok(match host {
+            InstalledHost::Instance(id) => self.launch_state(id)?.is_some(),
+            InstalledHost::Server(id) => self.server_status(id)?.runtime.may_be_running(),
+        })
+    }
+
     /// Fetches one server as its canonical metadata holds it.
     ///
     /// The server counterpart of [`Self::current_client`]: anything that shows

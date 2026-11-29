@@ -384,6 +384,38 @@ fn a_running_host_disables_start_and_says_to_stop_it() {
 }
 
 #[test]
+fn a_running_host_dialog_names_the_host_and_stops_it_from_its_button() {
+    let ui = window();
+    let stops = Rc::new(RefCell::new(0));
+    ui.on_stop_running_host({
+        let stops = Rc::clone(&stops);
+        move || *stops.borrow_mut() += 1
+    });
+    for (kind, message) in [
+        ("client", "gui-host-running-client"),
+        ("server", "gui-host-running-server"),
+    ] {
+        ui.set_host_running_kind(kind.into());
+        ui.set_host_running_name("Pack".into());
+        ui.set_modal("host-running".into());
+        settle(&ui);
+
+        assert!(
+            visible(&ui, &lookup_args(message, [("value", Arg::from("Pack"))])),
+            "{kind}"
+        );
+        assert!(
+            !visible(&ui, "7f450168-2265-43cb-83fa-f9ec8547252b"),
+            "the host is never shown by its id"
+        );
+        let before = *stops.borrow();
+        button(&ui, "gui-host-running-stop").invoke_accessible_default_action();
+        assert_eq!(*stops.borrow(), before + 1, "{kind}");
+        ui.set_modal("".into());
+    }
+}
+
+#[test]
 fn a_start_in_progress_disables_start_and_shows_only_its_progress() {
     let ui = window();
     for server_host in [false, true] {

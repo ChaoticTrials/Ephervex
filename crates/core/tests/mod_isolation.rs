@@ -565,10 +565,21 @@ fn a_running_host_is_not_reconciled_until_it_stops() {
     let session = std::fs::read(&path).unwrap();
 
     let launch = LaunchLock::acquire(&fixture.root).unwrap();
+    let Err(CoreError::Isolation(refusal)) = app.reconcile_isolation(fixture.host) else {
+        panic!("a running host is refused");
+    };
     assert!(matches!(
-        app.reconcile_isolation(fixture.host),
-        Err(CoreError::Isolation(IsolationError::HostRunning { .. }))
+        &refusal,
+        IsolationError::HostRunning { host, running }
+            if host == "Isolation" && *running == fixture.host
     ));
+    assert_eq!(refusal.running_host(), Some((fixture.host, "Isolation")));
+    assert!(
+        !refusal
+            .message_args()
+            .iter()
+            .any(|(_, value)| value == &fixture.host.id())
+    );
     assert!(
         app.answer_isolation_round(fixture.host, RoundAnswer::Reproduced)
             .is_err()

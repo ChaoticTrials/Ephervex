@@ -440,6 +440,13 @@ pub enum Command {
         generation: u64,
         request: u64,
     },
+    /// Stops a running client or server and reports, once it is gone or the
+    /// wait has run out, whether it stopped. `request` is the isolation change
+    /// the host's running refused.
+    StopHostAndWait {
+        host: InstalledHost,
+        request: u64,
+    },
     /// Tries again to give the host its session's intended mods.
     RecoverIsolation {
         host: InstalledHost,
@@ -2434,6 +2441,21 @@ pub enum Event {
         surface: HostErrorSurface,
         message: String,
     },
+    /// An isolation change was refused because `running` is running. The
+    /// window offers to stop it and run the change `request` again.
+    IsolationHostRunning {
+        host: InstalledHost,
+        request: u64,
+        running: InstalledHost,
+        /// The name `running` is shown under.
+        name: String,
+    },
+    /// A stop asked for by [`Command::StopHostAndWait`] has ended.
+    HostStopSettled {
+        host: InstalledHost,
+        request: u64,
+        stopped: bool,
+    },
     /// The background service could not start, so no command will ever be
     /// answered. Stays on screen, because no dialog or toast outlives the
     /// window's loading state.
@@ -2662,6 +2684,7 @@ fn spawn_storage_operation<F, Fut>(
             entity: lookup("gui-settings-disk-usage"),
             allow_cancel: true,
             dialogs: ModalScope::NONE,
+            isolation_change: None,
             finished: Some(Event::StorageMaintenance(Box::new(
                 StorageMaintenanceEvent::Settled,
             ))),
@@ -3439,31 +3462,20 @@ fn run_worker(
             }
             Command::CancelOperation(id) => cancel_operation(&cancellations, &events, &id),
             Command::KillInstance { instance, launch } => {
-                let launches = app.running_launches(instance).unwrap_or_default();
-                let target = kill_target(launch.as_deref(), &launches, |candidate| {
-                    cancellations
-                        .lock()
-                        .is_ok_and(|entries| entries.contains_key(&launch_key(instance, candidate)))
-                });
-                match target {
-                    KillTarget::Cancel(launch) => {
-                        kill_instance(&cancellations, &events, instance, launch.as_deref());
-                    }
-                    // A game whose launcher run is gone has no supervisor to
-                    // cancel. The proven force stop is the one way to end it,
-                    // and it signals nothing it cannot prove is that game.
-                    KillTarget::ForceStop(launch) => {
-                        force_stop_launch(&mut app, &events, instance, launch.as_deref());
-                    }
-                    KillTarget::Runner(launch) => {
-                        runtime.block_on(stop_hosted_launch(
-                            &mut app,
-                            &events,
-                            instance,
-                            launch.as_deref(),
-                        ));
-                    }
+                stop_instance_game(
+                    &mut app,
+                    &runtime,
+                    &cancellations,
+                    &events,
+                    instance,
+                    launch.as_deref(),
+                );
+            }
+            Command::StopHostAndWait { host, request } => {
+                if let InstalledHost::Instance(instance) = host {
+                    stop_every_launch(&mut app, &runtime, &cancellations, &events, instance);
                 }
+                spawn_host_stop_wait(app.paths().clone(), &events, host, request);
             }
             Command::SaveHostRuntime {
                 host,
@@ -4604,6 +4616,7 @@ fn run_worker(
                         entity: label.clone(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4637,6 +4650,7 @@ fn run_worker(
                         entity: snapshot.to_string(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4703,6 +4717,7 @@ fn run_worker(
                         entity: label.clone(),
                         allow_cancel: false,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4733,6 +4748,7 @@ fn run_worker(
                         entity: snapshot.to_string(),
                         allow_cancel: false,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4835,6 +4851,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: Some(IsolationChange { host, request }),
                         finished: Some(Event::IsolationSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -4915,7 +4932,7 @@ fn run_worker(
                         );
                     }
                     Err(error) => {
-                        send_host_error(&events, host, HostErrorSurface::Isolation, &error);
+                        send_isolation_error(&events, IsolationChange { host, request }, &error);
                     }
                 }
                 let _ = events.send(Event::IsolationSettled { request });
@@ -4957,7 +4974,7 @@ fn run_worker(
                         );
                     }
                     Err(error) => {
-                        send_host_error(&events, host, HostErrorSurface::Isolation, &error);
+                        send_isolation_error(&events, IsolationChange { host, request }, &error);
                     }
                 }
                 let _ = events.send(Event::IsolationSettled { request });
@@ -4991,7 +5008,7 @@ fn run_worker(
                         );
                     }
                     Err(error) => {
-                        send_host_error(&events, host, HostErrorSurface::Isolation, &error);
+                        send_isolation_error(&events, IsolationChange { host, request }, &error);
                     }
                 }
                 let _ = events.send(Event::IsolationSettled { request });
@@ -5024,7 +5041,7 @@ fn run_worker(
                         }
                     }
                     Err(error) => {
-                        send_host_error(&events, host, HostErrorSurface::Isolation, &error);
+                        send_isolation_error(&events, IsolationChange { host, request }, &error);
                     }
                 }
                 let _ = events.send(Event::IsolationSettled { request });
@@ -5059,6 +5076,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: Some(IsolationChange { host, request }),
                         finished: Some(Event::IsolationSettled { request }),
                     },
                     move |app, _reporter, cancel| async move {
@@ -5101,6 +5119,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: Some(Event::DiagnosisSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -5152,6 +5171,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: Some(Event::DiagnosisSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -5207,6 +5227,7 @@ fn run_worker(
                         entity: lookup("gui-settings-disk-usage"),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: Some(Event::DiskUsageSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -5388,6 +5409,7 @@ fn run_worker(
                             entity: host.id(),
                             allow_cancel: false,
                             dialogs: ModalScope::NONE,
+                            isolation_change: None,
                             finished: Some(Event::BundleSettled { request }),
                         },
                         move |app, _reporter, _cancel| async move {
@@ -5442,6 +5464,7 @@ fn run_worker(
                             entity: lookup("gui-settings-diagnostics"),
                             allow_cancel: false,
                             dialogs: ModalScope::NONE,
+                            isolation_change: None,
                             finished: Some(Event::BundleSettled { request }),
                         },
                         move |app, _reporter, _cancel| async move {
@@ -5611,6 +5634,7 @@ fn run_worker(
                         entity: project.clone(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: Some(finished),
                     },
                     move |app, reporter, cancel| async move {
@@ -5703,6 +5727,7 @@ fn run_worker(
                         entity: project.clone(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: Some(Event::ModInstallFinished {
                             server: false,
                             instance: instance.to_string(),
@@ -7024,6 +7049,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
+                        isolation_change: None,
                         finished: Some(Event::HostJavaInstallSettled(host)),
                     },
                     move |app, reporter, cancel| async move {
@@ -11617,6 +11643,17 @@ struct AsyncOperationRequest {
     /// close. None when the operation's dialog closed as it was confirmed.
     dialogs: ModalScope,
     finished: Option<Event>,
+    /// The isolation change this operation is, so a refusal because a host is
+    /// running can offer to stop it and run the change again.
+    isolation_change: Option<IsolationChange>,
+}
+
+/// An isolation change the window can run again once the running host that
+/// refused it has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IsolationChange {
+    host: InstalledHost,
+    request: u64,
 }
 
 fn refresh_snapshot(paths: &Paths, events: &Sender<Event>) {
@@ -11644,6 +11681,7 @@ fn spawn_async_operation<F, Fut>(
         allow_cancel,
         dialogs,
         finished,
+        isolation_change,
     } = request;
     let announcement = finished.clone();
     spawn_detached_with_setup_failure(
@@ -11691,7 +11729,12 @@ fn spawn_async_operation<F, Fut>(
                         });
                     } else {
                         reporter.finish(OperationStatus::Failed(localized_error(&error)));
-                        send_error(&events, &error);
+                        match isolation_change {
+                            Some(change) if isolation_host_running(&error).is_some() => {
+                                send_isolation_error(&events, change, &error);
+                            }
+                            _ => send_error(&events, &error),
+                        }
                     }
                 }
             }
@@ -12032,6 +12075,120 @@ fn force_stop_launch(
         }
         Err(error) => send_error(events, &error),
     }
+}
+
+/// Stops the game of one instance by whichever way its launch can be ended:
+/// canceling the run this process supervises, asking the runner that hosts it,
+/// or the proven force stop for a game whose launcher run is gone.
+fn stop_instance_game(
+    app: &mut App,
+    runtime: &tokio::runtime::Runtime,
+    cancellations: &CancellationRegistry,
+    events: &Sender<Event>,
+    instance: InstanceId,
+    launch: Option<&str>,
+) {
+    let launches = app.running_launches(instance).unwrap_or_default();
+    let target = kill_target(launch, &launches, |candidate| {
+        cancellations
+            .lock()
+            .is_ok_and(|entries| entries.contains_key(&launch_key(instance, candidate)))
+    });
+    match target {
+        KillTarget::Cancel(launch) => {
+            kill_instance(cancellations, events, instance, launch.as_deref());
+        }
+        // A game whose launcher run is gone has no supervisor to cancel. The
+        // proven force stop is the one way to end it, and it signals nothing
+        // it cannot prove is that game.
+        KillTarget::ForceStop(launch) => {
+            force_stop_launch(app, events, instance, launch.as_deref());
+        }
+        KillTarget::Runner(launch) => {
+            runtime.block_on(stop_hosted_launch(app, events, instance, launch.as_deref()));
+        }
+    }
+}
+
+/// Stops every launch the instance holds, one by one, because the instance is
+/// free only once the last of them is gone. An instance that already stopped
+/// is left alone, so no error is reported for a stop that is not needed.
+fn stop_every_launch(
+    app: &mut App,
+    runtime: &tokio::runtime::Runtime,
+    cancellations: &CancellationRegistry,
+    events: &Sender<Event>,
+    instance: InstanceId,
+) {
+    if !app
+        .host_is_running(InstalledHost::Instance(instance))
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let launches = app.running_launches(instance).unwrap_or_default();
+    if launches.is_empty() {
+        // A launch still preparing holds the instance without a lock yet.
+        stop_instance_game(app, runtime, cancellations, events, instance, None);
+    }
+    for launch in launches {
+        stop_instance_game(
+            app,
+            runtime,
+            cancellations,
+            events,
+            instance,
+            launch.id.as_deref(),
+        );
+    }
+}
+
+/// How long a stop asked for by a refused change waits for the host to be gone.
+const HOST_STOP_WAIT: Duration = Duration::from_secs(120);
+
+/// How often a stop that was asked for is checked for having taken effect.
+const HOST_STOP_POLL: Duration = Duration::from_millis(250);
+
+/// Waits until `host` has no process left, asking a server to stop first, and
+/// reports whether it did within [`HOST_STOP_WAIT`].
+///
+/// A client's stop has already been requested by the caller, because ending a
+/// launch needs the worker's own registry of supervised runs.
+fn spawn_host_stop_wait(paths: Paths, events: &Sender<Event>, host: InstalledHost, request: u64) {
+    spawn_detached_with_setup_failure(
+        paths,
+        events.clone(),
+        move |events| {
+            let _ = events.send(Event::HostStopSettled {
+                host,
+                request,
+                stopped: false,
+            });
+        },
+        move |mut app, events, runtime| {
+            let stopped = runtime.block_on(async {
+                if let InstalledHost::Server(server) = host {
+                    let _ = app.stop_server(server).await;
+                }
+                let deadline = tokio::time::Instant::now() + HOST_STOP_WAIT;
+                loop {
+                    if app.host_is_running(host).is_ok_and(|running| !running) {
+                        break true;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        break false;
+                    }
+                    tokio::time::sleep(HOST_STOP_POLL).await;
+                }
+            });
+            send_snapshot(&mut app, &events);
+            let _ = events.send(Event::HostStopSettled {
+                host,
+                request,
+                stopped,
+            });
+        },
+    );
 }
 
 /// Asks the runner that owns a launch to end its game, and reports the answer.
@@ -15011,6 +15168,29 @@ fn send_host_error(
     send_host_error_message(events, host, surface, logged_failure_message(error));
 }
 
+/// Reports a refused isolation change. A refusal because a host is running
+/// offers to stop that host and run the change again; any other failure is
+/// shown on the host's isolation surface.
+fn send_isolation_error(events: &Sender<Event>, change: IsolationChange, error: &CoreError) {
+    if let Some((running, name)) = isolation_host_running(error) {
+        let _ = events.send(Event::IsolationHostRunning {
+            host: change.host,
+            request: change.request,
+            running,
+            name: name.to_owned(),
+        });
+    } else {
+        send_host_error(events, change.host, HostErrorSurface::Isolation, error);
+    }
+}
+
+fn isolation_host_running(error: &CoreError) -> Option<(InstalledHost, &str)> {
+    match error {
+        CoreError::Isolation(error) => error.running_host(),
+        _ => None,
+    }
+}
+
 fn send_host_error_message(
     events: &Sender<Event>,
     host: InstalledHost,
@@ -15557,6 +15737,75 @@ mod tests {
     use std::cell::RefCell;
 
     use super::*;
+
+    #[test]
+    fn stopping_a_client_that_already_stopped_reports_nothing() {
+        without_desktop_keyring();
+        let base = tempfile::tempdir().expect("a disposable root");
+        let mut app = App::open_at(ephervex_core::Paths::rooted_at(base.path())).expect("an app");
+        let client = ephervex_core::test_support::create_client_offline(
+            &app,
+            NewClient::new("Stopped", "1.20.1", LoaderSelection::vanilla()),
+        )
+        .expect("a client");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+        let (events, received) = std::sync::mpsc::channel();
+
+        stop_every_launch(
+            &mut app,
+            &runtime,
+            &Arc::new(Mutex::new(HashMap::new())),
+            &events,
+            client.id,
+        );
+
+        assert!(
+            received.try_recv().is_err(),
+            "no toast for a stop that was not needed"
+        );
+    }
+
+    #[test]
+    fn an_isolation_refusal_by_a_running_host_is_sent_as_an_offer_to_stop_it() {
+        let (events, received) = std::sync::mpsc::channel();
+        let client = InstalledHost::Instance(ephervex_model::InstanceId::new());
+        let server = InstalledHost::Server(ephervex_model::ServerId::new());
+        let change = IsolationChange {
+            host: client,
+            request: 7,
+        };
+
+        send_isolation_error(
+            &events,
+            change,
+            &IsolationError::HostRunning {
+                host: "Linked".to_owned(),
+                running: server,
+            }
+            .into(),
+        );
+        send_isolation_error(&events, change, &IsolationError::NotFinished.into());
+
+        let sent: Vec<_> = received.try_iter().collect();
+        assert!(
+            matches!(
+                &sent[0],
+                Event::IsolationHostRunning { host, request: 7, running, name }
+                    if *host == client && *running == server && name == "Linked"
+            ),
+            "{sent:?}"
+        );
+        assert!(
+            matches!(
+                &sent[1],
+                Event::HostError { host, surface: HostErrorSurface::Isolation, .. }
+                    if *host == client
+            ),
+            "any other refusal stays an error line: {sent:?}"
+        );
+    }
 
     /// A version change of LibX to 3.2.18, which UtilitiX lists at 3.2.19.
     fn libx_change() -> ModMutationPlan {

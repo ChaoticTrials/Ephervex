@@ -528,7 +528,12 @@ impl IsolationDocument {
 #[derive(Debug, thiserror::Error)]
 pub enum IsolationError {
     #[error("{host} is running")]
-    HostRunning { host: String },
+    HostRunning {
+        /// The name the running host is shown under.
+        host: String,
+        /// The host to stop before the refused change can go ahead.
+        running: InstalledHost,
+    },
     #[error("an isolation session already exists for {host}")]
     AlreadyActive { host: String },
     #[error("no isolation session exists for {host}")]
@@ -619,7 +624,7 @@ impl IsolationError {
     #[must_use]
     pub fn message_args(&self) -> Vec<(&'static str, String)> {
         match self {
-            Self::HostRunning { host }
+            Self::HostRunning { host, .. }
             | Self::AlreadyActive { host }
             | Self::NotActive { host }
             | Self::OwnedElsewhere { host }
@@ -660,6 +665,16 @@ impl IsolationError {
             | Self::Invalid { path, .. }
             | Self::UnsupportedVersion { path, .. } => Some(path.clone()),
             Self::Snapshot(error) => error.failing_path(),
+            _ => None,
+        }
+    }
+
+    /// The running host that refused the change, with the name it is shown
+    /// under, so a frontend can offer to stop it and try again.
+    #[must_use]
+    pub fn running_host(&self) -> Option<(InstalledHost, &str)> {
+        match self {
+            Self::HostRunning { host, running } => Some((*running, host)),
             _ => None,
         }
     }
@@ -788,11 +803,7 @@ impl App {
     ) -> CoreResult<IsolationRound> {
         self.refuse_isolation_while_running(host)?;
         let servers = self.resolve_followed_servers(host, &request.linked_servers)?;
-        for (id, name) in &servers {
-            if self.server_status(*id)?.runtime.may_be_running() {
-                return Err(IsolationError::HostRunning { host: name.clone() }.into());
-            }
-        }
+        self.refuse_running_servers(&servers)?;
         // Held until the session file exists, so a mod change either finishes
         // before the safety snapshot is taken or sees the session and is
         // refused. The wait ends if the caller cancels.
@@ -810,7 +821,10 @@ impl App {
             .collect::<CoreResult<Vec<_>>>()?;
         let path = self.isolation_path(host)?;
         if path.exists() {
-            return Err(IsolationError::AlreadyActive { host: host.id() }.into());
+            return Err(IsolationError::AlreadyActive {
+                host: self.host_display_name(host),
+            }
+            .into());
         }
         self.refuse_owned_hosts(host, &servers)?;
         let IsolationRequest {
@@ -938,7 +952,10 @@ impl App {
         // An answer describes the configuration that was tested. If the host
         // no longer has the round's mods, it was not that configuration.
         if !self.isolation_configuration_applied(host, &session)? {
-            return Err(IsolationError::NotApplied { host: host.id() }.into());
+            return Err(IsolationError::NotApplied {
+                host: self.host_display_name(host),
+            }
+            .into());
         }
         let contradiction = contradiction_for(&session.history, &session.search, &round, answer);
         session.history.push(IsolationRoundRecord {
@@ -1168,8 +1185,10 @@ impl App {
     /// behind it so they never keep it from ending.
     fn read_required_session(&self, host: InstalledHost) -> CoreResult<IsolationSession> {
         let path = self.isolation_path(host)?;
-        let mut session = read_session_if_present(&path)?
-            .ok_or_else(|| IsolationError::NotActive { host: host.id() })?;
+        let mut session =
+            read_session_if_present(&path)?.ok_or_else(|| IsolationError::NotActive {
+                host: self.host_display_name(host),
+            })?;
         validate_session_host(host, &session)?;
         let mut released = false;
         for followed in &mut session.followed_servers {
@@ -1191,13 +1210,27 @@ impl App {
         )
     }
 
+    /// Refuses while any of the servers a session would keep in step may be running.
+    fn refuse_running_servers(&self, servers: &[(ServerId, String)]) -> CoreResult<()> {
+        for (id, name) in servers {
+            if self.host_is_running(InstalledHost::Server(*id))? {
+                return Err(IsolationError::HostRunning {
+                    host: name.clone(),
+                    running: InstalledHost::Server(*id),
+                }
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     fn refuse_isolation_while_running(&self, host: InstalledHost) -> CoreResult<()> {
-        let running = match host {
-            InstalledHost::Instance(id) => self.launch_state(id)?.is_some(),
-            InstalledHost::Server(id) => self.server_status(id)?.runtime.may_be_running(),
-        };
-        if running {
-            Err(IsolationError::HostRunning { host: host.id() }.into())
+        if self.host_is_running(host)? {
+            Err(IsolationError::HostRunning {
+                host: self.host_display_name(host),
+                running: host,
+            }
+            .into())
         } else {
             Ok(())
         }

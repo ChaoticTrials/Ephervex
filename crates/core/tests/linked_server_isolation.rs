@@ -458,13 +458,17 @@ fn a_running_followed_server_blocks_starting_and_every_round_change() {
     let pair = Pair::new();
     let app = pair.app();
     pair.mark_server_running();
+    let Err(CoreError::Isolation(refusal)) = app.begin_isolation(
+        pair.client_host(),
+        pair.request(),
+        &CancellationToken::new(),
+    ) else {
+        panic!("a running followed server is refused");
+    };
     assert!(matches!(
-        app.begin_isolation(
-            pair.client_host(),
-            pair.request(),
-            &CancellationToken::new()
-        ),
-        Err(CoreError::Isolation(IsolationError::HostRunning { .. }))
+        &refusal,
+        IsolationError::HostRunning { host, running }
+            if host == "Linked" && *running == pair.server_host()
     ));
     assert!(app.snapshots(pair.client_host()).unwrap().is_empty());
 

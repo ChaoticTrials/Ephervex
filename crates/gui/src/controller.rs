@@ -1459,6 +1459,44 @@ struct PendingIsolation {
     mutation: IsolationMutation,
 }
 
+/// What the user asked of a host's isolation, kept so a change refused because
+/// a host is running can be asked again once that host has stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IsolationRetry {
+    Start {
+        accept_unrecorded: bool,
+        accept_missing: bool,
+        accept_unknown: bool,
+        sync_linked_servers: bool,
+    },
+    Adjust {
+        /// The path as the list row encoded it.
+        path: String,
+        pin: bool,
+    },
+    Answer {
+        answer: String,
+    },
+    Undo,
+    Finish,
+    Cancel,
+    Recover,
+}
+
+/// An isolation change refused because a host is running, while the dialog
+/// that offers to stop that host is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefusedIsolation {
+    /// The host whose isolation the change was for.
+    host: InstalledHost,
+    /// The change the worker refused, which is also the stop's request.
+    request: u64,
+    /// The host that has to stop first.
+    running: InstalledHost,
+    name: String,
+    retry: IsolationRetry,
+}
+
 /// One host's isolation setup, as far as this window has it.
 #[derive(Debug, Default)]
 struct IsolationSetup {
@@ -1497,6 +1535,9 @@ struct IsolationFlowState {
     /// from any view of any host, is refused here before a second command can
     /// be queued behind it.
     pending: Option<PendingIsolation>,
+    /// What the pending change, or the last one, was asked to do.
+    retry: Option<IsolationRetry>,
+    refused: Option<RefusedIsolation>,
 }
 
 impl IsolationFlowState {
@@ -3776,9 +3817,18 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
             else {
                 return;
             };
-            let Some(request) =
-                claim_isolation_change(&weak, &mut state, host, IsolationMutation::Start)
-            else {
+            let Some(request) = claim_isolation_change(
+                &weak,
+                &mut state,
+                host,
+                IsolationMutation::Start,
+                IsolationRetry::Start {
+                    accept_unrecorded,
+                    accept_missing,
+                    accept_unknown,
+                    sync_linked_servers,
+                },
+            ) else {
                 return;
             };
             send(
@@ -3808,9 +3858,16 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
         let Some(generation) = answerable(&state, host) else {
             return;
         };
-        let Some(request) =
-            claim_isolation_change(&weak, &mut state, host, IsolationMutation::Adjust)
-        else {
+        let Some(request) = claim_isolation_change(
+            &weak,
+            &mut state,
+            host,
+            IsolationMutation::Adjust,
+            IsolationRetry::Adjust {
+                path: path.to_string(),
+                pin,
+            },
+        ) else {
             return;
         };
         send(
@@ -3836,9 +3893,15 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
         let Some(generation) = answerable(&state, host) else {
             return;
         };
-        let Some(request) =
-            claim_isolation_change(&weak, &mut state, host, IsolationMutation::Answer)
-        else {
+        let Some(request) = claim_isolation_change(
+            &weak,
+            &mut state,
+            host,
+            IsolationMutation::Answer,
+            IsolationRetry::Answer {
+                answer: answer.to_string(),
+            },
+        ) else {
             return;
         };
         send(
@@ -3867,9 +3930,13 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
         let Some(generation) = answerable(&state, host) else {
             return;
         };
-        let Some(request) =
-            claim_isolation_change(&weak, &mut state, host, IsolationMutation::Undo)
-        else {
+        let Some(request) = claim_isolation_change(
+            &weak,
+            &mut state,
+            host,
+            IsolationMutation::Undo,
+            IsolationRetry::Undo,
+        ) else {
             return;
         };
         send(
@@ -3893,9 +3960,13 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
         if state.setup(host).is_some_and(|setup| setup.unreconciled) {
             return;
         }
-        let Some(request) =
-            claim_isolation_change(&weak, &mut state, host, IsolationMutation::Finish)
-        else {
+        let Some(request) = claim_isolation_change(
+            &weak,
+            &mut state,
+            host,
+            IsolationMutation::Finish,
+            IsolationRetry::Finish,
+        ) else {
             return;
         };
         let generation = state.generation_of(host);
@@ -3924,9 +3995,13 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
         else {
             return;
         };
-        let Some(request) =
-            claim_isolation_change(&weak, &mut state, host, IsolationMutation::Recover)
-        else {
+        let Some(request) = claim_isolation_change(
+            &weak,
+            &mut state,
+            host,
+            IsolationMutation::Recover,
+            IsolationRetry::Recover,
+        ) else {
             return;
         };
         send(
@@ -3962,9 +4037,13 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
             return;
         };
         let mut state = state.borrow_mut();
-        let Some(request) =
-            claim_isolation_change(&weak, &mut state, host, IsolationMutation::Cancel)
-        else {
+        let Some(request) = claim_isolation_change(
+            &weak,
+            &mut state,
+            host,
+            IsolationMutation::Cancel,
+            IsolationRetry::Cancel,
+        ) else {
             return;
         };
         let generation = state.generation_of(host);
@@ -3973,6 +4052,34 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
             Command::CancelIsolation {
                 host,
                 generation,
+                request,
+            },
+        );
+    });
+
+    let sender = commands.clone();
+    let views = workspace.clone();
+    let weak = ui.as_weak();
+    ui.on_stop_running_host(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        if ui.get_host_running_stopping() {
+            return;
+        }
+        let Some((running, request)) = views
+            .isolation
+            .borrow()
+            .refused
+            .as_ref()
+            .map(|refused| (refused.running, refused.request))
+        else {
+            return;
+        };
+        ui.set_host_running_stopping(true);
+        ui.set_modal_error(SharedString::default());
+        send(
+            &sender,
+            Command::StopHostAndWait {
+                host: running,
                 request,
             },
         );
@@ -8607,11 +8714,13 @@ fn claim_isolation_change(
     state: &mut IsolationFlowState,
     host: InstalledHost,
     mutation: IsolationMutation,
+    retry: IsolationRetry,
 ) -> Option<u64> {
     if state.pending.is_none() && refuse_while_host_changes(ui) {
         return None;
     }
     let request = state.dispatch(host, mutation)?;
+    state.retry = Some(retry);
     if let Some(ui) = ui.upgrade() {
         ui.set_host_busy_kind(isolation_host_kind(host).into());
         ui.set_host_busy_id(host.id().into());
@@ -9975,6 +10084,17 @@ fn apply_event(
             surface,
             message,
         } => apply_host_error(workspace, host, surface, message),
+        Event::IsolationHostRunning {
+            host,
+            request,
+            running,
+            name,
+        } => apply_isolation_host_running(ui, workspace, host, request, running, name),
+        Event::HostStopSettled {
+            host,
+            request,
+            stopped,
+        } => apply_host_stop_settled(ui, workspace, host, request, stopped),
         Event::BackendUnavailable(message) => apply_backend_unavailable(ui, message),
         Event::CloseModal(scope) => close_modal_for(ui, scope),
         // A new instance is what the user was just looking at the dialog for, so its card is scrolled into view.
@@ -12028,6 +12148,122 @@ fn apply_backend_unavailable(ui: &AppWindow, message: String) {
     ui.set_loading(false);
 }
 
+/// Offers to stop the running host that refused an isolation change, then
+/// run the change again.
+///
+/// A dialog the user has open for something else is left alone: the refusal is
+/// then shown on the host's Isolation surface, where it was always readable.
+fn apply_isolation_host_running(
+    ui: &AppWindow,
+    workspace: &Workspace,
+    host: InstalledHost,
+    request: u64,
+    running: InstalledHost,
+    name: String,
+) {
+    let retry = {
+        let flow = workspace.isolation.borrow();
+        flow.pending
+            .filter(|pending| pending.request == request)
+            .and(flow.retry.clone())
+    };
+    let modal = ui.get_modal();
+    let free = modal.is_empty() || modal == "host-running";
+    let Some(retry) = retry.filter(|_| free) else {
+        let message = lookup_args("error-isolation-host-running", [("host", Arg::from(name))]);
+        apply_host_error(
+            workspace,
+            host,
+            backend::HostErrorSurface::Isolation,
+            message,
+        );
+        return;
+    };
+    ui.set_host_running_kind(isolation_host_kind(running).into());
+    ui.set_host_running_name(name.clone().into());
+    ui.set_host_running_stopping(false);
+    ui.set_modal_error(SharedString::default());
+    ui.set_modal("host-running".into());
+    workspace.isolation.borrow_mut().refused = Some(RefusedIsolation {
+        host,
+        request,
+        running,
+        name,
+        retry,
+    });
+}
+
+/// Runs the refused isolation change again once the host that refused it has
+/// stopped, or says that it did not stop and keeps the offer open.
+fn apply_host_stop_settled(
+    ui: &AppWindow,
+    workspace: &Workspace,
+    running: InstalledHost,
+    request: u64,
+    stopped: bool,
+) {
+    let refused = workspace
+        .isolation
+        .borrow()
+        .refused
+        .clone()
+        .filter(|refused| refused.request == request && refused.running == running);
+    let Some(refused) = refused else { return };
+    ui.set_host_running_stopping(false);
+    if ui.get_modal() != "host-running" {
+        // The user closed the dialog while the host was stopping: the change
+        // they walked away from is not run.
+        workspace.isolation.borrow_mut().refused = None;
+        return;
+    }
+    if !stopped {
+        ui.set_modal_error(
+            lookup_args(
+                "gui-host-running-not-stopped",
+                [("value", Arg::from(refused.name))],
+            )
+            .into(),
+        );
+        return;
+    }
+    workspace.isolation.borrow_mut().refused = None;
+    ui.set_modal(SharedString::default());
+    ui.set_modal_error(SharedString::default());
+    rerun_isolation_change(ui, refused.host, &refused.retry);
+}
+
+/// Asks for an isolation change again through the same controls the user used,
+/// so everything that gates the change is checked again.
+fn rerun_isolation_change(ui: &AppWindow, host: InstalledHost, retry: &IsolationRetry) {
+    let kind = SharedString::from(isolation_host_kind(host));
+    let id = SharedString::from(host.id());
+    match retry {
+        IsolationRetry::Start {
+            accept_unrecorded,
+            accept_missing,
+            accept_unknown,
+            sync_linked_servers,
+        } => ui.invoke_start_isolation(
+            kind,
+            id,
+            *accept_unrecorded,
+            *accept_missing,
+            *accept_unknown,
+            *sync_linked_servers,
+        ),
+        IsolationRetry::Adjust { path, pin } => {
+            ui.invoke_adjust_isolation_round(kind, id, path.as_str().into(), *pin);
+        }
+        IsolationRetry::Answer { answer } => {
+            ui.invoke_answer_isolation(kind, id, answer.as_str().into());
+        }
+        IsolationRetry::Undo => ui.invoke_undo_isolation(kind, id),
+        IsolationRetry::Finish => ui.invoke_finish_isolation(kind, id),
+        IsolationRetry::Cancel => ui.invoke_cancel_isolation(kind, id),
+        IsolationRetry::Recover => ui.invoke_retry_isolation_recovery(kind, id),
+    }
+}
+
 /// Shows a failure on the one surface of the one host it is about. Every pane
 /// showing that surface of that host reads it; no other host's pane does.
 fn apply_host_error(
@@ -13751,6 +13987,131 @@ mod tests {
             commands.try_recv(),
             Ok(Command::CancelIsolation { .. })
         ));
+    }
+
+    /// Answers the round, has the worker refuse it because the host is
+    /// running, and returns the request that was refused.
+    fn answer_refused_while_running(
+        ui: &AppWindow,
+        workspace: &Workspace,
+        commands: &std::sync::mpsc::Receiver<Command>,
+        host: InstalledHost,
+        answer: &str,
+    ) -> u64 {
+        let (kind, id) = kind_and_id(host);
+        apply_isolation_data(workspace, isolation_data(&host.id(), true, "round"));
+        ui.invoke_answer_isolation(kind, id, answer.into());
+        let Ok(Command::AnswerIsolation { request, .. }) = commands.try_recv() else {
+            panic!("the answer is sent");
+        };
+        apply_isolation_host_running(ui, workspace, host, request, host, "Pack".to_owned());
+        assert!(workspace.isolation.borrow_mut().settle(request));
+        clear_host_busy(ui);
+        request
+    }
+
+    #[test]
+    fn a_change_refused_by_a_running_host_offers_to_stop_it_and_runs_again_after() {
+        let (ui, workspace, commands, host) = isolation_window();
+        let request = answer_refused_while_running(&ui, &workspace, &commands, host, "gone");
+
+        assert_eq!(ui.get_modal(), "host-running");
+        assert_eq!(ui.get_host_running_name(), "Pack");
+        assert_eq!(ui.get_host_running_kind(), "client");
+        assert_eq!(first_view(&ui).isolation_error, "", "a dialog, not a line");
+
+        ui.invoke_stop_running_host();
+        ui.invoke_stop_running_host();
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert_eq!(sent.len(), 1, "stopping is asked once: {sent:?}");
+        assert!(
+            matches!(&sent[0], Command::StopHostAndWait { host: stopped, request: asked }
+                if *stopped == host && *asked == request)
+        );
+        assert!(ui.get_host_running_stopping());
+
+        apply_host_stop_settled(&ui, &workspace, host, request, true);
+
+        assert_eq!(ui.get_modal(), "");
+        assert!(!ui.get_host_running_stopping());
+        let Ok(Command::AnswerIsolation {
+            request: again,
+            answer,
+            ..
+        }) = commands.try_recv()
+        else {
+            panic!("the refused answer is asked again");
+        };
+        assert_ne!(again, request, "it is a new change");
+        assert!(matches!(
+            answer,
+            ephervex_core::RoundAnswer::DidNotReproduce
+        ));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_host_that_did_not_stop_keeps_the_offer_open_and_runs_nothing() {
+        let (ui, workspace, commands, host) = isolation_window();
+        let request = answer_refused_while_running(&ui, &workspace, &commands, host, "present");
+        ui.invoke_stop_running_host();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::StopHostAndWait { .. })
+        ));
+
+        apply_host_stop_settled(&ui, &workspace, host, request, false);
+
+        assert_eq!(ui.get_modal(), "host-running");
+        assert!(!ui.get_host_running_stopping());
+        assert!(ui.get_modal_error().contains("Pack"));
+        assert!(commands.try_recv().is_err());
+        ui.invoke_stop_running_host();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::StopHostAndWait { .. })
+        ));
+    }
+
+    #[test]
+    fn a_dialog_closed_while_the_host_stops_does_not_run_the_change() {
+        let (ui, workspace, commands, host) = isolation_window();
+        let request = answer_refused_while_running(&ui, &workspace, &commands, host, "present");
+        ui.invoke_stop_running_host();
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::StopHostAndWait { .. })
+        ));
+        ui.set_modal(SharedString::default());
+
+        apply_host_stop_settled(&ui, &workspace, host, request, true);
+
+        assert!(commands.try_recv().is_err());
+        assert!(workspace.isolation.borrow().refused.is_none());
+    }
+
+    #[test]
+    fn a_refusal_does_not_replace_a_dialog_the_user_has_open() {
+        let (ui, workspace, commands, host) = isolation_window();
+        ui.set_modal("rename".into());
+        let (kind, id) = kind_and_id(host);
+        apply_isolation_data(&workspace, isolation_data(&host.id(), true, "round"));
+        ui.invoke_undo_isolation(kind, id);
+        let Ok(Command::UndoIsolation { request, .. }) = commands.try_recv() else {
+            panic!("the undo is sent");
+        };
+
+        apply_isolation_host_running(&ui, &workspace, host, request, host, "Pack".to_owned());
+
+        assert_eq!(ui.get_modal(), "rename");
+        assert_eq!(
+            first_view(&ui).isolation_error,
+            lookup_args(
+                "error-isolation-host-running",
+                [("host", Arg::from("Pack".to_owned()))]
+            )
+        );
+        assert!(workspace.isolation.borrow().refused.is_none());
     }
 
     #[test]

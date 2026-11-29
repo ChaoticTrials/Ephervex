@@ -124,7 +124,11 @@ also relevant.
 
 The affected host must be stopped before a session starts or resumes, or a round
 is answered, undone, finished, or canceled. When linked servers are kept in
-step, they must be stopped too. The workspace header continues to provide
+step, they must be stopped too. When the desktop is asked to change a round
+while one of them is running, a dialog names that host by its name and offers
+**Stop and continue**: it stops the host and, once it has stopped, asks for the
+same change again. The command line refuses with the same name and leaves
+stopping the host to the user. The workspace header continues to provide
 the client's launch/stop action or the server's start/stop/restart actions while
 the Isolation tab is open. Launching while a round waits for an answer remains
 available. While Ephervex is starting the session, applying or restoring a round,
