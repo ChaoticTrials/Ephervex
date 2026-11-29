@@ -402,13 +402,10 @@ pub enum CoreError {
     #[error("both `{}` and its disabled twin exist", path.display())]
     ModSpellingOccupied { path: PathBuf },
 
-    /// Asked to delete a jar the launcher installed and records.
+    /// Asked to delete a jar whose entry does not allow deleting the file.
     ///
-    /// Deleting a file is only ever offered for a jar somebody put in `mods/`
-    /// themselves. Taking a launcher-owned mod out of an instance is a removal,
-    /// which resolves what the mod's dependencies leave orphaned and retires
-    /// the files so the change can be undone; deleting the jar underneath that
-    /// record would leave the instance describing a mod it no longer has.
+    /// Raised when `ModMutability::can_delete_file` is false for the entry.
+    /// Every origin allows it today, so this guards a future restriction.
     #[error("`{}` was installed by Ephervex, so it is not deleted this way", path.display())]
     ModNotHandPlaced { path: PathBuf },
 

@@ -409,28 +409,28 @@ impl App {
 
     /// Deletes one mod's jar, leaving the instance's desired state alone.
     ///
-    /// Offered for the two kinds of file where taking the jar away is not a
-    /// claim about what the instance should contain:
+    /// Works for any recorded jar, whatever chose it
+    /// ([`ModMutability::can_delete_file`](crate::mutation::ModMutability::can_delete_file)),
+    /// because taking the jar away is not a claim about what the instance
+    /// should contain. What happens to the file depends on its origin:
     ///
-    /// * **a jar somebody put in `mods/` themselves**, which the launcher does
-    ///   not own. There is no catalog to fetch it from and no record to repair
-    ///   it from, so nothing but the user can decide it has served its purpose,
-    ///   and the adopted recipe entry goes with it. That entry exists only to
-    ///   remember what a digest lookup found out about a jar, so once the jar
-    ///   is gone it describes nothing.
-    /// * **a file the imported pack declares.** The declaration stays exactly
-    ///   as imported and the jar is kept in the host's put-aside directory, so
-    ///   the mod is restorable rather than gone ([`Self::restore_mod_file`]),
-    ///   even when the recipe records no address to fetch it from, and a server
-    ///   built from the recipe still contains it. Putting a pack's mod aside to
-    ///   find which one crashes is the workflow this launcher exists for
-    ///   (ADR 0019).
+    /// * **a jar somebody put in `mods/` themselves** is removed from disk. The
+    ///   launcher does not own it, there is no catalog to fetch it from and no
+    ///   record to repair it from, so nothing but the user can decide it has
+    ///   served its purpose, and the adopted recipe entry goes with it. That
+    ///   entry exists only to remember what a digest lookup found out about a
+    ///   jar, so once the jar is gone it describes nothing.
+    /// * **every other jar**, whether the imported pack declares it or the
+    ///   launcher installed it, is kept in the host's put-aside directory. Its
+    ///   recipe entry stays exactly as it was, so the mod is restorable rather
+    ///   than gone ([`Self::restore_mod_file`]), even when the recipe records
+    ///   no address to fetch it from, and a server built from the recipe still
+    ///   contains it. Putting a mod aside to find which one crashes is the
+    ///   workflow this launcher exists for (ADR 0019).
     ///
-    /// Refuses everything else. Taking a mod the launcher chose out of an
-    /// instance is a removal, which resolves what its dependencies leave
-    /// orphaned and retires the files so the change can be undone; deleting the
-    /// jar underneath that record would leave the instance describing a mod it
-    /// does not have and nothing to say why.
+    /// Deleting is distinct from removing a mod the launcher chose, which
+    /// changes the instance's desired state, resolves what its dependencies
+    /// leave orphaned and retires the files so the change can be undone.
     pub fn delete_mod_file(&self, host: InstalledHost, logical_path: &Path) -> CoreResult<()> {
         self.refuse_mod_change_during_isolation(host)?;
         self.delete_mod_files_together(host, &[logical_path])
