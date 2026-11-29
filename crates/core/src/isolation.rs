@@ -267,8 +267,32 @@ pub struct IsolationRound {
 /// A pair of observations that cannot both describe a monotonic reproduction.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoundContradiction {
-    pub reproducing_round: u32,
+    /// The earlier round that reproduced the issue, or `None` when the
+    /// conflict is with the premise that the starting configuration does.
+    #[serde(with = "starting_configuration_round")]
+    pub reproducing_round: Option<u32>,
     pub conflicting_round: u32,
+}
+
+/// Stores the starting configuration as round 0, which no round ever has, so
+/// the session format stays a plain number.
+mod starting_configuration_round {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    // serde's `with` hook fixes this signature.
+    #[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)]
+    pub(super) fn serialize<S: Serializer>(
+        round: &Option<u32>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(round.unwrap_or(0))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u32>, D::Error> {
+        Ok(Some(u32::deserialize(deserializer)?).filter(|round| *round != 0))
+    }
 }
 
 /// A completed observation retained for audit and undo.
@@ -1490,7 +1514,7 @@ fn advance_search(session: &mut IsolationSession, answer: RoundAnswer) {
             // the recorded non-reproduction remains undoable, but cannot be
             // presented as a successful result.
             session.contradiction = Some(RoundContradiction {
-                reproducing_round: 0,
+                reproducing_round: None,
                 conflicting_round: current.index,
             });
         }
@@ -1820,7 +1844,7 @@ fn contradiction_for(
             .all(|suspect| current.enabled_roots.contains(suspect))
     {
         return Some(RoundContradiction {
-            reproducing_round: 0,
+            reproducing_round: None,
             conflicting_round,
         });
     }
@@ -1833,7 +1857,7 @@ fn contradiction_for(
         reproduced
             .is_subset(&current)
             .then_some(RoundContradiction {
-                reproducing_round: record.round.index,
+                reproducing_round: Some(record.round.index),
                 conflicting_round,
             })
     })
@@ -2167,5 +2191,29 @@ mod tests {
         ));
         // The refusal released the gate it took.
         drop(crate::host_recipe_gate::hold_blocking(app.registry(), host).expect("the gate"));
+    }
+
+    #[test]
+    fn a_contradiction_with_the_starting_configuration_is_stored_without_a_round_number() {
+        let stored = RoundContradiction {
+            reproducing_round: None,
+            conflicting_round: 3,
+        };
+        let json = serde_json::to_string(&stored).expect("serialize");
+        assert_eq!(json, r#"{"reproducing_round":0,"conflicting_round":3}"#);
+        assert_eq!(
+            serde_json::from_str::<RoundContradiction>(&json).expect("deserialize"),
+            stored
+        );
+
+        let earlier = RoundContradiction {
+            reproducing_round: Some(2),
+            conflicting_round: 3,
+        };
+        let json = serde_json::to_string(&earlier).expect("serialize");
+        assert_eq!(
+            serde_json::from_str::<RoundContradiction>(&json).expect("deserialize"),
+            earlier
+        );
     }
 }

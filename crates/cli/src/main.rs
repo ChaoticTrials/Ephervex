@@ -5558,14 +5558,25 @@ fn print_isolation_step(step: IsolationStep, json: bool) -> anyhow::Result<()> {
             outln!("Run `ephervex mod isolate finish` with the same host option to keep it.");
         }
         IsolationStep::Contradiction(contradiction) => {
-            outln!(
-                "Rounds {} and {} cannot both be right. Undo the latest answer and test again.",
-                contradiction.reproducing_round,
-                contradiction.conflicting_round
-            );
+            outln!("{}", isolation_contradiction_message(&contradiction));
         }
     }
     Ok(())
+}
+
+/// Says which answers cannot both be right. The starting configuration is not
+/// a round, so a conflict with it names only the round that disagrees.
+fn isolation_contradiction_message(contradiction: &ephervex_core::RoundContradiction) -> String {
+    match contradiction.reproducing_round {
+        Some(reproducing) => format!(
+            "Rounds {reproducing} and {} cannot both be right. Undo the latest answer and test again.",
+            contradiction.conflicting_round
+        ),
+        None => format!(
+            "Round {} contradicts the starting configuration, which had the issue. Undo the latest answer and test again.",
+            contradiction.conflicting_round
+        ),
+    }
 }
 
 /// Prints what a finished session kept, for people rather than scripts.
@@ -5752,11 +5763,7 @@ fn print_isolation_status(session: &IsolationSession) {
     if let Some(round) = &session.current_round {
         print_isolation_round(round);
     } else if let Some(contradiction) = &session.contradiction {
-        outln!(
-            "Rounds {} and {} cannot both be right. Undo the latest answer and test again.",
-            contradiction.reproducing_round,
-            contradiction.conflicting_round
-        );
+        outln!("{}", isolation_contradiction_message(contradiction));
     } else if let Some(outcome) = &session.outcome {
         outln!(
             "Isolation is ready to finish ({}), with {} enabled files.",

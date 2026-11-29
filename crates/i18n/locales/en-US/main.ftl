@@ -1473,6 +1473,7 @@ gui-isolation-history = Answer history
 gui-isolation-history-entry = Round { $round }, { $answer }, { $kind }, { $count } enabled
 gui-isolation-reduced-confidence = Some dependency relationships were unknown during this search, or a round could not be tested. The remaining set is useful for testing, but it does not prove that other related mods are uninvolved.
 gui-isolation-contradiction = An earlier answer and this one cannot both be right.
+gui-isolation-contradiction-starting-configuration = This answer contradicts the starting configuration, which had the issue.
 gui-isolation-contradiction-detail = Undo the latest answer, test the restored configuration again, and then continue.
 gui-isolation-ready = Result ready
 gui-isolation-ready-summary = The smallest tested candidate set is ready to review and finish.

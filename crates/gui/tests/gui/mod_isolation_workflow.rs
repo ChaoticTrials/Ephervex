@@ -786,7 +786,10 @@ fn result_separates_testable_candidates_from_untested_pins_and_dependencies() {
     let ui = window();
     client_workspace(&ui);
     support::set_surface(&ui, 1, "Isolation");
-    support::update_host(&ui, 0, |view| view.isolation_phase = "contradiction".into());
+    support::update_host(&ui, 0, |view| {
+        view.isolation_phase = "contradiction".into();
+        view.isolation_summary = lookup("gui-isolation-contradiction").into();
+    });
     settle(&ui);
     assert!(visible(&ui, &lookup("gui-isolation-contradiction")));
     assert!(
@@ -794,6 +797,14 @@ fn result_separates_testable_candidates_from_untested_pins_and_dependencies() {
             .accessible_enabled()
             .expect("the undo button reports whether it is enabled")
     );
+
+    let starting = lookup("gui-isolation-contradiction-starting-configuration");
+    support::update_host(&ui, 0, |view| {
+        view.isolation_summary = starting.clone().into();
+    });
+    settle(&ui);
+    assert!(visible(&ui, &starting));
+    assert!(!visible(&ui, &lookup("gui-isolation-contradiction")));
 
     support::update_host(&ui, 0, |view| view.isolation_phase = "result".into());
     support::update_host(&ui, 0, |view| {

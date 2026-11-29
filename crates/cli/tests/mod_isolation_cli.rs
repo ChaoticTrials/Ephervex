@@ -287,6 +287,56 @@ fn the_cli_refuses_an_answer_for_mods_the_host_no_longer_has_until_resumed() {
     assert_eq!(answered["value"]["index"], 2);
 }
 
+#[test]
+fn an_answer_that_contradicts_the_starting_configuration_names_only_its_own_round() {
+    let sandbox = Sandbox::new();
+    let (instance, _root) = create_instance(&sandbox, "Isolation CLI premise");
+    let host = ["--instance", instance.as_str()];
+    sandbox.json(&[
+        "--json",
+        "mod",
+        "isolate",
+        "start",
+        host[0],
+        host[1],
+        "--keep",
+        "mods/pin.jar",
+    ]);
+    let enabled_all = sandbox.run(&[
+        "mod",
+        "isolate",
+        "enable",
+        host[0],
+        host[1],
+        "mods/a.jar",
+        "mods/b.jar",
+        "mods/c.jar",
+        "mods/d.jar",
+        "mods/e.jar",
+    ]);
+    assert!(
+        enabled_all.status.success(),
+        "{}",
+        String::from_utf8_lossy(&enabled_all.stderr)
+    );
+
+    let answered = sandbox.run(&["mod", "isolate", "answer", host[0], host[1], "issue-gone"]);
+    assert!(answered.status.success());
+    let message = "Round 1 contradicts the starting configuration, which had the issue.";
+    assert!(
+        String::from_utf8_lossy(&answered.stdout).contains(message),
+        "{}",
+        String::from_utf8_lossy(&answered.stdout)
+    );
+    assert!(!String::from_utf8_lossy(&answered.stdout).contains("Rounds 0"));
+
+    let status = sandbox.run(&["mod", "isolate", "status", host[0], host[1]]);
+    assert!(status.status.success());
+    let status_text = String::from_utf8_lossy(&status.stdout);
+    assert!(status_text.contains(message), "{status_text}");
+    assert!(!status_text.contains("Rounds 0"));
+}
+
 /// An installed server linked to `instance`, declaring the same mods.
 fn linked_server(sandbox: &Sandbox, instance: &str) -> (String, PathBuf) {
     let registry = Registry::open(sandbox.paths()).expect("open the registry");

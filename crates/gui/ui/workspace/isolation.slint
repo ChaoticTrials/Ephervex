@@ -386,7 +386,7 @@ export component IsolationSurface inherits Rectangle {
     }
     if root.phase == "contradiction" : VerticalLayout {
         spacing: 12px;
-        Heading { text: GuiI18n.text("gui-isolation-contradiction"); }
+        Heading { text: root.summary; }
         BodyText { text: GuiI18n.text("gui-isolation-contradiction-detail"); color: Theme.danger; wrap: word-wrap; }
         if root.recovery != "" : IsolationRecoveryNotice { recovery: root.recovery; detail: root.recovery-detail; busy: root.busy; retry => { root.retry-recovery(); } }
         IsolationHistory { items: root.history; }

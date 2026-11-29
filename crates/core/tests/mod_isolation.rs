@@ -1262,7 +1262,7 @@ fn contradictory_superset_answer_stops_until_undo() {
     else {
         panic!("contradiction");
     };
-    assert_eq!(contradiction.reproducing_round, 1);
+    assert_eq!(contradiction.reproducing_round, Some(1));
     assert!(
         app.isolation_state(fixture.host)
             .unwrap()

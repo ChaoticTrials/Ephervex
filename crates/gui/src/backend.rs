@@ -9131,7 +9131,7 @@ fn isolation_session_data(session: &IsolationSession) -> IsolationData {
         summary: if phase == "round" {
             lookup_args("gui-isolation-round-summary", [("round", Arg::from(round))])
         } else if phase == "contradiction" {
-            lookup("gui-isolation-contradiction")
+            isolation_contradiction_summary(session)
         } else {
             lookup("gui-isolation-ready-summary")
         },
@@ -9139,6 +9139,20 @@ fn isolation_session_data(session: &IsolationSession) -> IsolationData {
         recovery_detail: String::new(),
         basis: None,
     }
+}
+
+/// Names what the latest answer contradicts. The starting configuration is not
+/// a round, so a conflict with it does not point at an earlier answer.
+fn isolation_contradiction_summary(session: &IsolationSession) -> String {
+    let starting_configuration = session
+        .contradiction
+        .as_ref()
+        .is_some_and(|contradiction| contradiction.reproducing_round.is_none());
+    lookup(if starting_configuration {
+        "gui-isolation-contradiction-starting-configuration"
+    } else {
+        "gui-isolation-contradiction"
+    })
 }
 
 fn isolation_history(session: &IsolationSession) -> Vec<String> {
