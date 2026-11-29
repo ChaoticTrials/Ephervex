@@ -948,6 +948,9 @@ export struct HostView {
     mods: [ModRow],
     mods-query: string,
     mods-notice: string,
+    // Whether a provider lookup for the list's names, artwork, and versions
+    // is running or about to be.
+    mods-refreshing: bool,
     // A client's catalog browser: the catalog shown, the search on
     // screen, and its results.
     browser-provider: string,

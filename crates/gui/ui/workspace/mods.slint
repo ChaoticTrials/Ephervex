@@ -3,7 +3,7 @@
 import { ListView, ScrollView } from "std-widgets.slint";
 import { ModArtwork } from "../components/artwork.slint";
 import { ContextTouchArea, PopupMenu } from "../components/menus.slint";
-import { AppButton, EmptyState, IconButton, Pill, TextField, Toggle } from "../components/controls.slint";
+import { AppButton, BusySpinner, EmptyState, IconButton, Pill, TextField, Toggle } from "../components/controls.slint";
 import { BodyText, Heading } from "../components/text.slint";
 import { GuiI18n } from "../globals.slint";
 import { HostView, ImpactRow, LinkedTargetRow, ModRow, RelationRow } from "../models.slint";
@@ -452,10 +452,15 @@ export component ManagedModsPanel inherits Rectangle {
                 edited(text) => { root.filter(text); }
             }
             AppButton { text: GuiI18n.text("gui-add-local-mods"); enabled: !root.read-only; hint: GuiI18n.text("gui-available-after-import"); clicked => { root.add-jars(); } }
-            IconButton { icon: @image-url("../../../../assets/icons/refresh.svg"); accessible-name: GuiI18n.text("gui-refresh-mod-details"); lift: Theme.shadow-offset-card; enabled: !root.read-only; hint: GuiI18n.text("gui-available-after-import"); clicked => { root.refresh(); } }
+            IconButton { icon: @image-url("../../../../assets/icons/refresh.svg"); accessible-name: GuiI18n.text("gui-refresh-mod-details"); lift: Theme.shadow-offset-card; enabled: !root.read-only && !root.host.mods-refreshing; hint: root.host.mods-refreshing ? GuiI18n.text("gui-hint-mods-refreshing") : GuiI18n.text("gui-available-after-import"); clicked => { root.refresh(); } }
             if root.can-add : AppButton { text: GuiI18n.text("gui-add-mods"); tone: "primary"; icon: @image-url("../../../../assets/icons/add.svg"); clicked => { root.add-mods(); } }
         }
         @children
+        if root.host.mods-refreshing : HorizontalLayout {
+            spacing: 8px;
+            VerticalLayout { alignment: center; BusySpinner { width: 16px; height: 16px; } }
+            BodyText { text: GuiI18n.text("gui-mods-refreshing"); color: Theme.text-muted; font-size: Theme.caption-size; wrap: word-wrap; }
+        }
         if root.host.mods-notice != "" : BodyText { text: root.host.mods-notice; color: Theme.text-muted; font-size: Theme.caption-size; wrap: word-wrap; }
         if root.host.mods.length == 0 : EmptyState {
             icon: @image-url("../../../../assets/icons/semantic-mod.svg");

@@ -1637,6 +1637,30 @@ pub struct ManagedModsData {
     /// A localized note when provider metadata could not be fetched, empty
     /// otherwise. Never a reason to withhold the list.
     pub notice: String,
+    /// The provider lookup this list is the answer to, or zero for the
+    /// recorded list that is read without asking a provider.
+    ///
+    /// Lookups overlap, and each reply is applied only if no newer lookup's
+    /// reply has been (see [`Event::ModLookup`]).
+    pub lookup: u64,
+}
+
+/// How one provider lookup for a host's mods has got to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModLookupOutcome {
+    /// The lookup is running. Its list follows as [`Event::ManagedMods`]
+    /// carrying the same sequence.
+    Started,
+    /// The lookup ended without a list. The message is already localized.
+    Failed(String),
+}
+
+/// A provider lookup for one host's mods, numbered in the order it started.
+#[derive(Debug, Clone)]
+pub struct ModLookupData {
+    pub host: InstalledHost,
+    pub sequence: u64,
+    pub outcome: ModLookupOutcome,
 }
 
 #[derive(Debug, Clone)]
@@ -2135,6 +2159,9 @@ pub enum Event {
         unverifiable: usize,
     },
     ManagedMods(ManagedModsData),
+    /// A provider lookup for a host's mods started or failed, so the list can
+    /// say it is refreshing and keep what it already shows if the lookup fails.
+    ModLookup(ModLookupData),
     /// What a set of dropped files would do, and what has to be asked first.
     LocalModPlan(LocalModPlanData),
     /// The mods a copy would inherit without their jars, so the user can say
@@ -7855,7 +7882,13 @@ fn send_host_mods(
                 refresh_enriched_host_mods(app.paths().clone(), events, host);
             }
         }
-        Err(error) => send_error(events, &error),
+        Err(error) => {
+            send_error(events, &error);
+            // A refresh the window is waiting on ends here instead of never.
+            if force {
+                send_mod_lookup_failure(events, host, next_mod_lookup_sequence());
+            }
+        }
     }
 }
 
@@ -14200,31 +14233,59 @@ fn refresh_enriched_mods(paths: Paths, events: &Sender<Event>, instance: Instanc
     refresh_enriched_host_mods(paths, events, InstalledHost::Instance(instance));
 }
 
+/// Numbers provider lookups across every host in the order they start, so a
+/// reply that finishes after a newer lookup's can be told apart and dropped.
+static MOD_LOOKUP_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_mod_lookup_sequence() -> u64 {
+    MOD_LOOKUP_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+fn send_mod_lookup_failure(events: &Sender<Event>, host: InstalledHost, sequence: u64) {
+    let _ = events.send(Event::ModLookup(ModLookupData {
+        host,
+        sequence,
+        outcome: ModLookupOutcome::Failed(lookup("gui-mod-lookup-failed")),
+    }));
+}
+
 fn refresh_enriched_host_mods(paths: Paths, events: &Sender<Event>, host: InstalledHost) {
-    spawn_detached(paths, events.clone(), move |app, events, runtime| {
-        let enriched = runtime.block_on(app.enriched_host_mods(
-            host,
-            &OperationReporter::silent("managed-mods"),
-            &CancellationToken::new(),
-        ));
-        match enriched {
-            Ok(snapshot) => {
-                let review = app.crash_review(host).ok().flatten();
-                let _ = events.send(Event::ManagedMods(managed_mods_data(
-                    &snapshot,
-                    review.as_ref(),
-                )));
-                // Identities and relations may have just been recorded.
-                send_isolation_basis(&app, host, &events);
+    let sequence = next_mod_lookup_sequence();
+    // Sent from the calling thread, ahead of the lookup's own thread, so the
+    // window learns of the lookup before anything it could answer with.
+    let _ = events.send(Event::ModLookup(ModLookupData {
+        host,
+        sequence,
+        outcome: ModLookupOutcome::Started,
+    }));
+    spawn_detached_with_setup_failure(
+        paths,
+        events.clone(),
+        move |events| send_mod_lookup_failure(events, host, sequence),
+        move |app, events, runtime| {
+            let enriched = runtime.block_on(app.enriched_host_mods(
+                host,
+                &OperationReporter::silent("managed-mods"),
+                &CancellationToken::new(),
+            ));
+            match enriched {
+                Ok(snapshot) => {
+                    let review = app.crash_review(host).ok().flatten();
+                    let mut data = managed_mods_data(&snapshot, review.as_ref());
+                    data.lookup = sequence;
+                    let _ = events.send(Event::ManagedMods(data));
+                    // Identities and relations may have just been recorded.
+                    send_isolation_basis(&app, host, &events);
+                }
+                // The list on screen is correct without the lookup, so it
+                // stays; the window is told so it can say the refresh failed.
+                Err(error) => {
+                    tracing::warn!(%error, "managed mod metadata could not be loaded");
+                    send_mod_lookup_failure(&events, host, sequence);
+                }
             }
-            // Enrichment is decoration. The list the user is already looking at
-            // is correct without it, so this is logged rather than shown as a
-            // failed operation.
-            Err(error) => {
-                tracing::warn!(%error, "managed mod metadata could not be loaded");
-            }
-        }
-    });
+        },
+    );
 }
 
 /// `dialogs` are the ones the operation could still be answering: the planning
@@ -14518,6 +14579,7 @@ fn managed_mods_data(
             MetadataAvailability::Unavailable => lookup("gui-mod-metadata-offline"),
             MetadataAvailability::Local | MetadataAvailability::Provider => String::new(),
         },
+        lookup: 0,
     }
 }
 

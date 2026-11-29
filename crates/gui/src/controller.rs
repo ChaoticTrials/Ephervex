@@ -4636,6 +4636,19 @@ fn register_mod_browser(ui: &AppWindow, commands: &Sender<Command>, workspace: &
         }
     });
 
+    // The button is shown as busy at once, before the backend has answered, so
+    // a second press cannot start a second lookup.
+    let lists = workspace.clone();
+    let sender = commands.clone();
+    ui.on_refresh_mods(move |kind, id| {
+        if let Some(host) = backend::parse_mod_host(&kind, &id)
+            && lists.mods.borrow_mut().request_refresh(host)
+        {
+            mod_views::publish(&lists, &lists.mods.borrow(), host);
+            send(&sender, Command::RefreshMods(host));
+        }
+    });
+
     // Held for the session only. It is a reading preference for one panel, not
     // a setting the launcher has any reason to remember.
     let handle = ui.as_weak();
@@ -5350,13 +5363,6 @@ fn register_mod_state_actions(
     });
 
     let sender = commands.clone();
-    ui.on_refresh_mods(move |kind, id| {
-        if let Some(host) = backend::parse_mod_host(&kind, &id) {
-            send(&sender, Command::RefreshMods(host));
-        }
-    });
-
-    let sender = commands.clone();
     ui.on_disable_suggested_mods(move |id| {
         if let Some(id) = backend::parse_server_id(&id) {
             send(&sender, Command::DisableSuggestedMods(id));
@@ -6033,7 +6039,7 @@ impl Workspace {
         {
             let mut mods = self.mods.borrow_mut();
             mods.set_pending_target(host, target);
-            mods.apply_list(host, rows, lookup("gui-importing-mods-notice"), false);
+            mods.apply_list(host, rows, lookup("gui-importing-mods-notice"), false, 0);
         }
         mod_views::publish(self, &self.mods.borrow(), host);
         self.update(host, |view| {
@@ -9476,8 +9482,25 @@ fn apply_event(
                     managed_mod_rows(data.mods),
                     data.notice,
                     data.mods_are_the_users,
+                    data.lookup,
                 )
             {
+                mod_views::publish(workspace, &workspace.mods.borrow(), host);
+            }
+        }
+        Event::ModLookup(lookup) => {
+            let host = lookup.host;
+            let known = match lookup.outcome {
+                backend::ModLookupOutcome::Started => workspace
+                    .mods
+                    .borrow_mut()
+                    .lookup_started(host, lookup.sequence),
+                backend::ModLookupOutcome::Failed(message) => workspace
+                    .mods
+                    .borrow_mut()
+                    .lookup_failed(host, lookup.sequence, message),
+            };
+            if known {
                 mod_views::publish(workspace, &workspace.mods.borrow(), host);
             }
         }
@@ -15142,16 +15165,18 @@ mod tests {
             ],
             String::new(),
             false,
+            0,
         ));
         assert!(mods.apply_list(
             server,
             vec![mod_row("Lithium", "lithium.jar", "")],
             String::new(),
             false,
+            0,
         ));
         assert!(mods.filter(client, "iris"));
         assert!(
-            !mods.apply_list(client_host(), Vec::new(), String::new(), false),
+            !mods.apply_list(client_host(), Vec::new(), String::new(), false, 0),
             "a list for a host no pane shows lands nowhere"
         );
         drop(mods);
@@ -20913,8 +20938,70 @@ mod tests {
                 mods,
                 mods_are_the_users: false,
                 notice: String::new(),
+                lookup: 0,
             }),
         );
+    }
+
+    /// Refresh starts from the recorded list, which has no names for jars a
+    /// provider named. The rows keep the names they had until the lookup
+    /// answers, and a lookup that fails says so instead of leaving the list
+    /// to look finished.
+    #[test]
+    fn a_refresh_keeps_the_names_on_screen_and_reports_a_failed_lookup() {
+        let (ui, workspace, _commands, server) = server_mods_window();
+        let loads = lookup_args("gui-mod-loads", [("value", Arg::from("Repro Mod"))]);
+        let mut enriched = server_mod("repro", false);
+        enriched.title = "Repro Mod".to_owned();
+        deliver_event(
+            &ui,
+            &workspace,
+            Event::ManagedMods(backend::ManagedModsData {
+                host: server.id(),
+                host_kind: "server".to_owned(),
+                mods: vec![enriched],
+                mods_are_the_users: false,
+                notice: String::new(),
+                lookup: 1,
+            }),
+        );
+        render();
+        assert!(on_screen(&ui, &loads));
+
+        let mut recorded = server_mod("repro", false);
+        recorded.title = "repro.jar".to_owned();
+        recorded.file_name = String::new();
+        recorded.version_known = false;
+        recorded.provider_kind = String::new();
+        deliver_event(
+            &ui,
+            &workspace,
+            Event::ModLookup(backend::ModLookupData {
+                host: server,
+                sequence: 2,
+                outcome: backend::ModLookupOutcome::Started,
+            }),
+        );
+        deliver_listing(&ui, &workspace, server, 0, vec![recorded]);
+        render();
+
+        assert!(on_screen(&ui, &loads), "the name stays while it refreshes");
+        assert!(on_screen(&ui, &lookup("gui-mods-refreshing")));
+
+        deliver_event(
+            &ui,
+            &workspace,
+            Event::ModLookup(backend::ModLookupData {
+                host: server,
+                sequence: 2,
+                outcome: backend::ModLookupOutcome::Failed(lookup("gui-mod-lookup-failed")),
+            }),
+        );
+        render();
+
+        assert!(on_screen(&ui, &loads), "and after it fails");
+        assert!(!on_screen(&ui, &lookup("gui-mods-refreshing")));
+        assert!(on_screen(&ui, &lookup("gui-mod-lookup-failed")));
     }
 
     /// A jar deleted from the list turns into its restore row at once, without

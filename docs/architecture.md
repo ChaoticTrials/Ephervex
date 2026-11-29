@@ -1519,6 +1519,19 @@ a client offers to keep or drop them, and keeps them unless told otherwise.
 The frontends consume one snapshot from the application service and never read a
 recipe, call a provider, or interpret a file name themselves.
 
+The desktop Mods tab paints the recorded list first and the enriched list when
+a lookup answers. Lookups are numbered in the order they start and a reply is
+applied only when no newer lookup's reply has been, so overlapping lookups
+cannot overwrite each other. A list that arrives while the tab already shows
+richer rows (a refresh start, a toggle, a lookup that reached no catalog) keeps
+the title, version, provider, and artwork of each jar whose path and file name
+are unchanged, and takes everything about what the row can do from the new list.
+A lookup that did reach a catalog is the answer and replaces the rows, so a jar
+swapped for one the catalogs do not know stops showing the old name; only a
+release it leaves out for the same project is kept. The tab
+shows that a lookup is running, and a lookup that fails leaves the list as it
+was and says so.
+
 A pack can also be named by an address rather than by a path. That address is a
 second trust category, not an addition to the download allowlists: it arrives
 from a link a person activated, is shown to them with its query removed and

@@ -84,6 +84,30 @@ impl Browser {
     }
 }
 
+/// Where a host's provider lookups for names, artwork, and versions have got
+/// to. Lookups overlap, each is numbered in the order it started, and an older
+/// reply must never replace a newer one.
+#[derive(Debug, Default)]
+struct Lookups {
+    /// The newest lookup that started.
+    started: u64,
+    /// The newest lookup whose list was taken. A reply at or below it is stale.
+    applied: u64,
+    /// The newest lookup that ended, whether it answered or failed.
+    ended: u64,
+    /// Refresh was pressed and the backend has not yet said it started, so a
+    /// second press in that gap is not another lookup.
+    requested: bool,
+    /// What the newest lookup failed with, until the next one starts or answers.
+    failure: String,
+}
+
+impl Lookups {
+    fn running(&self) -> bool {
+        self.requested || self.started > self.ended
+    }
+}
+
 /// What one host's Mods surface shows.
 #[derive(Debug, Default)]
 pub(super) struct HostMods {
@@ -91,6 +115,7 @@ pub(super) struct HostMods {
     rows: Vec<ModRow>,
     query: String,
     notice: String,
+    lookups: Lookups,
     mods_are_the_users: bool,
     browser: Browser,
     /// The exact target searched for an instance a pack import has not
@@ -140,22 +165,103 @@ impl ModViews {
             .map_or_else(SharedString::default, |row| row.title.clone())
     }
 
-    /// Takes a host's list. The filter stays: it is about the host, and the
-    /// list it filters is still that host's.
+    /// Takes a host's list, and answers whether the view needs writing again.
+    /// The filter stays: it is about the host, and the list it filters is
+    /// still that host's.
+    ///
+    /// `lookup` is the provider lookup the list answers, or zero for the
+    /// recorded list. The recorded list lacks provider data for a jar nothing
+    /// named, and a lookup that could not reach a catalog lacks it for all of
+    /// them, so both keep what the previous list knew about the same jars
+    /// instead of replacing their names, artwork, and versions with file names.
+    /// A lookup that did reach a catalog is authoritative and replaces the
+    /// rows, except that a version it left out for the same project is kept.
+    /// A lookup's list that an equal or newer lookup already superseded
+    /// is dropped.
     pub(super) fn apply_list(
         &mut self,
         host: InstalledHost,
         rows: Vec<ModRow>,
         notice: String,
         mods_are_the_users: bool,
+        lookup: u64,
     ) -> bool {
         let Some(mods) = self.hosts.get_mut(&host) else {
             return false;
+        };
+        let lookups = &mut mods.lookups;
+        if lookup != 0 {
+            if lookup <= lookups.applied {
+                return false;
+            }
+            lookups.applied = lookup;
+            lookups.started = lookups.started.max(lookup);
+            lookups.ended = lookups.ended.max(lookup);
+            if lookup == lookups.started {
+                lookups.failure.clear();
+            }
+        }
+        // The recorded list and a lookup that reached no catalog (it says so in
+        // its notice) did not ask about the jar's bytes, so they keep what was
+        // known. A lookup that did reach one is the answer, including that a
+        // jar is no longer what it was.
+        let rows = if lookup == 0 || !notice.is_empty() {
+            carry_over_known(rows, &mods.rows)
+        } else {
+            keep_known_versions(rows, &mods.rows)
         };
         mods.rows = rows;
         mods.notice = notice;
         mods.mods_are_the_users = mods_are_the_users;
         mark_installed(mods);
+        true
+    }
+
+    /// Records that Refresh was pressed. False when a lookup is already running
+    /// or about to be, so one host never has two started by the button.
+    pub(super) fn request_refresh(&mut self, host: InstalledHost) -> bool {
+        let Some(mods) = self.hosts.get_mut(&host) else {
+            return false;
+        };
+        if mods.lookups.running() {
+            return false;
+        }
+        mods.lookups.requested = true;
+        mods.lookups.failure.clear();
+        true
+    }
+
+    /// Notes that the backend started lookup `sequence`.
+    pub(super) fn lookup_started(&mut self, host: InstalledHost, sequence: u64) -> bool {
+        let Some(mods) = self.hosts.get_mut(&host) else {
+            return false;
+        };
+        let lookups = &mut mods.lookups;
+        lookups.requested = false;
+        lookups.started = lookups.started.max(sequence);
+        lookups.failure.clear();
+        true
+    }
+
+    /// Notes that lookup `sequence` ended without a list. The list on screen
+    /// stays; only a failure of the newest lookup is worth saying, because an
+    /// older one is already replaced by it.
+    pub(super) fn lookup_failed(
+        &mut self,
+        host: InstalledHost,
+        sequence: u64,
+        message: String,
+    ) -> bool {
+        let Some(mods) = self.hosts.get_mut(&host) else {
+            return false;
+        };
+        let lookups = &mut mods.lookups;
+        lookups.requested = false;
+        lookups.ended = lookups.ended.max(sequence);
+        if sequence >= lookups.started {
+            lookups.started = sequence;
+            lookups.failure = message;
+        }
         true
     }
 
@@ -362,6 +468,102 @@ impl ModViews {
     }
 }
 
+/// The jar's own file name, which is the title when nothing names the mod.
+fn jar_name(row: &ModRow) -> &SharedString {
+    if row.file_name.is_empty() {
+        &row.title
+    } else {
+        &row.file_name
+    }
+}
+
+/// Fills what `rows` do not know from `previous`, for the jars both name alike.
+///
+/// A jar is the same one when its path and its file name match. Only what the
+/// new row lacks is taken, so a row that already has a title, a version, or
+/// artwork keeps its own, and everything about what the row can do comes from
+/// the new list.
+fn carry_over_known(rows: Vec<ModRow>, previous: &[ModRow]) -> Vec<ModRow> {
+    if previous.is_empty() {
+        return rows;
+    }
+    let known: HashMap<&str, &ModRow> = previous
+        .iter()
+        .map(|row| (row.logical_path.as_str(), row))
+        .collect();
+    rows.into_iter()
+        .map(|mut row| {
+            if let Some(old) = known.get(row.logical_path.as_str())
+                && jar_name(old) == jar_name(&row)
+            {
+                keep_known(&mut row, old);
+            }
+            row
+        })
+        .collect()
+}
+
+/// Keeps the version a jar showed when the lookup answered for the same
+/// project but gave no release for it, which is how a version request that
+/// failed inside an otherwise successful lookup looks. Only the release is
+/// kept; a jar the lookup no longer ties to that project keeps nothing.
+fn keep_known_versions(rows: Vec<ModRow>, previous: &[ModRow]) -> Vec<ModRow> {
+    if previous.is_empty() {
+        return rows;
+    }
+    let known: HashMap<&str, &ModRow> = previous
+        .iter()
+        .map(|row| (row.logical_path.as_str(), row))
+        .collect();
+    rows.into_iter()
+        .map(|mut row| {
+            if !row.version_known
+                && !row.project_id.is_empty()
+                && let Some(old) = known.get(row.logical_path.as_str())
+                && old.version_known
+                && old.project_id == row.project_id
+                && jar_name(old) == jar_name(&row)
+            {
+                row.version.clone_from(&old.version);
+                row.version_known = true;
+                if row.compatibility.is_empty() {
+                    row.compatibility.clone_from(&old.compatibility);
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+fn keep_known(row: &mut ModRow, old: &ModRow) {
+    if row.file_name.is_empty() && !old.file_name.is_empty() {
+        row.title.clone_from(&old.title);
+        row.file_name.clone_from(&old.file_name);
+    }
+    if !row.version_known && old.version_known {
+        row.version.clone_from(&old.version);
+        row.version_known = true;
+    }
+    if row.provider_kind.is_empty() && !old.provider_kind.is_empty() {
+        row.provider.clone_from(&old.provider);
+        row.provider_kind.clone_from(&old.provider_kind);
+        row.project_id.clone_from(&old.project_id);
+    }
+    // What describes a project is only borrowed from a row of the same one.
+    if row.project_id != old.project_id {
+        return;
+    }
+    if row.author.is_empty() {
+        row.author.clone_from(&old.author);
+    }
+    if row.compatibility.is_empty() {
+        row.compatibility.clone_from(&old.compatibility);
+    }
+    if row.icon.size().width == 0 {
+        row.icon = old.icon.clone();
+    }
+}
+
 /// Marks the results a host already has.
 fn mark_installed(mods: &mut HostMods) {
     let managed = mods
@@ -398,7 +600,14 @@ pub(super) fn publish(workspace: &Workspace, views: &ModViews, host: InstalledHo
 fn write_view(view: &mut HostView, mods: &HostMods) {
     view.mods = reuse(&view.mods, matching_mods(&mods.rows, &mods.query));
     view.mods_query = mods.query.as_str().into();
-    view.mods_notice = mods.notice.as_str().into();
+    // A failed refresh is said until another starts, unless the list has
+    // something of its own to say.
+    view.mods_notice = if mods.notice.is_empty() {
+        mods.lookups.failure.as_str().into()
+    } else {
+        mods.notice.as_str().into()
+    };
+    view.mods_refreshing = mods.lookups.running();
     view.mods_are_the_users = mods.mods_are_the_users;
     let browser = &mods.browser;
     view.browser_provider = browser.provider.as_str().into();
@@ -541,5 +750,291 @@ mod tests {
             !views.filter(host, "late"),
             "a host no pane shows keeps nothing"
         );
+    }
+
+    fn jar(path: &str, title: &str, file_name: &str) -> ModRow {
+        ModRow {
+            logical_path: path.into(),
+            title: title.into(),
+            file_name: file_name.into(),
+            ..ModRow::default()
+        }
+    }
+
+    /// A row as a provider lookup leaves it: named, with a project and a version.
+    fn named(path: &str, title: &str, file_name: &str) -> ModRow {
+        ModRow {
+            project_id: format!("project-{title}").into(),
+            provider: "Modrinth".into(),
+            provider_kind: "modrinth".into(),
+            version: "4.0.2".into(),
+            version_known: true,
+            author: "someone".into(),
+            enabled: true,
+            ..jar(path, title, file_name)
+        }
+    }
+
+    /// A row as the recorded list has it for a jar nothing named: the file name
+    /// for a title, no version, no provider.
+    fn recorded(path: &str, file_name: &str) -> ModRow {
+        ModRow {
+            version: "Version not recorded".into(),
+            provider: "No provider".into(),
+            enabled: true,
+            ..jar(path, file_name, "")
+        }
+    }
+
+    fn shown_titles(views: &ModViews, host: InstalledHost) -> Vec<String> {
+        views
+            .host(host)
+            .expect("shown")
+            .rows
+            .iter()
+            .map(|row| row.title.to_string())
+            .collect()
+    }
+
+    fn shown_host() -> (ModViews, InstalledHost) {
+        let host = InstalledHost::Instance(InstanceId::new());
+        let mut views = ModViews::default();
+        views.follow(&[host], "modrinth");
+        (views, host)
+    }
+
+    #[test]
+    fn a_recorded_list_keeps_what_a_lookup_named_for_the_same_jars() {
+        let (mut views, host) = shown_host();
+        views.lookup_started(host, 1);
+        views.apply_list(
+            host,
+            vec![named("mods/chipped.jar", "Chipped", "chipped.jar")],
+            String::new(),
+            true,
+            1,
+        );
+
+        let mut switched = recorded("mods/chipped.jar", "chipped.jar");
+        switched.enabled = false;
+        views.apply_list(
+            host,
+            vec![switched, recorded("mods/new.jar", "new.jar")],
+            String::new(),
+            true,
+            0,
+        );
+
+        let mods = views.host(host).expect("shown");
+        assert_eq!(shown_titles(&views, host), ["Chipped", "new.jar"]);
+        assert_eq!(mods.rows[0].file_name, "chipped.jar");
+        assert_eq!(mods.rows[0].version, "4.0.2");
+        assert!(mods.rows[0].version_known);
+        assert_eq!(mods.rows[0].provider_kind, "modrinth");
+        assert_eq!(mods.rows[0].author, "someone");
+        assert!(
+            !mods.rows[0].enabled,
+            "what the row can do is the new list's"
+        );
+        assert_eq!(mods.rows[1].version, "Version not recorded");
+    }
+
+    #[test]
+    fn a_recorded_list_does_not_lend_a_name_to_a_different_jar_at_the_same_path() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![named("mods/a.jar", "Chipped", "chipped-1.jar")],
+            String::new(),
+            true,
+            1,
+        );
+
+        views.apply_list(
+            host,
+            vec![recorded("mods/a.jar", "other.jar")],
+            String::new(),
+            true,
+            0,
+        );
+
+        assert_eq!(shown_titles(&views, host), ["other.jar"]);
+    }
+
+    #[test]
+    fn a_lookup_reply_older_than_one_already_taken_is_dropped() {
+        let (mut views, host) = shown_host();
+        views.lookup_started(host, 1);
+        views.lookup_started(host, 2);
+
+        assert!(views.apply_list(
+            host,
+            vec![named("mods/a.jar", "Newer", "a.jar")],
+            String::new(),
+            true,
+            2,
+        ));
+        assert!(
+            !views.apply_list(
+                host,
+                vec![named("mods/a.jar", "Older", "a.jar")],
+                String::new(),
+                true,
+                1,
+            ),
+            "the lookup that started first finished last"
+        );
+
+        assert_eq!(shown_titles(&views, host), ["Newer"]);
+    }
+
+    #[test]
+    fn refresh_is_not_startable_again_until_its_lookup_ends() {
+        let (mut views, host) = shown_host();
+        assert!(views.request_refresh(host));
+        assert!(
+            !views.request_refresh(host),
+            "pressed again before the backend answered"
+        );
+        views.lookup_started(host, 1);
+        assert!(!views.request_refresh(host), "while the lookup runs");
+
+        views.apply_list(host, Vec::new(), String::new(), true, 1);
+
+        assert!(!views.host(host).expect("shown").lookups.running());
+        assert!(views.request_refresh(host));
+    }
+
+    #[test]
+    fn a_lookup_still_running_after_an_older_one_answers_keeps_the_view_refreshing() {
+        let (mut views, host) = shown_host();
+        views.lookup_started(host, 1);
+        views.lookup_started(host, 2);
+
+        views.apply_list(host, Vec::new(), String::new(), true, 1);
+
+        assert!(views.host(host).expect("shown").lookups.running());
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_the_list_and_tells_the_user() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![named("mods/a.jar", "Chipped", "a.jar")],
+            String::new(),
+            true,
+            1,
+        );
+        assert!(views.request_refresh(host));
+        views.lookup_started(host, 2);
+        views.apply_list(
+            host,
+            vec![recorded("mods/a.jar", "a.jar")],
+            String::new(),
+            true,
+            0,
+        );
+
+        views.lookup_failed(host, 2, "could not refresh".to_owned());
+
+        let mut view = HostView::default();
+        write_view(&mut view, views.host(host).expect("shown"));
+        assert_eq!(shown_titles(&views, host), ["Chipped"]);
+        assert_eq!(view.mods_notice, "could not refresh");
+        assert!(!view.mods_refreshing);
+
+        views.lookup_started(host, 3);
+        write_view(&mut view, views.host(host).expect("shown"));
+        assert_eq!(view.mods_notice, "", "a new lookup clears the old failure");
+        assert!(view.mods_refreshing);
+    }
+
+    #[test]
+    fn a_refresh_that_could_not_start_ends_instead_of_staying_busy() {
+        let (mut views, host) = shown_host();
+        assert!(views.request_refresh(host));
+
+        views.lookup_failed(host, 7, "could not refresh".to_owned());
+
+        assert!(!views.host(host).expect("shown").lookups.running());
+    }
+
+    #[test]
+    fn an_offline_lookup_reply_does_not_downgrade_the_rows_on_screen() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![named("mods/chipped.jar", "Chipped", "chipped.jar")],
+            String::new(),
+            true,
+            1,
+        );
+        assert!(views.request_refresh(host));
+        views.lookup_started(host, 2);
+
+        views.apply_list(
+            host,
+            vec![recorded("mods/chipped.jar", "chipped.jar")],
+            "offline".to_owned(),
+            true,
+            2,
+        );
+
+        let mut view = HostView::default();
+        write_view(&mut view, views.host(host).expect("shown"));
+        assert_eq!(shown_titles(&views, host), ["Chipped"]);
+        assert_eq!(view.mods_notice, "offline");
+        assert!(!view.mods_refreshing);
+    }
+
+    #[test]
+    fn a_lookup_that_reached_a_catalog_clears_what_it_no_longer_finds() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![named("mods/mymod.jar", "My Mod", "mymod.jar")],
+            String::new(),
+            true,
+            1,
+        );
+        views.lookup_started(host, 2);
+
+        // A different jar under the same name: the catalogs know nothing of it.
+        views.apply_list(
+            host,
+            vec![recorded("mods/mymod.jar", "mymod.jar")],
+            String::new(),
+            true,
+            2,
+        );
+
+        let mods = views.host(host).expect("shown");
+        assert_eq!(shown_titles(&views, host), ["mymod.jar"]);
+        assert!(mods.rows[0].provider_kind.is_empty());
+        assert!(!mods.rows[0].version_known);
+    }
+
+    #[test]
+    fn a_lookup_that_names_the_project_but_not_its_release_keeps_the_version() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![named("mods/chipped.jar", "Chipped", "chipped.jar")],
+            String::new(),
+            true,
+            1,
+        );
+        views.lookup_started(host, 2);
+
+        // The project was answered, the version request was not.
+        let mut partial = named("mods/chipped.jar", "Chipped", "chipped.jar");
+        partial.version = "Version not recorded".into();
+        partial.version_known = false;
+        views.apply_list(host, vec![partial], String::new(), true, 2);
+
+        let mods = views.host(host).expect("shown");
+        assert_eq!(mods.rows[0].version, "4.0.2");
+        assert!(mods.rows[0].version_known);
     }
 }
