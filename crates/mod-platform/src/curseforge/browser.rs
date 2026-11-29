@@ -46,7 +46,7 @@ use super::mapping;
 use crate::error::{ModPlatformError, ModPlatformResult};
 use crate::model::{
     Compatibility, IncompatibilityReason, InstanceTarget, ModProject, ModSearchHit, ModSearchQuery,
-    ModSearchResults, ModVersionInfo, ProjectBatch,
+    ModSearchResults, ModVersionInfo, ProjectBatch, RefusedVersion, VersionBatch,
 };
 use crate::provider::ModProviderApi;
 use crate::resolve::newest_compatible;
@@ -365,11 +365,25 @@ impl ModProviderApi for CurseForgeProvider {
     async fn versions_by_id(
         &self,
         ids: &[String],
-        _reporter: &OperationReporter,
+        reporter: &OperationReporter,
         cancel: &CancellationToken,
     ) -> ModPlatformResult<Vec<ModVersionInfo>> {
+        let batch = self.versions_by_id_partial(ids, reporter, cancel).await?;
+        match batch.refused.into_iter().next() {
+            Some(refused) => Err(refused.reason),
+            None => Ok(batch.versions),
+        }
+    }
+
+    async fn versions_by_id_partial(
+        &self,
+        ids: &[String],
+        _reporter: &OperationReporter,
+        cancel: &CancellationToken,
+    ) -> ModPlatformResult<VersionBatch> {
+        let mut batch = VersionBatch::default();
         if ids.is_empty() {
-            return Ok(Vec::new());
+            return Ok(batch);
         }
         let files: Vec<CurseForgeFileId> = ids
             .iter()
@@ -382,11 +396,13 @@ impl ModProviderApi for CurseForgeProvider {
             .collect::<ModPlatformResult<_>>()?;
 
         let operation = self.api.begin_operation()?;
-        operation
-            .files(&files, cancel)
-            .await?
-            .into_iter()
-            .map(|document| mapping::version(document, &self.hosts))
-            .collect()
+        for document in operation.files(&files, cancel).await? {
+            let version_id = document.id.to_string();
+            match mapping::version(document, &self.hosts) {
+                Ok(version) => batch.versions.push(version),
+                Err(reason) => batch.refused.push(RefusedVersion { version_id, reason }),
+            }
+        }
+        Ok(batch)
     }
 }

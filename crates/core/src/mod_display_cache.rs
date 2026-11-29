@@ -80,6 +80,13 @@ pub(crate) struct VersionDisplay {
     pub(crate) loaders: Vec<String>,
 }
 
+impl VersionDisplay {
+    /// Whether this record carries nothing a row could draw.
+    fn is_blank(&self) -> bool {
+        self.version.is_none() && self.game_versions.is_empty() && self.loaders.is_empty()
+    }
+}
+
 /// One row's worth of provider metadata, assembled from what is remembered.
 ///
 /// The shape the panel draws, which is not the shape it is stored in: a row is
@@ -133,6 +140,12 @@ impl RememberedDisplay {
     /// Records what a provider answered for one release.
     pub(crate) fn remember_version(&mut self, version_id: String, version: VersionDisplay) {
         self.versions.insert(version_id, version);
+    }
+
+    /// The record kept for one release, when there is one.
+    #[cfg(test)]
+    pub(crate) fn version_record(&self, version_id: &str) -> Option<&VersionDisplay> {
+        self.versions.get(version_id)
     }
 
     /// The artwork remembered for one project, when there is any.
@@ -208,12 +221,15 @@ pub(crate) fn write(cache: &CacheLayout, provider: &str, remembered: &Remembered
             .iter()
             .map(|(id, project)| (id.clone(), project.clone())),
     );
-    merged.versions.extend(
-        remembered
-            .versions
-            .iter()
-            .map(|(id, version)| (id.clone(), version.clone())),
-    );
+    // A record that says nothing never replaces one that does: it comes from a
+    // lookup that failed or skipped the release, not from a release without a
+    // name.
+    for (id, version) in &remembered.versions {
+        if version.is_blank() && merged.versions.contains_key(id) {
+            continue;
+        }
+        merged.versions.insert(id.clone(), version.clone());
+    }
 
     let file = CacheFile {
         version: CACHE_VERSION,
@@ -317,6 +333,51 @@ mod tests {
         assert_eq!(row.title, "UtilitiX");
         assert_eq!(row.version.as_deref(), Some("1.2.3"));
         assert_eq!(row.loaders, ["neoforge"]);
+    }
+
+    /// A lookup that failed or skipped a release produces a record with
+    /// nothing in it; that must not erase the version a good lookup recorded.
+    #[test]
+    fn an_empty_version_record_does_not_replace_a_remembered_one() {
+        let dir = tempfile::tempdir().expect("temp");
+        let cache = layout(&dir);
+        write(&cache, "curseforge", &remembered());
+
+        let mut skipped = RememberedDisplay::default();
+        skipped.remember_project("utilitix".to_owned(), project("UtilitiX"));
+        skipped.remember_version("v1".to_owned(), VersionDisplay::default());
+        skipped.remember_version("v2".to_owned(), VersionDisplay::default());
+        write(&cache, "curseforge", &skipped);
+
+        let row = read(&cache, "curseforge")
+            .compose("utilitix", Some("v1"))
+            .expect("the project was answered for");
+        assert_eq!(row.version.as_deref(), Some("1.2.3"));
+        assert_eq!(row.loaders, ["neoforge"]);
+    }
+
+    /// A release that did answer replaces what was remembered, so the cache
+    /// still follows the provider.
+    #[test]
+    fn a_described_version_replaces_a_remembered_one() {
+        let dir = tempfile::tempdir().expect("temp");
+        let cache = layout(&dir);
+        write(&cache, "modrinth", &remembered());
+
+        let mut newer = RememberedDisplay::default();
+        newer.remember_version(
+            "v1".to_owned(),
+            VersionDisplay {
+                version: Some("1.2.4".to_owned()),
+                ..VersionDisplay::default()
+            },
+        );
+        write(&cache, "modrinth", &newer);
+
+        let row = read(&cache, "modrinth")
+            .compose("utilitix", Some("v1"))
+            .expect("the project was answered for");
+        assert_eq!(row.version.as_deref(), Some("1.2.4"));
     }
 
     /// A release nobody remembers still leaves a mod with a name.

@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::error::{ModPlatformError, ModPlatformResult};
 use crate::model::{
     InstanceTarget, ModProject, ModSearchQuery, ModSearchResults, ModVersionInfo, ProjectBatch,
+    VersionBatch,
 };
 
 /// One mod catalog.
@@ -155,6 +156,26 @@ pub trait ModProviderApi: std::fmt::Debug + Send + Sync {
         reporter: &OperationReporter,
         cancel: &CancellationToken,
     ) -> ModPlatformResult<Vec<ModVersionInfo>>;
+
+    /// The same lookup for a caller that only displays releases: a release the
+    /// provider refuses to describe is reported in
+    /// [`VersionBatch::refused`] and the others still come back.
+    ///
+    /// [`Self::versions_by_id`] stays strict because an install plan must not
+    /// proceed past a release it was told about. A provider that cannot tell
+    /// one refused release from a failed lookup answers all or nothing, which
+    /// is what this default does.
+    async fn versions_by_id_partial(
+        &self,
+        ids: &[String],
+        reporter: &OperationReporter,
+        cancel: &CancellationToken,
+    ) -> ModPlatformResult<VersionBatch> {
+        Ok(VersionBatch {
+            versions: self.versions_by_id(ids, reporter, cancel).await?,
+            refused: Vec::new(),
+        })
+    }
 }
 
 /// The loader name a target resolves to, or a refusal.

@@ -893,6 +893,88 @@ async fn an_exactly_named_file_is_fetched_by_its_own_id() {
     assert_eq!(versions[0].project_id, JEI_PROJECT.to_string());
 }
 
+/// Serves three files for an exact lookup: the middle one is no longer served,
+/// and the last one publishes no digest to verify it by.
+async fn serve_files_with_unusable_ones(server: &MockServer) -> [u32; 3] {
+    let (usable, unavailable, undigested) = (JEI_FILE, JEI_FILE + 1, JEI_FILE + 2);
+    let body = format!(
+        r#"{{"data":[{},{},{}]}}"#,
+        file_document(server, usable, JEI_PROJECT, "JEI 15.2.0.27", 1),
+        file_document(server, unavailable, JEI_PROJECT, "JEI 15.2.0.28", 1)
+            .replace(r#""isAvailable":true"#, r#""isAvailable":false"#),
+        file_document(server, undigested, JEI_PROJECT, "JEI 15.2.0.29", 1).replace(
+            r#""hashes":[{"value":"da39a3ee5e6b4b0d3255bfef95601890afd80709","algo":1}]"#,
+            r#""hashes":[]"#
+        ),
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/mods/files"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(body, "application/json"))
+        .mount(server)
+        .await;
+    [usable, unavailable, undigested]
+}
+
+#[tokio::test]
+async fn a_file_the_provider_does_not_serve_costs_only_its_own_version() {
+    let server = MockServer::start().await;
+    serve_categories(&server).await;
+    let [usable, unavailable, undigested] = serve_files_with_unusable_ones(&server).await;
+    let ids: Vec<String> = [usable, unavailable, undigested]
+        .iter()
+        .map(u32::to_string)
+        .collect();
+
+    let batch = provider_against(&server, Some(FAKE_KEY))
+        .versions_by_id_partial(&ids, &reporter(), &CancellationToken::new())
+        .await
+        .expect("the lookup itself succeeded");
+
+    assert_eq!(batch.versions.len(), 1);
+    assert_eq!(batch.versions[0].id, usable.to_string());
+    let refused: Vec<(&str, bool)> = batch
+        .refused
+        .iter()
+        .map(|refused| {
+            (
+                refused.version_id.as_str(),
+                matches!(
+                    refused.reason,
+                    ephervex_mod_platform::ModPlatformError::FileUnavailable { .. }
+                        | ephervex_mod_platform::ModPlatformError::HashesMissing { .. }
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(
+        refused,
+        [
+            (unavailable.to_string().as_str(), true),
+            (undigested.to_string().as_str(), true)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_install_lookup_still_refuses_on_a_file_the_provider_does_not_serve() {
+    let server = MockServer::start().await;
+    serve_categories(&server).await;
+    let [usable, unavailable, _] = serve_files_with_unusable_ones(&server).await;
+
+    let error = provider_against(&server, Some(FAKE_KEY))
+        .versions_by_id(
+            &[usable.to_string(), unavailable.to_string()],
+            &reporter(),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("an exact pin on an unserved file is refused");
+    assert!(matches!(
+        error,
+        ephervex_mod_platform::ModPlatformError::FileUnavailable { .. }
+    ));
+}
+
 #[tokio::test]
 async fn each_listed_file_carries_its_own_side_declaration() {
     // The older file names only Client while a newer one names both, so the

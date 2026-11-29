@@ -1249,10 +1249,15 @@ fn remembered_display(snapshot: &ManagedModSnapshot) -> BTreeMap<ModProvider, Re
                 icon: entry.icon.clone(),
             },
         );
-        // A release is only remembered when the exact one is known. Recording
-        // what a project's newest release declares under a version id the
-        // instance does not have would describe the wrong file.
-        if let Some(version_id) = entry.identity.version_id() {
+        // A release is only remembered when the exact one is known and this
+        // pass actually described it. A lookup that failed or skipped the
+        // release has no answer, and an empty record would replace the last
+        // good one.
+        if let Some(version_id) = entry
+            .identity
+            .version_id()
+            .filter(|_| details.version_name.is_some())
+        {
             answers.remember_version(
                 version_id.to_owned(),
                 VersionDisplay {
@@ -2304,9 +2309,23 @@ impl App {
             // A version lookup that fails is survivable in a way a project
             // lookup is not: without it the list loses version names, with no
             // project it loses everything. So it is asked for separately and
-            // its failure is absorbed here.
-            let versions = match provider.versions_by_id(&versions, reporter, cancel).await {
-                Ok(versions) => versions,
+            // its failure is absorbed here. A release the catalog refuses to
+            // describe costs only its own row its version.
+            let versions = match provider
+                .versions_by_id_partial(&versions, reporter, cancel)
+                .await
+            {
+                Ok(batch) => {
+                    for refused in &batch.refused {
+                        warn!(
+                            version = refused.version_id,
+                            error = %refused.reason,
+                            provider = %catalog,
+                            "a managed mod's release could not be described, so its version is left unnamed"
+                        );
+                    }
+                    batch.versions
+                }
                 Err(error) => {
                     warn!(%error, provider = %catalog, "managed mod versions could not be fetched");
                     Vec::new()
@@ -4927,7 +4946,7 @@ mod tests {
             slug: None,
             author: Some("MelanX".to_owned()),
             description: String::new(),
-            version_name: None,
+            version_name: Some("2.0".to_owned()),
             version_number: Some("2.0".to_owned()),
             game_versions: vec!["1.21.1".to_owned()],
             loaders: vec!["neoforge".to_owned()],
@@ -4985,6 +5004,66 @@ mod tests {
         assert!(
             modrinth.compose("PROJC", Some("VERC")).is_none(),
             "a row this pass could not confirm records nothing, so the merge keeps what was known"
+        );
+    }
+
+    /// A project the catalog described but whose release it did not (the
+    /// release lookup failed, or the catalog refused that one file) records the
+    /// project and leaves the release alone, so nothing blank is written over
+    /// what an earlier pass learned.
+    #[test]
+    fn a_release_the_lookup_did_not_describe_is_not_remembered() {
+        let mut entry = ManagedModEntry {
+            logical_path: PathBuf::from("mods/a.jar"),
+            file_name: "a.jar".to_owned(),
+            origin: ModOrigin::PackDeclared,
+            identity: ModIdentity::Version {
+                provider: ModProvider::CurseForge,
+                project_id: "1001614".to_owned(),
+                version_id: "6168249".to_owned(),
+                file_id: None,
+            },
+            original_identity: None,
+            hashes: Vec::new(),
+            size: None,
+            client: SideRequirement::Required,
+            server: SideRequirement::Unknown,
+            presence: ModPresence::Installed,
+            details: None,
+            cached: None,
+            icon: None,
+        };
+        entry.details = Some(ModDetails {
+            title: "Lionfish API".to_owned(),
+            slug: None,
+            author: None,
+            description: String::new(),
+            version_name: None,
+            version_number: None,
+            game_versions: Vec::new(),
+            loaders: Vec::new(),
+            client_side: SideSupport::Required,
+            server_side: SideSupport::Required,
+        });
+        let snapshot = ManagedModSnapshot {
+            host: InstalledHost::Instance(InstanceId::new()),
+            source: None,
+            mods: vec![entry],
+            metadata: MetadataAvailability::Provider,
+            mods_are_the_users: true,
+        };
+
+        let remembered = remembered_display(&snapshot);
+        let curseforge = &remembered[&ModProvider::CurseForge];
+        let row = curseforge
+            .compose("1001614", Some("6168249"))
+            .expect("the project was described");
+        assert_eq!(row.title, "Lionfish API");
+        assert!(row.version.is_none());
+        // The release has no record at all, so a merge cannot overwrite one.
+        assert!(
+            curseforge.version_record("6168249").is_none(),
+            "no release record is written for a release nobody described"
         );
     }
 

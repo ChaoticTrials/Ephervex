@@ -20,6 +20,8 @@ use chrono::{DateTime, Utc};
 use ephervex_model::{Hash, LoaderKind, ModProvider, ModRelationKind};
 use serde::Deserialize;
 
+use crate::error::ModPlatformError;
+
 /// The instance a search or a resolution is for.
 ///
 /// Both fields are exact and neither is ever written by this crate. A mod that
@@ -106,6 +108,28 @@ where
 pub struct ProjectBatch {
     pub mods: Vec<ModProject>,
     pub not_mods: Vec<NotModProject>,
+}
+
+/// The answer to a batch version lookup that tolerates releases it cannot
+/// describe: the releases that came back, and the ones that did not, with why.
+///
+/// A provider can refuse one release (not served any more, no digest to
+/// verify, an address outside its delivery hosts) without that saying anything
+/// about the others. A caller that only displays releases keeps the rest and
+/// reports these, rather than losing every version to one id.
+#[derive(Debug, Default)]
+pub struct VersionBatch {
+    pub versions: Vec<ModVersionInfo>,
+    pub refused: Vec<RefusedVersion>,
+}
+
+/// A release a batch lookup could not describe.
+#[derive(Debug)]
+pub struct RefusedVersion {
+    /// The provider's own id for the release.
+    pub version_id: String,
+    /// Why this release was refused.
+    pub reason: ModPlatformError,
 }
 
 /// A project a batch lookup found that is not a mod.

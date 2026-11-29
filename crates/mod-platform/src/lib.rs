@@ -67,7 +67,8 @@ pub use model::{
     AnnotatedVersion, Compatibility, DEFAULT_SEARCH_LIMIT, Distribution, HostSide,
     IncompatibilityReason, InstanceTarget, MAX_SEARCH_LIMIT, ModDependency, ModFile, ModProject,
     ModProjectDetails, ModSearchHit, ModSearchQuery, ModSearchResults, ModVersionInfo,
-    NotModProject, ProjectBatch, RecognizedFile, ReleaseChannel, SideSupport,
+    NotModProject, ProjectBatch, RecognizedFile, RefusedVersion, ReleaseChannel, SideSupport,
+    VersionBatch,
 };
 pub use modrinth::{MODRINTH_API_BASE, ModrinthProvider};
 pub use provider::{ModProviderApi, loader_name_for};
