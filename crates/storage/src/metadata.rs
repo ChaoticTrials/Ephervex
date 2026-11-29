@@ -92,6 +92,12 @@ pub const ISOLATION_FILE: &str = "isolation.json";
 /// while that client's session lists the server, so a leftover file never
 /// locks a server.
 pub const ISOLATION_LEADER_FILE: &str = "isolation-leader.json";
+/// `.launcher/identified-jars.json`, what digest lookups proved about jars in
+/// `mods/` that no recipe records.
+///
+/// Describes bytes rather than desired state: each answer holds only while its
+/// file keeps the size and modification time it had when it was hashed.
+pub const IDENTIFIED_JARS_FILE: &str = "identified-jars.json";
 /// The Minecraft game directory inside a client instance root.
 ///
 /// Kept separate from `.launcher/` so that pack extraction, which writes into
@@ -225,6 +231,12 @@ pub fn metadata_dir(root: &Path) -> PathBuf {
 #[must_use]
 pub fn source_dir(root: &Path) -> PathBuf {
     metadata_dir(root).join(SOURCE_DIR)
+}
+
+/// `<root>/.launcher/identified-jars.json`.
+#[must_use]
+pub fn identified_jars_path(root: &Path) -> PathBuf {
+    metadata_dir(root).join(IDENTIFIED_JARS_FILE)
 }
 
 /// `<root>/.launcher/snapshots/`.

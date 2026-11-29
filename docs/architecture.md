@@ -1494,7 +1494,12 @@ Where the release declares nothing the other side stays undeclared, so creating
 a server asks about it in the same way it asks about a CurseForge pack's own
 files rather than assuming. A declaration is never invented, and one already
 recorded is never replaced. A jar nothing recognizes stays listed and
-unrecorded.
+unrecorded. Every recognized hand-placed jar is also kept in
+`.launcher/identified-jars.json` with its SHA-1 and the size and modification
+time it was hashed at, which is the only record a host without a recipe has.
+The snapshot, version listing and dependency questions read the identity from
+there while the file is unchanged, and a refresh does not hash or ask about
+that jar again (ADR 0019).
 
 An instance's mods are one list, and each entry carries its ownership and the
 completeness of its provider identity as separate typed facts (ADR 0019). An

@@ -19,6 +19,7 @@ every format version below at `1` until the 1.0.0 boundary.
 | Instance organization | `ORGANIZATION_FORMAT_VERSION` | 1 | Additive fields default when absent. Unknown fields survive a load and save. A file from a newer build, or one that cannot be read, is moved aside and replaced by `organization.old.json`, the copy from before the last change, or by an empty organization when that copy cannot be used either (ADR 0048). |
 | SQLite index | ordered migrations | 1 | The pre-1.0 schema is one initial migration. Later migrations are append-only. A database from a newer build is refused. The index remains a recovery copy, not host authority. |
 | Mod display cache | `CACHE_VERSION` | 1 | A file with a different version is discarded and rebuilt. |
+| Identified hand-placed jars | `IDENTIFIED_JARS_VERSION` | 1 | A file with a different version is discarded, and its jars are identified again on the next refresh. |
 | Local snapshot manifest | `SNAPSHOT_VERSION` | 1 | A manifest with a newer version is refused. |
 | Snapshot restore journal | `RESTORE_VERSION` | 1 | A journal with any other version is treated as unreadable. |
 | User theme file | `FORMAT_VERSION` in `theme_files.rs` | 1 | A file with a newer `format_version` is skipped. See [themes](themes.md). |

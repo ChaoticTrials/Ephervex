@@ -45,6 +45,7 @@ pub mod health;
 mod host_events;
 mod host_recipe_gate;
 mod hosted_launch;
+mod identified_jars;
 pub mod import;
 pub mod instance;
 pub mod instance_listing;

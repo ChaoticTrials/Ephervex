@@ -24,6 +24,7 @@ use tracing::{info, instrument, warn};
 use crate::app::App;
 use crate::error::{CoreError, CoreResult};
 use crate::host_recipe_gate;
+use crate::identified_jars::IdentifiedJars;
 use crate::mod_display_cache::{self, RememberedDisplay};
 use crate::mods::{InstalledHost, ModPresence, SecondCopies, recipe_relations};
 
@@ -869,29 +870,59 @@ impl App {
     ) -> CoreResult<DependencyRefreshReport> {
         let layout = self.host_layout(host)?;
         let mut report = DependencyRefreshReport::default();
-        // A host with no recipe records nothing and has nothing to refresh.
-        let Some(recipe) = layout.recipe else {
-            return Ok(report);
-        };
-
-        report.unidentified = recipe
-            .files
-            .iter()
-            .filter(|file| file.is_mod_file())
-            .filter(|file| {
-                !matches!(
-                    file.identity.as_ref().map_or(
-                        ModIdentity::Unresolved,
-                        ephervex_pack::ProviderFileIdentity::resolution
-                    ),
-                    ModIdentity::Version { .. }
-                )
+        // Unrecorded jars a digest lookup identified, whose relations are kept
+        // beside the host rather than in a recipe.
+        let hand_placed: Vec<(ModProvider, String)> = self
+            .host_mod_snapshot(host)?
+            .mods
+            .into_iter()
+            .filter(|entry| entry.origin == ModOrigin::HandPlaced)
+            .filter_map(|entry| match entry.identity {
+                ModIdentity::Version {
+                    provider,
+                    version_id,
+                    ..
+                } => Some((provider, version_id)),
+                _ => None,
             })
-            .count();
+            .collect();
+        // A host with no recipe and no identified jar has nothing to refresh.
+        if layout.recipe.is_none() && hand_placed.is_empty() {
+            return Ok(report);
+        }
+
+        report.unidentified = layout.recipe.as_ref().map_or(0, |recipe| {
+            recipe
+                .files
+                .iter()
+                .filter(|file| file.is_mod_file())
+                .filter(|file| {
+                    !matches!(
+                        file.identity.as_ref().map_or(
+                            ModIdentity::Unresolved,
+                            ephervex_pack::ProviderFileIdentity::resolution
+                        ),
+                        ModIdentity::Version { .. }
+                    )
+                })
+                .count()
+        });
 
         let mut answered = Vec::new();
         for catalog in [ModProvider::Modrinth, ModProvider::CurseForge] {
-            let versions = exact_versions(&recipe, catalog);
+            let mut versions = layout
+                .recipe
+                .as_ref()
+                .map(|recipe| exact_versions(recipe, catalog))
+                .unwrap_or_default();
+            versions.extend(
+                hand_placed
+                    .iter()
+                    .filter(|(provider, _)| *provider == catalog)
+                    .map(|(_, version)| version.clone()),
+            );
+            versions.sort_unstable();
+            versions.dedup();
             if versions.is_empty() {
                 continue;
             }
@@ -945,12 +976,27 @@ impl App {
     ) -> CoreResult<DependencyRefreshReport> {
         let mut report = DependencyRefreshReport::default();
         let layout = self.host_layout(host)?;
-        let Some(mut recipe) = layout.recipe else {
-            return Ok(report);
-        };
+        let mut recipe = layout.recipe;
+        let mut recipe_changed = false;
+        // A jar the recipe records is answered there, not counted twice.
+        let recorded_paths: BTreeSet<PathBuf> = recipe
+            .iter()
+            .flat_map(|recipe| &recipe.files)
+            .map(|file| file.logical_path.clone())
+            .collect();
+        let mut identified = IdentifiedJars::read(&layout.root);
+        let mut identified_changed = false;
 
         for (catalog, answer) in answers {
             let relations = recipe_relations(&answer.dependencies);
+            let (recorded, unchanged) =
+                identified.record_relations(catalog, &answer.id, &relations, &recorded_paths);
+            report.recorded += recorded;
+            report.unchanged += unchanged;
+            identified_changed |= recorded > 0;
+            let Some(recipe) = recipe.as_mut() else {
+                continue;
+            };
             for file in &mut recipe.files {
                 let Some(identity) = file.identity.as_ref() else {
                     continue;
@@ -965,13 +1011,17 @@ impl App {
                 } else {
                     file.relations = Some(relations.clone());
                     report.recorded += 1;
+                    recipe_changed = true;
                 }
             }
         }
 
-        if report.changed_anything() {
+        if recipe_changed && let Some(recipe) = &recipe {
             SourceStore::new(ephervex_storage::metadata::source_dir(&layout.root))
-                .write_recipe(&recipe)?;
+                .write_recipe(recipe)?;
+        }
+        if identified_changed && let Err(error) = identified.write(&layout.root) {
+            warn!(%error, "the relations of identified jars could not be recorded");
         }
         Ok(report)
     }
@@ -1092,6 +1142,7 @@ impl ModGraph {
     pub(crate) fn build(app: &App, host: InstalledHost) -> CoreResult<Self> {
         let layout = app.host_layout(host)?;
         let snapshot = app.host_mod_snapshot(host)?;
+        let identified = IdentifiedJars::read(&layout.root);
         let relations: BTreeMap<PathBuf, Option<Vec<RecipeRelation>>> = layout
             .recipe
             .as_ref()
@@ -1126,7 +1177,16 @@ impl ModGraph {
         let mut by_project = BTreeMap::new();
         let mut by_file_name = BTreeMap::new();
         for entry in &snapshot.mods {
-            let recorded = relations.get(&entry.logical_path).cloned().flatten();
+            // A jar the recipe does not record has the relations its
+            // identification kept, while that file is unchanged.
+            let recorded = match relations.get(&entry.logical_path) {
+                Some(recorded) => recorded.clone(),
+                None if entry.origin == ModOrigin::HandPlaced => identified
+                    .holding(&layout.game_dir, &entry.logical_path, entry.presence)
+                    .filter(|found| found.identity() == entry.identity)
+                    .map(|found| found.relations().to_vec()),
+                None => None,
+            };
             let project_id = entry.identity.project_id().map(ToOwned::to_owned);
             // Of two jars of one project, a relation means the one that loads,
             // so a closure does not turn on a second copy beside it.
@@ -4092,6 +4152,140 @@ mod tests {
             missing(&problems),
             [(BIOMES_O_PLENTY.to_owned(), false)],
             "an unrecognized jar may be the required project, so its absence is not proven"
+        );
+    }
+
+    /// Modrinth recognizing `digest` as the dependent release, and describing
+    /// its project and releases.
+    async fn catalog_recognizing(digest: &str) -> MockServer {
+        let catalog = MockServer::start().await;
+        let release = version_json(DEPENDENT_RELEASE, DEPENDENT, &[LIBRARY]);
+        Mock::given(method("POST"))
+            .and(route("/version_files"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ digest: release })))
+            .mount(&catalog)
+            .await;
+        Mock::given(method("GET"))
+            .and(route("/projects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![project_json(DEPENDENT)]))
+            .mount(&catalog)
+            .await;
+        Mock::given(method("GET"))
+            .and(route("/versions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![release.clone()]))
+            .mount(&catalog)
+            .await;
+        Mock::given(method("GET"))
+            .and(route(format!("/project/{DEPENDENT}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(project_json(DEPENDENT)))
+            .mount(&catalog)
+            .await;
+        Mock::given(method("GET"))
+            .and(route(format!("/project/{DEPENDENT}/version")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![release.clone()]))
+            .mount(&catalog)
+            .await;
+        catalog
+    }
+
+    /// A jar a catalog recognized in an instance with no recipe stays
+    /// recognized for every reader, across a restart, until its bytes change.
+    #[tokio::test]
+    async fn a_jar_identified_in_an_instance_with_no_recipe_is_known_to_every_reader() {
+        use sha1::{Digest, Sha1};
+
+        let base = tempfile::tempdir().expect("temp dir");
+        let jar = b"a hand-placed feature jar";
+        let catalog = catalog_recognizing(&hex::encode(Sha1::digest(jar))).await;
+
+        let mut app = App::open_at(Paths::rooted_at(base.path())).expect("app opens");
+        let record = app
+            .create_client_for_test(NewClient::new(
+                "Made By Hand",
+                "1.21.1",
+                LoaderSelection::exact(LoaderKind::NeoForge, "21.1.77"),
+            ))
+            .expect("create the instance");
+        let host = InstalledHost::Instance(record.id);
+        let mods = ephervex_storage::metadata::client_game_dir(&record.root).join("mods");
+        std::fs::create_dir_all(&mods).expect("mods dir");
+        std::fs::write(mods.join("Feature.jar"), jar).expect("write jar");
+        app.use_loopback_catalog(&catalog.uri())
+            .expect("loopback catalog");
+
+        list(&app, host).await;
+        drop(app);
+
+        let identified = ModIdentity::Version {
+            provider: ModProvider::Modrinth,
+            project_id: DEPENDENT.to_owned(),
+            version_id: DEPENDENT_RELEASE.to_owned(),
+            file_id: None,
+        };
+        let target = Path::new("mods/Feature.jar");
+        let mut reopened = App::open_at(Paths::rooted_at(base.path())).expect("app reopens");
+        reopened
+            .use_loopback_catalog(&catalog.uri())
+            .expect("loopback catalog");
+        let listed = |app: &App| {
+            app.host_mod_snapshot(host)
+                .expect("snapshot")
+                .mods
+                .into_iter()
+                .find(|entry| entry.logical_path == target)
+                .expect("the jar is listed")
+        };
+        let entry = listed(&reopened);
+        assert_eq!(entry.origin, ModOrigin::HandPlaced);
+        assert_eq!(entry.identity, identified);
+        assert!(
+            !SourceStore::new(ephervex_storage::metadata::source_dir(&record.root)).has_recipe(),
+            "identifying a jar does not give the instance a recipe"
+        );
+
+        let choices = reopened
+            .managed_mod_versions(
+                host,
+                target,
+                &OperationReporter::silent("test-versions"),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("an identified jar's releases can be listed");
+        assert_eq!(
+            choices.installed_version_id.as_deref(),
+            Some(DEPENDENT_RELEASE)
+        );
+
+        let required = reopened
+            .dependencies_of(host, target)
+            .expect("dependencies");
+        assert_eq!(required.target.knowledge, DependencyKnowledge::Recorded);
+        assert_eq!(
+            required
+                .absent
+                .iter()
+                .map(|absent| absent.project_id.as_deref())
+                .collect::<Vec<_>>(),
+            vec![Some(LIBRARY)]
+        );
+
+        list(&reopened, host).await;
+        let lookups = catalog
+            .received_requests()
+            .await
+            .expect("recorded requests")
+            .iter()
+            .filter(|request| request.url.path() == "/version_files")
+            .count();
+        assert_eq!(lookups, 1, "a jar still identified is not looked up again");
+
+        std::fs::write(mods.join("Feature.jar"), b"a rebuilt feature jar, longer")
+            .expect("replace");
+        assert_eq!(
+            listed(&reopened).identity,
+            ModIdentity::Unresolved,
+            "a jar whose bytes changed is identified again"
         );
     }
 }

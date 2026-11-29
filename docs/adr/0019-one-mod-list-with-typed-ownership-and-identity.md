@@ -368,3 +368,30 @@ so the server is still complete.
 
 A jar put aside by an earlier build was deleted, so nothing is kept for it. It
 reads as missing, and it comes back only from a recorded address.
+
+## Amendment: an identification outlives the refresh that made it
+
+Finding a jar is not installing one, so identification never creates a recipe,
+and a host without one has no recipe entry to keep the answer in. Kept only in
+the list a refresh returns, the answer would be lost to every other reader (the
+next list, version listing, the dependency questions), which would call the jar
+unidentifiable while its row showed a catalog's name, and every refresh would
+hash and ask about every jar again.
+
+Each host keeps `.launcher/identified-jars.json`: for each hand-placed jar a
+catalog recognized, its identity, the relations and sides the recognized
+release declares, its SHA-1, and the size and modification time the file had
+when it was hashed. The snapshot gives an unrecorded jar that identity while the
+file still has that size and modification time; anything else is identified
+again. Turning a jar off or on renames it and keeps both, and a jar present as
+both `a.jar` and `a.jar.disabled` keeps one answer per file. It is written for
+every host, because a recipe can also leave a recognized jar unrecorded (two
+jars of one project), and it is read only for jars the recipe does not record.
+When a host gains a recipe later, the next refresh records the jars it already
+knows without asking a catalog again.
+
+Nothing about ownership changes. The jar stays `HandPlaced`, so every mutation
+is still refused and its releases may only be listed, and the file never claims
+that the host contains anything. It holds the same kind of data a recipe entry
+records for an identified jar (ADR 0034), and losing it costs one more lookup.
+

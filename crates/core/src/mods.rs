@@ -65,6 +65,7 @@ use tracing::{debug, info, instrument, warn};
 use crate::app::App;
 use crate::error::{CoreError, CoreResult};
 use crate::host_recipe_gate;
+use crate::identified_jars::{FileStamp, IdentifiedFile, IdentifiedJars};
 use crate::mod_display_cache::{
     self, ModDisplay, ProjectDisplay, RememberedDisplay, VersionDisplay,
 };
@@ -275,6 +276,25 @@ struct IdentifiedJar {
     relations: Vec<RecipeRelation>,
     /// The client and server support the recognized release declares.
     declared_sides: (SideSupport, SideSupport),
+    /// The file's size and modification time when its digest was last proven,
+    /// so the identification can be kept for exactly those bytes.
+    stamp: Option<FileStamp>,
+}
+
+/// The recipe's shape of an identity that names a project.
+fn provider_file_identity(identity: &ModIdentity) -> Option<ProviderFileIdentity> {
+    let (Some(provider), Some(project_id)) = (identity.provider(), identity.project_id()) else {
+        return None;
+    };
+    Some(ProviderFileIdentity {
+        provider: Some(provider),
+        project_id: Some(project_id.to_owned()),
+        version_id: identity.version_id().map(ToOwned::to_owned),
+        file_id: match identity {
+            ModIdentity::Version { file_id, .. } => file_id.clone(),
+            _ => None,
+        },
+    })
 }
 
 /// How a hand-placed jar's two sides are recorded.
@@ -370,22 +390,12 @@ fn record_identified(root: &Path, side: PackSide, adopted: &[IdentifiedJar]) {
         entry,
         relations,
         declared_sides,
+        stamp: _,
     } in adopted
     {
         let sides = HandPlacedSides::found_on(side, *declared_sides);
-        let (Some(provider), Some(project_id)) =
-            (entry.identity.provider(), entry.identity.project_id())
-        else {
+        let Some(identity) = provider_file_identity(&entry.identity) else {
             continue;
-        };
-        let identity = ProviderFileIdentity {
-            provider: Some(provider),
-            project_id: Some(project_id.to_owned()),
-            version_id: entry.identity.version_id().map(ToOwned::to_owned),
-            file_id: match &entry.identity {
-                ModIdentity::Version { file_id, .. } => file_id.clone(),
-                _ => None,
-            },
         };
         // The pack already recorded this one; a lookup only says what it is.
         if entry.origin == ModOrigin::PackOverride {
@@ -504,23 +514,39 @@ fn align_recorded_hand_placed(
 /// identification of bytes that are no longer there would describe a file the
 /// user does not have, and verification would then call theirs corrupt. A jar
 /// toggled on or off meanwhile is the same file under its other name.
+///
+/// Each kept jar carries the stamp its file had while it was hashed here, so a
+/// change after this check is a different stamp rather than a stale answer.
 async fn still_hashed(game_dir: &Path, adopted: Vec<IdentifiedJar>) -> Vec<IdentifiedJar> {
     let mut unchanged = Vec::with_capacity(adopted.len());
-    for jar in adopted {
+    for mut jar in adopted {
         let Some(hashed) = jar.entry.hashes.first() else {
             continue;
         };
         let installed = game_dir.join(&jar.entry.logical_path);
-        let mut holds = false;
-        for path in [disabled_path(&installed), installed] {
+        let disabled = disabled_path(&installed);
+        // The spelling the row was hashed under first, so a jar present under
+        // both names gets the stamp of its own file.
+        let spellings = if jar.entry.presence == ModPresence::Disabled {
+            [disabled, installed]
+        } else {
+            [installed, disabled]
+        };
+        let mut holds = None;
+        for path in spellings {
+            let Some(before) = FileStamp::of(&path) else {
+                continue;
+            };
             if let Ok(now) = hash_file(&path, hashed.algorithm).await
                 && now == *hashed
+                && FileStamp::of(&path) == Some(before)
             {
-                holds = true;
+                holds = Some(before);
                 break;
             }
         }
-        if holds {
+        if let Some(stamp) = holds {
+            jar.stamp = Some(stamp);
             unchanged.push(jar);
         } else {
             debug!(
@@ -530,6 +556,42 @@ async fn still_hashed(game_dir: &Path, adopted: Vec<IdentifiedJar>) -> Vec<Ident
         }
     }
     unchanged
+}
+
+/// Keeps what a digest lookup proved about hand-placed jars beside the host.
+///
+/// Recorded for every host, recipe or not: a recipe may refuse an entry (two
+/// jars of one project), and a host without one has nowhere else to keep it.
+/// Either way the jar stays hand-placed and unowned; this only remembers what
+/// its bytes are. Answers for files that are gone or changed are dropped.
+fn remember_identified(root: &Path, game_dir: &Path, adopted: &[IdentifiedJar]) {
+    let mut known = IdentifiedJars::read(root);
+    known.forget_stale(game_dir);
+    for jar in adopted {
+        if jar.entry.origin != ModOrigin::HandPlaced {
+            continue;
+        }
+        let (Some(stamp), Some(sha1), Some(identity)) = (
+            jar.stamp,
+            jar.entry.hashes.first(),
+            provider_file_identity(&jar.entry.identity),
+        ) else {
+            continue;
+        };
+        known.remember(
+            jar.entry.logical_path.clone(),
+            IdentifiedFile::new(
+                stamp,
+                sha1.clone(),
+                identity,
+                jar.relations.clone(),
+                jar.declared_sides,
+            ),
+        );
+    }
+    if let Err(error) = known.write(root) {
+        warn!(%error, "identified mods could not be remembered");
+    }
 }
 
 /// One recorded mod whose jar is not in the game directory.
@@ -614,6 +676,28 @@ fn hand_placed_mods(game_dir: &Path, recorded: &[ManagedModEntry]) -> Vec<Manage
         });
     }
     found
+}
+
+/// Gives each unrecorded jar the identity a digest lookup proved for its
+/// current bytes.
+///
+/// What makes an identification something every reader of the host sees,
+/// rather than only the refresh that ran it. A jar whose size or modification
+/// time changed since is left unresolved, to be identified again.
+fn apply_identified_jars(layout: &HostLayout, mods: &mut [ManagedModEntry]) {
+    let unrecorded = |entry: &ManagedModEntry| {
+        entry.origin == ModOrigin::HandPlaced && entry.identity == ModIdentity::Unresolved
+    };
+    if !mods.iter().any(unrecorded) {
+        return;
+    }
+    let known = IdentifiedJars::read(&layout.root);
+    for entry in mods.iter_mut().filter(|entry| unrecorded(entry)) {
+        if let Some(found) = known.holding(&layout.game_dir, &entry.logical_path, entry.presence) {
+            entry.identity = found.identity();
+            entry.hashes = vec![found.sha1().clone()];
+        }
+    }
 }
 
 /// How much provider metadata a snapshot carries.
@@ -1808,6 +1892,7 @@ impl App {
         // list that disagree about what will load is what made a hand-copied
         // jar invisible, and being invisible is worse than being unmanaged.
         mods.extend(hand_placed_mods(&layout.game_dir, &mods));
+        apply_identified_jars(&layout, &mut mods);
 
         // What a provider last said, so the first paint reads as mods rather
         // than as jar file names. Never authoritative: an entry with nothing
@@ -1977,6 +2062,74 @@ impl App {
             }
         };
 
+        // Jars an earlier lookup already identified, which this host's recipe
+        // has not recorded: it may have gained one since. Their answer still
+        // holds, so they are recorded without hashing or asking again.
+        let remembered: Vec<IdentifiedJar> = if let Some(recipe) = layout.recipe.as_ref() {
+            let known = IdentifiedJars::read(&layout.root);
+            snapshot
+                .mods
+                .iter()
+                .filter(|entry| entry.origin == ModOrigin::HandPlaced)
+                .filter(|entry| {
+                    !recipe
+                        .files
+                        .iter()
+                        .any(|file| file.logical_path == entry.logical_path)
+                })
+                .filter_map(|entry| {
+                    let found =
+                        known.holding(&layout.game_dir, &entry.logical_path, entry.presence)?;
+                    Some(IdentifiedJar {
+                        entry: entry.clone(),
+                        relations: found.relations().to_vec(),
+                        declared_sides: found.declared_sides(),
+                        stamp: Some(found.stamp()),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let adopted = self.recognize_unidentified(&layout, snapshot, cancel).await;
+        if adopted.is_empty() && remembered.is_empty() {
+            return;
+        }
+
+        // Held from the read inside to the write, so a change made to this
+        // host in the meantime is neither lost nor lost to it.
+        let Some(_gate) = host_recipe_gate::hold(self.registry(), host, cancel).await else {
+            return;
+        };
+        let mut adopted = still_hashed(&layout.game_dir, adopted).await;
+        if !adopted.is_empty() {
+            remember_identified(&layout.root, &layout.game_dir, &adopted);
+        }
+        let known = IdentifiedJars::read(&layout.root);
+        adopted.extend(remembered.into_iter().filter(|jar| {
+            known
+                .holding(
+                    &layout.game_dir,
+                    &jar.entry.logical_path,
+                    jar.entry.presence,
+                )
+                .is_some_and(|found| Some(found.stamp()) == jar.stamp)
+        }));
+        record_identified(&layout.root, host.side(), &adopted);
+    }
+
+    /// Hashes every jar that may still be identified and asks the catalogs
+    /// about them, giving each recognized entry in `snapshot` its identity.
+    ///
+    /// Returns the recognized jars. Nothing here can fail: an unreachable
+    /// catalog recognizes nothing.
+    async fn recognize_unidentified(
+        &self,
+        layout: &HostLayout,
+        snapshot: &mut ManagedModSnapshot,
+        cancel: &CancellationToken,
+    ) -> Vec<IdentifiedJar> {
         // Hashed now, not during the listing. A missing jar has nothing to
         // hash and a disabled one is read under the name it actually has.
         //
@@ -2004,7 +2157,7 @@ impl App {
             }
         }
         if candidates.is_empty() {
-            return;
+            return Vec::new();
         }
 
         let digests: Vec<Hash> = candidates
@@ -2025,16 +2178,13 @@ impl App {
             }
         };
         self.recognize_hand_placed_with_curseforge(
-            &layout,
+            layout,
             snapshot,
             &candidates,
             &mut recognized,
             cancel,
         )
         .await;
-        if recognized.is_empty() {
-            return;
-        }
 
         let mut adopted = Vec::new();
         for index in candidates {
@@ -2055,15 +2205,10 @@ impl App {
                 entry: entry.clone(),
                 relations: recipe_relations(&found.dependencies),
                 declared_sides: (found.client_side, found.server_side),
+                stamp: None,
             });
         }
-        // Held from the read inside to the write, so a change made to this
-        // host in the meantime is neither lost nor lost to it.
-        let Some(_gate) = host_recipe_gate::hold(self.registry(), host, cancel).await else {
-            return;
-        };
-        let adopted = still_hashed(&layout.game_dir, adopted).await;
-        record_identified(&layout.root, host.side(), &adopted);
+        adopted
     }
 
     /// Whatever Modrinth did not recognize, asked of CurseForge by fingerprint.
@@ -4301,6 +4446,7 @@ mod tests {
             entry,
             relations: Vec::new(),
             declared_sides: (client, server),
+            stamp: None,
         }
     }
 
@@ -4643,11 +4789,13 @@ mod tests {
                     entry: hand_placed_find("hand.jar"),
                     relations: relations.clone(),
                     declared_sides: (SideSupport::Unknown, SideSupport::Unknown),
+                    stamp: None,
                 },
                 IdentifiedJar {
                     entry: shipped_find,
                     relations: relations.clone(),
                     declared_sides: (SideSupport::Unknown, SideSupport::Unknown),
+                    stamp: None,
                 },
             ],
         );
@@ -4701,6 +4849,43 @@ mod tests {
             .map(|jar| jar.entry.file_name.as_str())
             .collect();
         assert_eq!(names, ["same.jar", "toggled.jar"]);
+    }
+
+    /// A jar present under both names, with the same bytes, is stamped from
+    /// the file its own row was hashed from, so each row keeps its answer.
+    #[tokio::test]
+    async fn each_spelling_of_a_jar_is_stamped_from_its_own_file() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let mods = dir.path().join("mods");
+        std::fs::create_dir_all(&mods).expect("mods dir");
+        std::fs::write(mods.join("both.jar"), b"same").expect("write");
+        std::fs::write(mods.join("both.jar.disabled"), b"same").expect("write");
+        let digest = {
+            use sha1::{Digest, Sha1};
+            Hash::new(HashAlgorithm::Sha1, &hex::encode(Sha1::digest(b"same")))
+                .expect("a sha1 digest")
+        };
+        let row = |presence: ModPresence| {
+            let mut entry = hand_placed_find("both.jar");
+            entry.presence = presence;
+            entry.hashes = vec![digest.clone()];
+            identified(entry)
+        };
+
+        let kept = still_hashed(
+            dir.path(),
+            vec![row(ModPresence::Installed), row(ModPresence::Disabled)],
+        )
+        .await;
+
+        let stamps: Vec<_> = kept.iter().map(|jar| jar.stamp).collect();
+        assert_eq!(
+            stamps,
+            [
+                FileStamp::of(&mods.join("both.jar")),
+                FileStamp::of(&mods.join("both.jar.disabled")),
+            ]
+        );
     }
 
     /// A host without a recipe is never given one by a lookup.
