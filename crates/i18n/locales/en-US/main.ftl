@@ -2691,6 +2691,7 @@ gui-no-server-mods-detail = This server was not built from a pack, so nothing he
 gui-mod-version-unknown = Version not recorded
 gui-mod-provider-unknown = No provider
 gui-mod-metadata-offline = Ephervex could not load live mod metadata. Recorded mod information is still shown.
+gui-mod-metadata-partial = Ephervex could not look up every installed release. Those mods show the version recorded earlier, if any.
 # Shown under the toolbar while a lookup of mod names, artwork, and versions runs.
 gui-mods-refreshing = Refreshing mod names, artwork, and versions. The list keeps what it already shows until they arrive.
 gui-hint-mods-refreshing = A refresh is already running.

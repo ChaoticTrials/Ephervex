@@ -9509,10 +9509,11 @@ fn apply_event(
             // is linked to. A host no pane shows keeps nothing; opening it
             // again asks again.
             if let Some(host) = backend::parse_mod_host(&data.host_kind, &data.host)
-                && workspace.mods.borrow_mut().apply_list(
+                && workspace.mods.borrow_mut().apply_lookup_list(
                     host,
                     managed_mod_rows(data.mods),
                     data.notice,
+                    data.partial,
                     data.mods_are_the_users,
                     data.lookup,
                 )
@@ -20983,6 +20984,7 @@ mod tests {
                 mods,
                 mods_are_the_users: false,
                 notice: String::new(),
+                partial: false,
                 lookup: 0,
             }),
         );
@@ -21007,6 +21009,7 @@ mod tests {
                 mods: vec![enriched],
                 mods_are_the_users: false,
                 notice: String::new(),
+                partial: false,
                 lookup: 1,
             }),
         );

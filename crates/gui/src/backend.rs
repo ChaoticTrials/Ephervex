@@ -1637,6 +1637,9 @@ pub struct ManagedModsData {
     /// A localized note when provider metadata could not be fetched, empty
     /// otherwise. Never a reason to withhold the list.
     pub notice: String,
+    /// Whether the lookup reached a catalog but could not read every release.
+    /// Such a list is still the catalog's answer for what it did describe.
+    pub partial: bool,
     /// The provider lookup this list is the answer to, or zero for the
     /// recorded list that is read without asking a provider.
     ///
@@ -14579,8 +14582,10 @@ fn managed_mods_data(
             .map(|entry| managed_mod_data(entry, snapshot.mods_are_the_users, review))
             .collect(),
         mods_are_the_users: snapshot.mods_are_the_users,
+        partial: snapshot.metadata == MetadataAvailability::Partial,
         notice: match snapshot.metadata {
             MetadataAvailability::Unavailable => lookup("gui-mod-metadata-offline"),
+            MetadataAvailability::Partial => lookup("gui-mod-metadata-partial"),
             MetadataAvailability::Local | MetadataAvailability::Provider => String::new(),
         },
         lookup: 0,
@@ -16157,6 +16162,28 @@ mod tests {
             isolation_mod_display(Path::new("other/x.jar")),
             "other/x.jar"
         );
+    }
+
+    #[test]
+    fn a_lookup_that_could_not_read_every_release_says_so_in_the_mod_list_notice() {
+        let snapshot_with = |metadata| ManagedModSnapshot {
+            host: InstalledHost::Instance(ephervex_model::InstanceId::new()),
+            source: None,
+            mods: Vec::new(),
+            metadata,
+            mods_are_the_users: false,
+        };
+
+        let partial = managed_mods_data(&snapshot_with(MetadataAvailability::Partial), None);
+        let complete = managed_mods_data(&snapshot_with(MetadataAvailability::Provider), None);
+
+        assert!(!partial.notice.is_empty());
+        assert_ne!(
+            partial.notice,
+            managed_mods_data(&snapshot_with(MetadataAvailability::Unavailable), None).notice,
+            "reading some releases is not the same as reaching no catalog"
+        );
+        assert!(complete.notice.is_empty());
     }
 
     #[test]

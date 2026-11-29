@@ -702,15 +702,19 @@ fn apply_identified_jars(layout: &HostLayout, mods: &mut [ManagedModEntry]) {
 
 /// How much provider metadata a snapshot carries.
 ///
-/// Three states rather than a flag, because "nobody asked yet", "here it is",
-/// and "the provider could not be reached" are three different things to show,
-/// and only the last one is worth mentioning to a user.
+/// Four states rather than a flag, because "nobody asked yet", "here it is",
+/// "here is some of it", and "the provider could not be reached" are different
+/// things to show, and only the last two are worth mentioning to a user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MetadataAvailability {
     /// Durable local state only. Nothing was fetched and nothing failed.
     Local,
     /// Provider metadata was applied, from the network or from its cache.
     Provider,
+    /// Projects were described, but the provider did not answer for some of the
+    /// installed releases. Those rows show the release remembered from an
+    /// earlier answer, or none, rather than a release the provider confirmed.
+    Partial,
     /// The provider could not be reached and nothing was cached for it. The
     /// mods are still listed, with what the instance itself knows.
     Unavailable,
@@ -722,6 +726,7 @@ impl MetadataAvailability {
         match self {
             Self::Local => "local",
             Self::Provider => "provider",
+            Self::Partial => "partial",
             Self::Unavailable => "unavailable",
         }
     }
@@ -1118,6 +1123,19 @@ impl ManagedModSnapshot {
                 .identity
                 .version_id()
                 .and_then(|id| index.versions.get(&(provider, id.to_owned())));
+            // A release the catalog was asked about and did not answer for is
+            // not a release that has no version string. What an earlier answer
+            // remembered stands in, so a failed request cannot blank the row.
+            let remembered = if version.is_none()
+                && entry.identity.version_id().is_some_and(|id| {
+                    index
+                        .unanswered_versions
+                        .contains(&(provider, id.to_owned()))
+                }) {
+                entry.cached.as_ref()
+            } else {
+                None
+            };
 
             let (client_side, server_side) = version
                 .map_or((project.client_side, project.server_side), |version| {
@@ -1131,12 +1149,21 @@ impl ManagedModSnapshot {
                 author: project.author.clone(),
                 description: project.description.clone(),
                 version_name: version.map(|version| version.name.clone()),
-                version_number: version.map(|version| version.version_number.clone()),
+                version_number: version.map_or_else(
+                    || remembered.and_then(|cached| cached.version.clone()),
+                    |version| Some(version.version_number.clone()),
+                ),
                 game_versions: version
-                    .map(|version| version.game_versions.clone())
+                    .map_or_else(
+                        || remembered.map(|cached| cached.game_versions.clone()),
+                        |version| Some(version.game_versions.clone()),
+                    )
                     .unwrap_or_default(),
                 loaders: version
-                    .map(|version| version.loaders.clone())
+                    .map_or_else(
+                        || remembered.map(|cached| cached.loaders.clone()),
+                        |version| Some(version.loaders.clone()),
+                    )
                     .unwrap_or_default(),
                 client_side,
                 server_side,
@@ -1307,6 +1334,9 @@ struct ModDetailIndex {
     projects: BTreeMap<ProjectKey, ModProject>,
     versions: BTreeMap<ProjectKey, ModVersionInfo>,
     icons: BTreeMap<ProjectKey, PathBuf>,
+    /// Releases a catalog was asked about and did not answer for, whether its
+    /// request failed or its answer left some out.
+    unanswered_versions: BTreeSet<ProjectKey>,
 }
 
 /// One catalog's own identifier, which is only meaningful together with the
@@ -1335,6 +1365,17 @@ impl ModDetailIndex {
         );
         self.icons
             .extend(icons.into_iter().map(|(id, path)| ((provider, id), path)));
+    }
+
+    /// Notes which of the releases asked of one catalog the index has no answer
+    /// for. Called after the catalog's answers are absorbed.
+    fn note_unanswered_versions(&mut self, provider: ModProvider, asked: &[String]) {
+        for id in asked {
+            let key = (provider, id.clone());
+            if !self.versions.contains_key(&key) {
+                self.unanswered_versions.insert(key);
+            }
+        }
     }
 }
 
@@ -2010,7 +2051,11 @@ impl App {
                     warn!(%error, "the relations these mods declare could not be recorded");
                 }
                 snapshot.apply(&details);
-                snapshot.metadata = MetadataAvailability::Provider;
+                snapshot.metadata = if details.unanswered_versions.is_empty() {
+                    MetadataAvailability::Provider
+                } else {
+                    MetadataAvailability::Partial
+                };
                 // Names have just changed, and so has the order they sort in.
                 sort_for_display(&mut snapshot.mods);
                 let cache = CacheLayout::new(self.paths().cache_dir());
@@ -2289,7 +2334,7 @@ impl App {
             if projects.is_empty() {
                 continue;
             }
-            let versions: Vec<String> = snapshot.identified_version_ids(catalog);
+            let asked: Vec<String> = snapshot.identified_version_ids(catalog);
             let provider = self.mod_provider(catalog)?;
 
             let batch = provider
@@ -2309,10 +2354,11 @@ impl App {
             // A version lookup that fails is survivable in a way a project
             // lookup is not: without it the list loses version names, with no
             // project it loses everything. So it is asked for separately and
-            // its failure is absorbed here. A release the catalog refuses to
+            // its failure is absorbed here and recorded, so the snapshot can say
+            // the lookup was incomplete. A release the catalog refuses to
             // describe costs only its own row its version.
             let versions = match provider
-                .versions_by_id_partial(&versions, reporter, cancel)
+                .versions_by_id_partial(&asked, reporter, cancel)
                 .await
             {
                 Ok(batch) => {
@@ -2336,6 +2382,7 @@ impl App {
                 .cache_artwork(catalog, &projects, reporter, cancel)
                 .await;
             index.absorb(catalog, projects, versions, icons);
+            index.note_unanswered_versions(catalog, &asked);
         }
         Ok(index)
     }

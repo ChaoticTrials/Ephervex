@@ -236,6 +236,23 @@ impl ModViews {
         mods_are_the_users: bool,
         lookup: u64,
     ) -> bool {
+        self.apply_lookup_list(host, rows, notice, false, mods_are_the_users, lookup)
+    }
+
+    /// [`Self::apply_list`] for a list that may be a lookup's partial answer.
+    ///
+    /// A partial lookup reached a catalog, so it replaces everything it
+    /// described and keeps only a version it left out for the same project,
+    /// even though its notice is not empty.
+    pub(super) fn apply_lookup_list(
+        &mut self,
+        host: InstalledHost,
+        rows: Vec<ModRow>,
+        notice: String,
+        partial: bool,
+        mods_are_the_users: bool,
+        lookup: u64,
+    ) -> bool {
         let Some(mods) = self.hosts.get_mut(&host) else {
             return false;
         };
@@ -253,9 +270,9 @@ impl ModViews {
         }
         // The recorded list and a lookup that reached no catalog (it says so in
         // its notice) did not ask about the jar's bytes, so they keep what was
-        // known. A lookup that did reach one is the answer, including that a
-        // jar is no longer what it was.
-        let rows = if lookup == 0 || !notice.is_empty() {
+        // known. A lookup that did reach one, even a partial one, is the
+        // answer, including that a jar is no longer what it was.
+        let rows = if lookup == 0 || (!notice.is_empty() && !partial) {
             carry_over_known(rows, &mods.rows)
         } else {
             keep_known_versions(rows, &mods.rows)
@@ -1397,5 +1414,64 @@ mod tests {
 
         assert_eq!(row_number(&view.mods, "mods/b.jar"), 2);
         assert_eq!(row_number(&view.mods, "mods/missing.jar"), 0);
+    }
+
+    #[test]
+    fn a_partial_lookup_still_clears_what_it_no_longer_finds() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![named("mods/mymod.jar", "My Mod", "mymod.jar")],
+            String::new(),
+            true,
+            1,
+        );
+        views.lookup_started(host, 2);
+
+        // A different jar under the same name that no catalog knows, in a
+        // lookup that could not read some other mod's release.
+        views.apply_lookup_list(
+            host,
+            vec![recorded("mods/mymod.jar", "mymod.jar")],
+            "some releases could not be read".to_owned(),
+            true,
+            true,
+            2,
+        );
+
+        let mods = views.host(host).expect("shown");
+        assert_eq!(shown_titles(&views, host), ["mymod.jar"]);
+        assert!(mods.rows[0].provider_kind.is_empty());
+        assert!(mods.rows[0].project_id.is_empty());
+        assert!(!mods.rows[0].version_known);
+    }
+
+    #[test]
+    fn a_partial_lookup_keeps_the_version_it_left_out_for_the_same_project() {
+        let (mut views, host) = shown_host();
+        views.apply_list(
+            host,
+            vec![named("mods/chipped.jar", "Chipped", "chipped.jar")],
+            String::new(),
+            true,
+            1,
+        );
+        views.lookup_started(host, 2);
+
+        let mut partial = named("mods/chipped.jar", "Chipped", "chipped.jar");
+        partial.version = "Version not recorded".into();
+        partial.version_known = false;
+        views.apply_lookup_list(
+            host,
+            vec![partial],
+            "some releases could not be read".to_owned(),
+            true,
+            true,
+            2,
+        );
+
+        let mods = views.host(host).expect("shown");
+        assert_eq!(mods.rows[0].version, "4.0.2");
+        assert!(mods.rows[0].version_known);
     }
 }

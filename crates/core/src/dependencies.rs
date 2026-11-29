@@ -3670,6 +3670,141 @@ mod tests {
         );
     }
 
+    /// A catalog whose project request answers and whose release request does
+    /// not.
+    async fn catalog_without_releases(status: u16) -> MockServer {
+        let catalog = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(route("/projects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
+                project_json(LIBRARY),
+                project_json(DEPENDENT),
+                project_json(SKYGUIS),
+            ]))
+            .mount(&catalog)
+            .await;
+        Mock::given(method("GET"))
+            .and(route("/versions"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&catalog)
+            .await;
+        catalog
+    }
+
+    async fn listing(app: &App, host: InstalledHost) -> crate::ManagedModSnapshot {
+        app.enriched_host_mods(
+            host,
+            &OperationReporter::silent("test-listing"),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("a listing reports rather than fails")
+    }
+
+    #[tokio::test]
+    async fn a_listing_whose_release_request_fails_is_reported_as_partial() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let catalog = catalog_without_releases(503).await;
+        let (mut app, host, _root) = listed_instance_with_unasked_mods(base.path());
+        app.use_loopback_catalog(&catalog.uri())
+            .expect("loopback catalog");
+
+        let snapshot = listing(&app, host).await;
+
+        assert_eq!(snapshot.metadata, crate::MetadataAvailability::Partial);
+        assert!(
+            snapshot.mods.iter().all(|entry| entry.details.is_some()),
+            "the projects were answered, so every mod keeps its description"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_release_request_keeps_the_releases_an_earlier_listing_remembered() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let answering = listing_catalog(every_release()).await;
+        let (mut app, host, _root) = listed_instance_with_unasked_mods(base.path());
+        app.use_loopback_catalog(&answering.uri())
+            .expect("loopback catalog");
+        let first = listing(&app, host).await;
+        assert_eq!(first.metadata, crate::MetadataAvailability::Provider);
+        assert!(
+            first
+                .mods
+                .iter()
+                .all(|entry| entry.installed_version() == Some("1.0.0"))
+        );
+
+        // The same server, now refusing release requests. The catalog is fixed
+        // for the life of an app, so its answers are replaced instead.
+        answering.reset().await;
+        Mock::given(method("GET"))
+            .and(route("/projects"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vec![
+                project_json(LIBRARY),
+                project_json(DEPENDENT),
+                project_json(SKYGUIS),
+            ]))
+            .mount(&answering)
+            .await;
+        Mock::given(method("GET"))
+            .and(route("/versions"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&answering)
+            .await;
+        let second = listing(&app, host).await;
+
+        assert_eq!(second.metadata, crate::MetadataAvailability::Partial);
+        for entry in &second.mods {
+            assert_eq!(
+                entry.installed_version(),
+                Some("1.0.0"),
+                "{} lost its version to a request that failed",
+                entry.file_name
+            );
+            assert_eq!(entry.game_versions(), ["1.21.1"]);
+            assert_eq!(entry.loaders(), ["neoforge"]);
+        }
+
+        // What the failed lookup left behind is still the earlier answer.
+        let remembered = app.host_mod_snapshot(host).expect("snapshot");
+        assert!(
+            remembered
+                .mods
+                .iter()
+                .all(|entry| entry.installed_version() == Some("1.0.0")),
+            "a failed lookup wrote blanks over what was remembered"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_the_catalog_leaves_out_of_its_answer_makes_the_listing_partial() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let catalog = listing_catalog(vec![version_json(LIBRARY_RELEASE, LIBRARY, &[])]).await;
+        let (mut app, host, _root) = listed_instance_with_unasked_mods(base.path());
+        app.use_loopback_catalog(&catalog.uri())
+            .expect("loopback catalog");
+
+        let snapshot = listing(&app, host).await;
+
+        assert_eq!(snapshot.metadata, crate::MetadataAvailability::Partial);
+        let answered = snapshot
+            .mods
+            .iter()
+            .find(|entry| entry.file_name == "LibX.jar")
+            .expect("LibX");
+        assert_eq!(answered.installed_version(), Some("1.0.0"));
+        let unanswered = snapshot
+            .mods
+            .iter()
+            .find(|entry| entry.file_name == "SkyGUIs.jar")
+            .expect("SkyGUIs");
+        assert_eq!(
+            unanswered.installed_version(),
+            None,
+            "nothing was remembered and nothing is invented"
+        );
+    }
+
     #[tokio::test]
     async fn a_listing_records_what_an_explicit_refresh_records() {
         let base = tempfile::tempdir().expect("temp dir");
