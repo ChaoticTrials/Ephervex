@@ -6770,13 +6770,15 @@ fn print_verification(
 /// An unreachable catalog is named in the JSON, and in the error the command
 /// then fails with, rather than folded into a count: the mods it covers are
 /// still unrecorded, and knowing which catalog to retry is the difference
-/// between running this again and giving up on it.
+/// between running this again and giving up on it. A release a catalog refused
+/// to describe is counted, since asking again would not change its answer.
 fn print_dependency_refresh(report: &DependencyRefreshReport, json: bool) {
     if json {
         print_json(&serde_json::json!({
             "recorded": report.recorded,
             "unchanged": report.unchanged,
             "unidentified": report.unidentified,
+            "refused": report.refused,
             "providers_unavailable": report
                 .providers_unavailable
                 .iter()
@@ -6787,10 +6789,11 @@ fn print_dependency_refresh(report: &DependencyRefreshReport, json: bool) {
         return;
     }
     outln!(
-        "recorded {}  unchanged {}  no exact release {}",
+        "recorded {}  unchanged {}  no exact release {}  refused by catalog {}",
         report.recorded,
         report.unchanged,
-        report.unidentified
+        report.unidentified,
+        report.refused
     );
 }
 

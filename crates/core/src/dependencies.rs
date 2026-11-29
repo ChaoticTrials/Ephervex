@@ -38,6 +38,10 @@ pub struct DependencyRefreshReport {
     /// Mods with no exact catalog release to ask about, so nothing could be
     /// asked and nothing is claimed.
     pub unidentified: usize,
+    /// Exact releases a catalog refused to describe (no longer served, no
+    /// digest, or an address outside its delivery hosts). Their mods keep
+    /// whatever they had, which for most of them is nothing recorded at all.
+    pub refused: usize,
     /// Catalogs that could not be reached. Their mods keep whatever they had,
     /// which for most of them is nothing recorded at all.
     pub providers_unavailable: Vec<ModProvider>,
@@ -50,7 +54,9 @@ impl DependencyRefreshReport {
         self.recorded > 0
     }
 
-    /// Whether every mod that could be asked about was answered.
+    /// Whether every catalog the refresh needed answered. A release a catalog
+    /// refused is counted in `refused` and does not make the refresh
+    /// incomplete: asking again would not change its answer.
     #[must_use]
     pub fn is_complete(&self) -> bool {
         self.providers_unavailable.is_empty()
@@ -857,7 +863,9 @@ impl App {
     ///
     /// A catalog that cannot be reached is reported and costs only its own
     /// mods' answers: the rest are still recorded, and the ones that were not
-    /// stay unasked rather than being written as needing nothing. A mod with no
+    /// stay unasked rather than being written as needing nothing. A release a
+    /// catalog refuses to describe is counted, logged and skipped the same way,
+    /// without costing the other releases their answers. A mod with no
     /// exact catalog release is counted and skipped - there is no version to
     /// ask about, and asking about the project would answer for a release the
     /// instance does not have.
@@ -934,8 +942,24 @@ impl App {
                     continue;
                 }
             };
-            match provider.versions_by_id(&versions, reporter, cancel).await {
-                Ok(answers) => answered.extend(answers.into_iter().map(|answer| (catalog, answer))),
+            // One release a catalog refuses to describe says nothing about the
+            // others, so it is skipped and the rest are still recorded.
+            match provider
+                .versions_by_id_partial(&versions, reporter, cancel)
+                .await
+            {
+                Ok(batch) => {
+                    report.refused += batch.refused.len();
+                    for refused in &batch.refused {
+                        warn!(
+                            version = refused.version_id,
+                            error = %refused.reason,
+                            provider = %catalog,
+                            "a release's dependencies could not be fetched, so it is skipped"
+                        );
+                    }
+                    answered.extend(batch.versions.into_iter().map(|answer| (catalog, answer)));
+                }
                 Err(error) => {
                     warn!(%error, provider = %catalog, "dependencies could not be fetched");
                     report.providers_unavailable.push(catalog);
@@ -954,6 +978,7 @@ impl App {
             recorded = report.recorded,
             unchanged = report.unchanged,
             unidentified = report.unidentified,
+            refused = report.refused,
             "refreshed what this host's mods require"
         );
         Ok(report)
@@ -3884,6 +3909,99 @@ mod tests {
         assert_eq!(
             closure_of(&plan, "Feature.jar"),
             ["Feature.jar", "Library.jar"]
+        );
+    }
+
+    /// A release CurseForge no longer serves says nothing about the others
+    /// the instance holds, so the refresh skips it and records the rest.
+    #[tokio::test]
+    async fn an_unavailable_curseforge_file_does_not_stop_the_refresh_of_the_others() {
+        use std::sync::Arc;
+
+        use ephervex_auth::{CredentialStore, MemoryStore};
+        use ephervex_model::SecretString;
+
+        const UNSERVED: &str = "1001614";
+        const UNSERVED_FILE: &str = "6168249";
+
+        let base = tempfile::tempdir().expect("temp dir");
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(route("/v1/categories"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"{"data":[{"id":6,"gameId":432,"name":"Mods","slug":"mc-mods","isClass":true}]}"#,
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(route("/v1/mods/files"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    r#"{{"data":[{},{},{}]}}"#,
+                    curseforge_file(CURSEFORGE_LIBRARY, CURSEFORGE_LIBRARY_FILE, ""),
+                    curseforge_file(
+                        UNSERVED,
+                        UNSERVED_FILE,
+                        ""
+                    )
+                    .replace(r#""isAvailable":true"#, r#""isAvailable":false"#),
+                    curseforge_file(
+                        CURSEFORGE_DEPENDENT,
+                        CURSEFORGE_DEPENDENT_FILE,
+                        &format!(r#"{{"modId":{CURSEFORGE_LIBRARY},"relationType":3}}"#),
+                    ),
+                ),
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+
+        let (mut app, instance, root) = instance_with_unasked_mods(base.path());
+        let store = SourceStore::new(ephervex_storage::metadata::source_dir(&root));
+        let mut recipe = store.read_recipe().expect("recipe");
+        recipe.files = vec![
+            curseforge_recorded("Library.jar", CURSEFORGE_LIBRARY, CURSEFORGE_LIBRARY_FILE),
+            curseforge_recorded("Unserved.jar", UNSERVED, UNSERVED_FILE),
+            curseforge_recorded(
+                "Feature.jar",
+                CURSEFORGE_DEPENDENT,
+                CURSEFORGE_DEPENDENT_FILE,
+            ),
+        ];
+        store.write_recipe(&recipe).expect("write");
+        let credentials = MemoryStore::new();
+        ephervex_auth::set_curseforge_api_key(&credentials, &SecretString::new(CURSEFORGE_KEY))
+            .expect("store the key");
+        let credentials: Arc<dyn CredentialStore> = Arc::new(credentials);
+        app.use_loopback_curseforge(&format!("{}/v1", server.uri()), credentials)
+            .expect("a loopback client");
+
+        let report = app
+            .refresh_mod_dependencies(
+                InstalledHost::Instance(instance),
+                &OperationReporter::silent("test-refresh"),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("refresh");
+
+        assert!(
+            report.providers_unavailable.is_empty(),
+            "one refused release is not an unavailable catalog: {:?}",
+            report.providers_unavailable
+        );
+        assert_eq!(report.recorded, 2);
+        assert_eq!(report.refused, 1, "the refused release is accounted for");
+        let recipe = recipe_at(&root);
+        assert_eq!(relations_of(&recipe, "Library.jar"), Some(&[][..]));
+        let feature = relations_of(&recipe, "Feature.jar").expect("recorded");
+        assert_eq!(feature.len(), 1);
+        assert_eq!(feature[0].target.project_id(), Some(CURSEFORGE_LIBRARY));
+        assert_eq!(
+            relations_of(&recipe, "Unserved.jar"),
+            None,
+            "the refused release stays unasked rather than recorded as needing nothing"
         );
     }
 
