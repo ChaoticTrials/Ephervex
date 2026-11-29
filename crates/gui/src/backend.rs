@@ -440,6 +440,13 @@ pub enum Command {
         generation: u64,
         request: u64,
     },
+    /// Makes a new instance of the isolation result, then restores the
+    /// original and ends the session.
+    KeepIsolationAsInstance {
+        host: InstalledHost,
+        generation: u64,
+        request: u64,
+    },
     /// Stops a running client or server and reports, once it is gone or the
     /// wait has run out, whether it stopped. `request` is the change the
     /// host's running refused.
@@ -5125,6 +5132,76 @@ fn run_worker(
                         send_client_commit_warnings(&reports, &canceled.warnings);
                         send_server_commit_warnings(&reports, &canceled.server_warnings);
                         Ok(OperationReport::Toast(lookup("gui-isolation-canceled")))
+                    },
+                );
+            }
+            Command::KeepIsolationAsInstance {
+                host,
+                generation,
+                request,
+            } => {
+                if refuse_while_changing(&changing, host, &events) {
+                    let _ = events.send(Event::IsolationSettled { request });
+                    continue;
+                }
+                let Some(in_flight) = mark_isolation_hosts(
+                    &changing,
+                    host,
+                    &followed_server_ids(&app, host),
+                    &events,
+                ) else {
+                    let _ = events.send(Event::IsolationSettled { request });
+                    continue;
+                };
+                let paths = app.paths().clone();
+                let reports = events.clone();
+                let refreshed = Arc::clone(&refreshed_mods);
+                spawn_async_operation(
+                    paths,
+                    &events,
+                    Arc::clone(&cancellations),
+                    AsyncOperationRequest {
+                        title: "operation-keeping-isolation-result",
+                        entity: host.id(),
+                        allow_cancel: true,
+                        dialogs: ModalScope::NONE,
+                        stop_and_retry: Some(StopAndRetry::Isolation(IsolationChange {
+                            host,
+                            request,
+                        })),
+                        finished: Some(Event::IsolationSettled { request }),
+                    },
+                    move |app, _reporter, cancel| async move {
+                        let _in_flight = in_flight;
+                        let followed = followed_server_ids(&app, host);
+                        let host_name = match host {
+                            InstalledHost::Instance(id) => app.current_client(id)?.name,
+                            InstalledHost::Server(id) => app.server(id)?.name,
+                        };
+                        let split = app.split_isolation_result(host, None, &cancel)?;
+                        let _ = reports.send(Event::Isolation {
+                            generation,
+                            open: false,
+                            data: inactive_isolation_data(host),
+                        });
+                        send_host_mods(&app, host, &reports, &refreshed, false);
+                        refresh_followed_servers(&app, &followed, &reports, &refreshed);
+                        for server in &split.restore.unreached {
+                            send_unreached_server(
+                                &reports,
+                                "gui-isolation-server-not-restored",
+                                server,
+                            );
+                        }
+                        send_client_commit_warnings(&reports, &split.restore.warnings);
+                        send_server_commit_warnings(&reports, &split.restore.server_warnings);
+                        Ok(OperationReport::Toast(lookup_args(
+                            "gui-isolation-instance-created",
+                            [
+                                ("instance", Arg::from(split.instance.name.as_str())),
+                                ("host", Arg::from(host_name.as_str())),
+                            ],
+                        )))
                     },
                 );
             }
@@ -14229,6 +14306,9 @@ pub(crate) fn localized_error(error: &CoreError) -> String {
     if let Some(loader) = error.unsupported_loader() {
         raw_args.push(("loader", Arg::from(loader.to_owned())));
     }
+    if let Some(cause) = error.cause() {
+        raw_args.push(("cause", Arg::from(localized_error(cause))));
+    }
     let args = raw_args;
     let mut message = if args.is_empty() {
         lookup(error.message_id())
@@ -15934,6 +16014,50 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event, Event::SnapshotHostRunning { .. })),
             "{reported:?}"
+        );
+    }
+
+    #[test]
+    fn a_result_instance_that_could_not_be_made_or_the_original_restored_names_each_state_and_the_cause()
+     {
+        let cause = || Box::new(IsolationError::NotFinished.into());
+
+        let not_made: CoreError = IsolationError::ResultInstanceNotCreated {
+            host: "Original".to_owned(),
+            source: cause(),
+        }
+        .into();
+        let not_restored: CoreError = IsolationError::OriginalNotRestored {
+            host: "Original".to_owned(),
+            instance: "Reduced".to_owned(),
+            source: cause(),
+        }
+        .into();
+
+        let incomplete: CoreError = IsolationError::ResultInstanceIncomplete {
+            host: "Original".to_owned(),
+            instance: "Reduced".to_owned(),
+            source: cause(),
+        }
+        .into();
+        let incomplete = localized_error(&incomplete);
+        assert!(incomplete.contains("Reduced"), "{incomplete}");
+        assert!(incomplete.contains("could not be removed"), "{incomplete}");
+        assert!(
+            incomplete.contains("has not reached a result"),
+            "{incomplete}"
+        );
+        let not_made = localized_error(&not_made);
+        assert!(not_made.contains("No new instance was made"), "{not_made}");
+        assert!(not_made.contains("Original"), "{not_made}");
+        assert!(not_made.contains("has not reached a result"), "{not_made}");
+        let not_restored = localized_error(&not_restored);
+        assert!(not_restored.contains("Reduced"), "{not_restored}");
+        assert!(not_restored.contains("Original"), "{not_restored}");
+        assert!(not_restored.contains("still active"), "{not_restored}");
+        assert!(
+            not_restored.contains("has not reached a result"),
+            "{not_restored}"
         );
     }
 

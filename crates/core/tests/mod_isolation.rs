@@ -1774,3 +1774,170 @@ fn a_required_project_resolves_to_its_jar_that_loads() {
 
     begin(&fixture, &[]);
 }
+
+fn finished_on_e(fixture: &Fixture, app: &App) {
+    let first = app
+        .begin_isolation(fixture.host, request(&["pin"]), &CancellationToken::new())
+        .unwrap();
+    let (_, step) = drive(app, fixture.host, first, enables(&["e"]));
+    assert!(matches!(step, IsolationStep::Complete(_)));
+}
+
+#[test]
+fn an_isolation_result_becomes_an_instance_holding_only_its_enabled_mods_while_the_original_is_restored()
+ {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    finished_on_e(&fixture, &app);
+    let original = app.list_clients().unwrap();
+
+    let split = app
+        .split_isolation_result(fixture.host, Some("Reduced"), &CancellationToken::new())
+        .unwrap();
+
+    assert_eq!(split.instance.name, "Reduced");
+    assert_eq!(split.instance.minecraft_version, "1.20.1");
+    assert_eq!(split.instance.loader, original[0].loader);
+    let copy_mods = split.instance.root.join("minecraft/mods");
+    let mut names: Vec<_> = std::fs::read_dir(&copy_mods)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["base.jar", "e.jar", "pin.jar"]);
+    let recipe: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(split.instance.root.join(".launcher/source/recipe.json")).unwrap(),
+    )
+    .unwrap();
+    let recorded: Vec<_> = recipe["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["logical_path"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    assert!(
+        !split
+            .instance
+            .root
+            .join(".launcher/isolation.json")
+            .exists()
+    );
+    assert!(
+        app.isolation_state(InstalledHost::Instance(split.instance.id))
+            .unwrap()
+            .is_none()
+    );
+
+    // The original is back exactly as it was before the session.
+    assert!(app.isolation_state(fixture.host).unwrap().is_none());
+    assert_eq!(
+        enabled_files(&fixture),
+        [
+            "a.jar",
+            "b.jar",
+            "base.jar",
+            "c.jar",
+            "d.jar",
+            "e.jar",
+            "pin.jar",
+            "shared.jar"
+        ]
+    );
+    assert!(!fixture.root.join(".launcher/isolation.json").exists());
+    assert_eq!(app.list_clients().unwrap().len(), original.len() + 1);
+}
+
+#[test]
+fn an_unnamed_isolation_result_instance_is_named_after_the_original() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    finished_on_e(&fixture, &app);
+
+    let split = app
+        .split_isolation_result(fixture.host, None, &CancellationToken::new())
+        .unwrap();
+
+    assert_eq!(split.instance.name, "Isolation (isolation result)");
+}
+
+#[test]
+fn a_failed_copy_leaves_the_session_waiting_at_its_result_and_makes_no_instance() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    finished_on_e(&fixture, &app);
+    let before = app.list_clients().unwrap().len();
+
+    let too_long = "x".repeat(500);
+    let error = app
+        .split_isolation_result(fixture.host, Some(&too_long), &CancellationToken::new())
+        .unwrap_err();
+
+    assert!(
+        matches!(
+            &error,
+            CoreError::Isolation(IsolationError::ResultInstanceNotCreated { .. })
+        ),
+        "{error:?}"
+    );
+    assert!(error.cause().is_some());
+    assert_eq!(app.list_clients().unwrap().len(), before);
+    let session = app.isolation_state(fixture.host).unwrap().unwrap();
+    assert!(session.outcome.is_some());
+    assert_eq!(enabled_files(&fixture), ["base.jar", "e.jar", "pin.jar"]);
+}
+
+#[test]
+fn a_result_cannot_become_an_instance_before_the_search_reaches_one() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    app.begin_isolation(fixture.host, request(&["pin"]), &CancellationToken::new())
+        .unwrap();
+
+    let error = app
+        .split_isolation_result(fixture.host, None, &CancellationToken::new())
+        .unwrap_err();
+
+    assert!(
+        matches!(error, CoreError::Isolation(IsolationError::NotFinished)),
+        "{error:?}"
+    );
+    assert!(app.isolation_state(fixture.host).unwrap().is_some());
+}
+
+#[test]
+fn an_unnamed_result_instance_of_a_long_named_original_still_fits_the_name_limit() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    let long = "n".repeat(ephervex_core::MAX_ENTITY_NAME_CHARS);
+    let InstalledHost::Instance(id) = fixture.host else {
+        unreachable!("the fixture is a client");
+    };
+    app.rename_client(id, &long).unwrap();
+    finished_on_e(&fixture, &app);
+
+    let split = app
+        .split_isolation_result(fixture.host, None, &CancellationToken::new())
+        .unwrap();
+
+    assert!(split.instance.name.chars().count() <= ephervex_core::MAX_ENTITY_NAME_CHARS);
+    assert!(split.instance.name.ends_with("(isolation result)"));
+}
+
+#[test]
+fn a_canceled_operation_makes_no_instance_and_leaves_the_session_at_its_result() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    finished_on_e(&fixture, &app);
+    let before = app.list_clients().unwrap().len();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let error = app
+        .split_isolation_result(fixture.host, None, &cancel)
+        .unwrap_err();
+
+    assert!(error.is_cancellation(), "{error:?}");
+    assert_eq!(app.list_clients().unwrap().len(), before);
+    assert!(app.isolation_state(fixture.host).unwrap().is_some());
+}

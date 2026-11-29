@@ -901,6 +901,66 @@ fn host_actions_remain_available_for_client_and_server_workspaces() {
     assert_eq!(restarts.borrow().as_slice(), ["server".to_owned()]);
 }
 
+#[test]
+fn a_client_result_offers_keeping_it_as_a_new_instance_and_a_server_result_does_not() {
+    let ui = window();
+    client_workspace(&ui);
+    support::set_surface(&ui, 1, "Isolation");
+    support::update_host(&ui, 0, |view| view.isolation_phase = "ready".into());
+    settle(&ui);
+
+    assert!(visible(
+        &ui,
+        &lookup("gui-isolation-keep-as-instance-detail")
+    ));
+    let kept = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&kept);
+    ui.on_keep_isolation_as_instance(move |kind, id| {
+        sink.borrow_mut().push((kind.to_string(), id.to_string()));
+    });
+    button(&ui, "gui-isolation-keep-as-instance").mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        kept.borrow().as_slice(),
+        &[("client".to_owned(), "host".to_owned())]
+    );
+
+    ui.set_host_busy_kind("client".into());
+    ui.set_host_busy_id("host".into());
+    settle(&ui);
+    assert!(
+        !button(&ui, "gui-isolation-keep-as-instance")
+            .accessible_enabled()
+            .expect("the button reports whether it is enabled")
+    );
+
+    clear_busy(&ui);
+    support::update_host(&ui, 0, |view| view.isolation_recovery = "failed".into());
+    settle(&ui);
+    assert!(
+        !button(&ui, "gui-isolation-keep-as-instance")
+            .accessible_enabled()
+            .expect("the button reports whether it is enabled"),
+        "the result is not applied until the round's mods are back"
+    );
+
+    server_workspace(&ui, server(false));
+    support::set_surface(&ui, 1, "Isolation");
+    support::update_host(&ui, 0, |view| view.isolation_phase = "ready".into());
+    settle(&ui);
+    assert!(visible(&ui, &lookup("gui-isolation-finish")));
+    assert!(!visible(&ui, &lookup("gui-isolation-keep-as-instance")));
+    assert!(!visible(
+        &ui,
+        &lookup("gui-isolation-keep-as-instance-detail")
+    ));
+}
+
+fn clear_busy(ui: &AppWindow) {
+    ui.set_host_busy_kind("".into());
+    ui.set_host_busy_id("".into());
+    settle(ui);
+}
+
 fn workflow_action(id: &str, message: &str, requires_stopped: bool) -> WorkflowActionRow {
     WorkflowActionRow {
         id: id.into(),

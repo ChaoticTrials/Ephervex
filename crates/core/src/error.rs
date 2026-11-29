@@ -1111,6 +1111,16 @@ impl CoreError {
         }
     }
 
+    /// The failure a two-step operation stopped on, so a frontend can say what
+    /// went wrong beside what state each step left behind.
+    #[must_use]
+    pub fn cause(&self) -> Option<&Self> {
+        match self {
+            Self::Isolation(error) => error.cause(),
+            _ => None,
+        }
+    }
+
     /// The path this failure is about, where it names one.
     ///
     /// Frontends want to tell the user *which file* to look at, and the answer

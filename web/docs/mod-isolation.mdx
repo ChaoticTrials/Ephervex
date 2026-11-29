@@ -193,15 +193,33 @@ less certain.
 
 **Finish** keeps the tested configuration enabled and retains the
 pre-isolation safety snapshot in **Snapshots**. **Cancel isolation** restores
-the state from before the session. Both require the host to be stopped.
+the state from before the session. On a client, **Keep as new instance** does
+both: it makes a new instance holding only the mods the result left enabled,
+then restores the original client and ends the session. All three require the
+host to be stopped.
+
+The new instance keeps the exact Minecraft version, loader, and configuration
+the result was tested with, and nothing is upgraded or substituted. The mods
+the session turned off are not copied into it. It is an ordinary instance, ready
+to launch, with no session and no snapshots.
+
+If the copy cannot be made, no instance is created and the session still waits
+at its result. In the rare case that a copy cannot be cleaned up and cannot be
+removed either, the message names the incomplete instance to delete before you
+try again. If the copy is made but the original cannot be restored, the new
+instance stays, the original keeps the result applied, and the session stays
+active: **Cancel isolation** tries the restore again. The message names which
+step failed and the state each instance is in. A server's result cannot become
+an instance.
 
 <Tabs groupId="interface" queryString="interface">
 <TabItem value="gui" label="Desktop" default>
 
 Review **Remaining testable candidates**, **Pinned**, and
 **Required by the remaining candidates** on the result screen. Choose
-**Finish** to keep this setup, or **Cancel isolation** to restore the original
-one. You can also cancel during an earlier round.
+**Finish** to keep this setup, **Keep as new instance** to put it in a new
+instance and restore the original, or **Cancel isolation** to restore the
+original one. You can also cancel during an earlier round.
 
 <ThemeScreenshot state="mod-isolation-result" alt="Isolation result ready, listing remaining candidates, pinned mods, and required dependencies with Undo answer, Cancel isolation, and Finish" />
 

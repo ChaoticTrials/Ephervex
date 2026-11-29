@@ -159,8 +159,8 @@ pub use isolation::{
     IsolationCancel, IsolationCandidate, IsolationConfidence, IsolationError,
     IsolationLinkedServer, IsolationMissingDependency, IsolationOutcome, IsolationPlan,
     IsolationReconciliation, IsolationReport, IsolationRequest, IsolationResultCandidate,
-    IsolationRound, IsolationRoundKind, IsolationRoundRecord, IsolationSession, IsolationStep,
-    IsolationUnknownRequirements, RoundAnswer, RoundContradiction,
+    IsolationRound, IsolationRoundKind, IsolationRoundRecord, IsolationSession, IsolationSplit,
+    IsolationStep, IsolationUnknownRequirements, RoundAnswer, RoundContradiction,
 };
 pub use isolation_servers::{
     IsolationFollowedServer, IsolationLeader, IsolationServerConfiguration, IsolationServerMod,

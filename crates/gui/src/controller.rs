@@ -1423,6 +1423,8 @@ enum IsolationMutation {
     Undo,
     Finish,
     Cancel,
+    /// Making an instance of the result, then restoring the original.
+    Keep,
     Recover,
     /// Enabling a tested mod for the round, or pinning it for the session.
     Adjust,
@@ -1437,6 +1439,7 @@ impl IsolationMutation {
             Self::Undo => "gui-isolation-busy-undo",
             Self::Finish => "gui-isolation-busy-finish",
             Self::Cancel => "operation-canceling-isolation",
+            Self::Keep => "operation-keeping-isolation-result",
             Self::Recover => "gui-isolation-busy-recover",
             Self::Adjust => "gui-isolation-busy-adjust",
         }
@@ -1447,6 +1450,7 @@ impl IsolationMutation {
         match self {
             Self::Start => Some("operation-starting-isolation"),
             Self::Cancel => Some("operation-canceling-isolation"),
+            Self::Keep => Some("operation-keeping-isolation-result"),
             Self::Answer | Self::Undo | Self::Finish | Self::Recover | Self::Adjust => None,
         }
     }
@@ -1480,6 +1484,7 @@ enum IsolationRetry {
     Undo,
     Finish,
     Cancel,
+    Keep,
     Recover,
 }
 
@@ -4065,6 +4070,37 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
         send(
             &sender,
             Command::CancelIsolation {
+                host,
+                generation,
+                request,
+            },
+        );
+    });
+
+    let sender = commands.clone();
+    let state = Rc::clone(flow);
+    let weak = ui.as_weak();
+    ui.on_keep_isolation_as_instance(move |kind, id| {
+        let Some(host) = backend::parse_mod_host(&kind, &id) else {
+            return;
+        };
+        let mut state = state.borrow_mut();
+        if state.setup(host).is_some_and(|setup| setup.unreconciled) {
+            return;
+        }
+        let Some(request) = claim_isolation_change(
+            &weak,
+            &mut state,
+            host,
+            IsolationMutation::Keep,
+            IsolationRetry::Keep,
+        ) else {
+            return;
+        };
+        let generation = state.generation_of(host);
+        send(
+            &sender,
+            Command::KeepIsolationAsInstance {
                 host,
                 generation,
                 request,
@@ -12343,6 +12379,7 @@ fn rerun_isolation_change(ui: &AppWindow, host: InstalledHost, retry: &Isolation
         IsolationRetry::Undo => ui.invoke_undo_isolation(kind, id),
         IsolationRetry::Finish => ui.invoke_finish_isolation(kind, id),
         IsolationRetry::Cancel => ui.invoke_cancel_isolation(kind, id),
+        IsolationRetry::Keep => ui.invoke_keep_isolation_as_instance(kind, id),
         IsolationRetry::Recover => ui.invoke_retry_isolation_recovery(kind, id),
     }
 }

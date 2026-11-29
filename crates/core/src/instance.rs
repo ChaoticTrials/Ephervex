@@ -437,7 +437,7 @@ impl App {
 /// Best effort: a recipe that cannot be rewritten leaves the copy describing a
 /// mod it does not have, which is exactly the state the original was in and is
 /// not worth failing a duplication over.
-fn forget_absent_mods(root: &Path) {
+pub(crate) fn forget_absent_mods(root: &Path) {
     let store = SourceStore::new(ephervex_storage::metadata::source_dir(root));
     if !store.has_recipe() {
         return;

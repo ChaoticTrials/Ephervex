@@ -1139,6 +1139,7 @@ export component AppWindow inherits Window {
     callback answer-isolation(string, string, string);
     callback undo-isolation(string, string);
     callback finish-isolation(string, string);
+    callback keep-isolation-as-instance(string, string);
     callback cancel-isolation(string, string);
     callback discard-isolation-setup(string, string);
     callback retry-isolation-recovery(string, string);
@@ -2581,6 +2582,7 @@ export component AppWindow inherits Window {
                                     busy: root.host-busy-kind == host.kind && root.host-busy-id == host.id;
                                     recovery: host.isolation-recovery; recovery-detail: host.isolation-recovery-detail;
                                     host-running: is-client ? host.client.can-kill : host.server.can-stop;
+                                    can-keep-as-instance: is-client;
                                     summary: host.isolation-summary; confidence: host.isolation-confidence; round: host.isolation-round; granularity: host.isolation-granularity;
                                     candidates: host.isolation-candidates; enabled-items: host.isolation-enabled; disabled-items: host.isolation-disabled;
                                     unrecorded: host.isolation-unrecorded; unknown: host.isolation-unknown; missing: host.isolation-missing; disabled-candidates: host.isolation-disabled-candidates; kept: host.isolation-kept;
@@ -2596,6 +2598,7 @@ export component AppWindow inherits Window {
                                     answer(answer) => { root.answer-isolation(host.kind, host.id, answer); }
                                     undo => { root.undo-isolation(host.kind, host.id); }
                                     finish => { root.finish-isolation(host.kind, host.id); }
+                                    keep-as-instance => { root.keep-isolation-as-instance(host.kind, host.id); }
                                     cancel => { root.cancel-isolation(host.kind, host.id); }
                                     discard-setup => { root.discard-isolation-setup(host.kind, host.id); }
                                     retry-recovery => { root.retry-isolation-recovery(host.kind, host.id); }

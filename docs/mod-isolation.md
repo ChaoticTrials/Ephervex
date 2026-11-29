@@ -100,6 +100,22 @@ result is closed, the host's banner says the tested configuration is still
 enabled, whichever tab is shown. **Cancel isolation**
 restores the exact pre-isolation state instead.
 
+On a client, **Keep as new instance** does both in one action: it makes a new
+instance from the client as it stands with the result applied, then restores
+the client from its safety snapshot and ends the session. The new instance
+keeps the exact Minecraft version, loader, and configuration the result was
+tested with, and holds only the mods the result left enabled. The mods the
+session turned off are removed from the copy, and the copy's records of them
+with them. Nothing is upgraded or substituted. The new instance is an ordinary
+instance with no session and no snapshots. The two steps report separately.
+When the copy cannot be made, no instance exists, the client keeps the result
+applied, and the session still waits at its result. In the rare case that a
+finished copy cannot be cleaned up and cannot be removed either, the message
+names the incomplete instance to delete before trying again. When the copy was made but
+the client cannot be restored, the new instance stands, the client still has the
+result applied, and the session stays active: **Cancel isolation** tries the
+restore again. A server's result cannot become an instance.
+
 A client session lists its linked servers and leaves them alone unless told
 otherwise. For a problem that needs both sides, turn on **Keep linked servers in
 step with each round** on the setup screen. Each installed linked server then

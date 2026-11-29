@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use ephervex_download::OperationReporter;
-use ephervex_model::{ServerId, SnapshotId};
-use ephervex_storage::{ClientCommitWarning, ServerCommitWarning};
+use ephervex_model::{AbsentModPolicy, InstanceId, ServerId, SnapshotId};
+use ephervex_storage::{
+    ClientCommitWarning, ClientRecord, DuplicateClient, FileDisposition, ServerCommitWarning,
+};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
@@ -19,6 +21,10 @@ use crate::{
 };
 
 const ISOLATION_VERSION: u32 = 2;
+
+/// Appended to the original's name when the caller does not name the instance
+/// made from an isolation result.
+const RESULT_INSTANCE_NAME_SUFFIX: &str = " (isolation result)";
 
 /// A suspect the user can test, together with everything it requires.
 ///
@@ -448,6 +454,15 @@ pub struct IsolationCancel {
     pub unreached: Vec<IsolationUnreachedServer>,
 }
 
+/// What turning an isolation result into an instance produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolationSplit {
+    /// The new instance, holding only the mods the result left enabled.
+    pub instance: ClientRecord,
+    /// What restoring the original instance brought back.
+    pub restore: IsolationCancel,
+}
+
 /// Final report returned after the durable session marker is removed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationReport {
@@ -590,6 +605,28 @@ pub enum IsolationError {
         found: u32,
         supported: u32,
     },
+    #[error("the result of an isolation session on {host} cannot become an instance")]
+    ResultNeedsInstance { host: String },
+    #[error("no instance was made from the isolation result of {host}")]
+    ResultInstanceNotCreated {
+        host: String,
+        #[source]
+        source: Box<CoreError>,
+    },
+    #[error("{instance} was made but is incomplete, and could not be removed")]
+    ResultInstanceIncomplete {
+        host: String,
+        instance: String,
+        #[source]
+        source: Box<CoreError>,
+    },
+    #[error("{instance} was made, but {host} was not restored")]
+    OriginalNotRestored {
+        host: String,
+        instance: String,
+        #[source]
+        source: Box<CoreError>,
+    },
     #[error(transparent)]
     Snapshot(#[from] SnapshotError),
 }
@@ -617,6 +654,10 @@ impl IsolationError {
             Self::Unwritable { .. } => "error-isolation-unwritable",
             Self::Invalid { .. } | Self::InconsistentState => "error-isolation-invalid",
             Self::UnsupportedVersion { .. } => "error-isolation-version-newer",
+            Self::ResultNeedsInstance { .. } => "error-isolation-result-needs-instance",
+            Self::ResultInstanceNotCreated { .. } => "error-isolation-result-not-created",
+            Self::ResultInstanceIncomplete { .. } => "error-isolation-result-incomplete",
+            Self::OriginalNotRestored { .. } => "error-isolation-original-not-restored",
             Self::Snapshot(error) => error.message_id(),
         }
     }
@@ -628,7 +669,13 @@ impl IsolationError {
             | Self::AlreadyActive { host }
             | Self::NotActive { host }
             | Self::OwnedElsewhere { host }
+            | Self::ResultNeedsInstance { host }
+            | Self::ResultInstanceNotCreated { host, .. }
             | Self::NotApplied { host } => vec![("host", host.clone())],
+            Self::ResultInstanceIncomplete { host, instance, .. }
+            | Self::OriginalNotRestored { host, instance, .. } => {
+                vec![("host", host.clone()), ("instance", instance.clone())]
+            }
             Self::ServerNotLinked { server } => vec![("server", server.clone())],
             Self::OwnedByClient { server, client } => {
                 vec![("server", server.clone()), ("client", client.clone())]
@@ -665,6 +712,18 @@ impl IsolationError {
             | Self::Invalid { path, .. }
             | Self::UnsupportedVersion { path, .. } => Some(path.clone()),
             Self::Snapshot(error) => error.failing_path(),
+            _ => None,
+        }
+    }
+
+    /// The failure a two-step operation stopped on, which its own message
+    /// does not repeat.
+    #[must_use]
+    pub fn cause(&self) -> Option<&CoreError> {
+        match self {
+            Self::ResultInstanceNotCreated { source, .. }
+            | Self::ResultInstanceIncomplete { source, .. }
+            | Self::OriginalNotRestored { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -1181,6 +1240,107 @@ impl App {
         })
     }
 
+    /// Makes a new instance of the isolation result, then restores the
+    /// original instance and ends the session.
+    ///
+    /// The new instance is a copy of the original taken with the result applied,
+    /// so it keeps the exact Minecraft version, loader, and configuration the
+    /// result was tested with. The mods the session turned off are removed from
+    /// the copy, so its mods are exactly the result's enabled ones. Nothing is
+    /// upgraded or substituted.
+    ///
+    /// Two steps can fail, and each leaves a state the error names. When the copy
+    /// cannot be made, nothing was created and the session still waits at its
+    /// result, except when the copy could not be cleaned up and could not be
+    /// removed either: the error then names the incomplete instance left behind. When the copy was made but the original cannot be restored, the
+    /// new instance stands and the session stays active; canceling it retries
+    /// the restore. Linked servers are restored with the original, as when a
+    /// session is canceled.
+    pub fn split_isolation_result(
+        &self,
+        host: InstalledHost,
+        name: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> CoreResult<IsolationSplit> {
+        let InstalledHost::Instance(source) = host else {
+            return Err(IsolationError::ResultNeedsInstance {
+                host: self.host_display_name(host),
+            }
+            .into());
+        };
+        self.refuse_isolation_while_running(host)?;
+        let session = self.read_required_session(host)?;
+        self.refuse_followed_servers_running(&session)?;
+        let outcome = session.outcome.clone().ok_or(IsolationError::NotFinished)?;
+        let host_name = self.host_display_name(host);
+        if cancel.is_cancelled() {
+            return Err(SnapshotError::Canceled.into());
+        }
+        let instance = self
+            .copy_isolation_result(source, &host_name, &session, &outcome, name)
+            .map_err(|error| match error {
+                incomplete @ CoreError::Isolation(IsolationError::ResultInstanceIncomplete {
+                    ..
+                }) => incomplete,
+                other => IsolationError::ResultInstanceNotCreated {
+                    host: host_name.clone(),
+                    source: Box::new(other),
+                }
+                .into(),
+            })?;
+        match self.cancel_isolation(host, cancel) {
+            Ok(restore) => Ok(IsolationSplit { instance, restore }),
+            Err(source) => Err(IsolationError::OriginalNotRestored {
+                host: host_name,
+                instance: instance.name,
+                source: Box::new(source),
+            }
+            .into()),
+        }
+    }
+
+    /// Copies the host as it stands with the result applied, and removes the
+    /// mods the session turned off from the copy.
+    fn copy_isolation_result(
+        &self,
+        source: InstanceId,
+        host_name: &str,
+        session: &IsolationSession,
+        outcome: &IsolationOutcome,
+        name: Option<&str>,
+    ) -> CoreResult<ClientRecord> {
+        self.apply_client_isolation_configuration(
+            InstalledHost::Instance(source),
+            session,
+            &outcome.enabled,
+        )?;
+        let name = match name {
+            Some(name) => name.to_owned(),
+            None => crate::name_with_suffix(
+                &self.current_client(source)?.name,
+                RESULT_INSTANCE_NAME_SUFFIX,
+            ),
+        };
+        let copy =
+            self.duplicate_client(source, &DuplicateClient::named(name), AbsentModPolicy::Keep)?;
+        if let Err(error) = remove_turned_off_mods(&copy.record, &outcome.disabled) {
+            // A copy that still holds what the result left out is not the result.
+            return match self.delete_client(copy.record.id, FileDisposition::Remove) {
+                Ok(_) => Err(error),
+                Err(removal) => {
+                    tracing::warn!(%removal, instance = %copy.record.id, "an incomplete copy of an isolation result could not be removed");
+                    Err(IsolationError::ResultInstanceIncomplete {
+                        host: host_name.to_owned(),
+                        instance: copy.record.name,
+                        source: Box::new(error),
+                    }
+                    .into())
+                }
+            };
+        }
+        Ok(copy.record)
+    }
+
     /// Reads the session an operation acts on, releasing the servers deleted
     /// behind it so they never keep it from ending.
     fn read_required_session(&self, host: InstalledHost) -> CoreResult<IsolationSession> {
@@ -1334,6 +1494,32 @@ impl App {
         self.apply_mod_toggles(host, &changes, SecondCopies::Tolerated)?;
         Ok(())
     }
+}
+
+/// Deletes the jars the session turned off from the copy, then forgets the
+/// records of mods the copy no longer has.
+fn remove_turned_off_mods(copy: &ClientRecord, disabled: &[PathBuf]) -> CoreResult<()> {
+    let game_dir = ephervex_storage::metadata::client_game_dir(&copy.root);
+    for path in disabled {
+        // The session document is read back from disk, so a path in it is
+        // checked before it is joined onto the copy's game directory.
+        if !path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(IsolationError::NotACandidate { path: path.clone() }.into());
+        }
+        let jar = game_dir.join(ephervex_pack::disabled_path(path));
+        match std::fs::remove_file(&jar) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ephervex_storage::RegistryError::Io { path: jar, source }.into());
+            }
+        }
+    }
+    crate::instance::forget_absent_mods(&copy.root);
+    Ok(())
 }
 
 /// Names for required projects no jar here provides, from the catalog titles

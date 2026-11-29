@@ -178,6 +178,8 @@ export component IsolationSurface inherits Rectangle {
     in property <bool> reduced-confidence;
     in property <bool> busy;
     in property <bool> host-running;
+    // Only a client's result can become an instance.
+    in property <bool> can-keep-as-instance;
     in property <string> recovery;
     in property <string> recovery-detail;
     // The filter the candidates are narrowed by, and the acknowledgements a
@@ -219,6 +221,7 @@ export component IsolationSurface inherits Rectangle {
     callback answer(string);
     callback undo();
     callback finish();
+    callback keep-as-instance();
     callback cancel();
     callback discard-setup();
     callback retry-recovery();
@@ -403,8 +406,9 @@ export component IsolationSurface inherits Rectangle {
         IsolationFollowedServers { items: root.followed-servers; untested: root.untested-server-mods; }
         if root.reduced-confidence : BodyText { text: GuiI18n.text("gui-isolation-reduced-confidence"); color: Theme.warning; wrap: word-wrap; }
         BodyText { text: GuiI18n.text("gui-isolation-finish-snapshot"); color: Theme.text-muted; wrap: word-wrap; }
+        if root.can-keep-as-instance : BodyText { text: GuiI18n.text("gui-isolation-keep-as-instance-detail"); color: Theme.text-muted; wrap: word-wrap; }
         if root.error != "" : BodyText { text: root.error; color: Theme.danger; wrap: word-wrap; }
-        ActionRow { AppButton { text: GuiI18n.text("gui-isolation-undo"); enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : root.recovery != "" ? GuiI18n.text("gui-hint-isolation-recovery") : GuiI18n.text("gui-hint-nothing-to-undo"); clicked => { root.undo(); } } AppButton { text: GuiI18n.text("gui-isolation-cancel"); tone: "danger"; enabled: !root.busy; hint: GuiI18n.text("gui-hint-busy"); clicked => { root.cancel(); } } Rectangle { horizontal-stretch: 1; } AppButton { text: GuiI18n.text("gui-isolation-finish"); tone: "primary"; enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery"); clicked => { root.finish(); } } }
+        ActionRow { AppButton { text: GuiI18n.text("gui-isolation-undo"); enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : root.recovery != "" ? GuiI18n.text("gui-hint-isolation-recovery") : GuiI18n.text("gui-hint-nothing-to-undo"); clicked => { root.undo(); } } AppButton { text: GuiI18n.text("gui-isolation-cancel"); tone: "danger"; enabled: !root.busy; hint: GuiI18n.text("gui-hint-busy"); clicked => { root.cancel(); } } Rectangle { horizontal-stretch: 1; } if root.can-keep-as-instance : AppButton { text: GuiI18n.text("gui-isolation-keep-as-instance"); enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery"); clicked => { root.keep-as-instance(); } } AppButton { text: GuiI18n.text("gui-isolation-finish"); tone: "primary"; enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery"); clicked => { root.finish(); } } }
     }
     if root.phase == "result" : VerticalLayout {
         spacing: 12px;
