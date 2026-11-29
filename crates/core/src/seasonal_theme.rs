@@ -83,7 +83,7 @@ fn parse_forced_season(value: &str) -> Result<Option<SeasonalTheme>, UnknownSeas
         })
 }
 
-/// The season [`FORCED_SEASON_ENV_VAR`] asks to show on every day, if any.
+/// The season the `SEASONS_THEME` environment variable asks to show on every day, if any.
 ///
 /// Read once per process, so a value that names no season is reported once and
 /// the answer cannot change while the interface is open. An unset or empty
