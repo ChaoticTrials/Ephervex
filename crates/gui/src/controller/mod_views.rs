@@ -177,6 +177,9 @@ pub(super) struct HostMods {
 #[derive(Debug, Default)]
 pub(super) struct ModViews {
     hosts: HashMap<InstalledHost, HostMods>,
+    /// Whether every list shows enabled mods above disabled ones. One setting
+    /// for the whole application, so it is kept beside the hosts, not in one.
+    enabled_first: bool,
 }
 
 impl ModViews {
@@ -190,6 +193,12 @@ impl ModViews {
                 ..HostMods::default()
             });
         }
+    }
+
+    /// Chooses whether lists show enabled mods first, and answers whether that
+    /// changed what the lists show.
+    pub(super) fn set_enabled_first(&mut self, first: bool) -> bool {
+        std::mem::replace(&mut self.enabled_first, first) != first
     }
 
     /// Searches `host` on `target` until the import creating it publishes it.
@@ -726,11 +735,15 @@ pub(super) fn publish(workspace: &Workspace, views: &ModViews, host: InstalledHo
     let Some(mods) = views.host(host) else {
         return;
     };
-    workspace.update(host, |view| write_view(view, mods));
+    workspace.update(host, |view| write_view(view, mods, views.enabled_first));
 }
 
-fn write_view(view: &mut HostView, mods: &HostMods) {
+fn write_view(view: &mut HostView, mods: &HostMods, enabled_first: bool) {
     let mut rows = matching_mods(&mods.rows, &mods.query);
+    if enabled_first {
+        // A stable sort, so each group keeps the order the list came in.
+        rows.sort_by_key(|row| !row.enabled);
+    }
     for row in &mut rows {
         row.pending = mods.toggles.asked.contains_key(row.logical_path.as_str());
     }
@@ -1078,13 +1091,21 @@ mod tests {
         views.lookup_failed(host, 2, "could not refresh".to_owned());
 
         let mut view = HostView::default();
-        write_view(&mut view, views.host(host).expect("shown"));
+        write_view(
+            &mut view,
+            views.host(host).expect("shown"),
+            views.enabled_first,
+        );
         assert_eq!(shown_titles(&views, host), ["Chipped"]);
         assert_eq!(view.mods_notice, "could not refresh");
         assert!(!view.mods_refreshing);
 
         views.lookup_started(host, 3);
-        write_view(&mut view, views.host(host).expect("shown"));
+        write_view(
+            &mut view,
+            views.host(host).expect("shown"),
+            views.enabled_first,
+        );
         assert_eq!(view.mods_notice, "", "a new lookup clears the old failure");
         assert!(view.mods_refreshing);
     }
@@ -1121,7 +1142,11 @@ mod tests {
         );
 
         let mut view = HostView::default();
-        write_view(&mut view, views.host(host).expect("shown"));
+        write_view(
+            &mut view,
+            views.host(host).expect("shown"),
+            views.enabled_first,
+        );
         assert_eq!(shown_titles(&views, host), ["Chipped"]);
         assert_eq!(view.mods_notice, "offline");
         assert!(!view.mods_refreshing);
@@ -1179,7 +1204,7 @@ mod tests {
 
     /// What a pane shows for `host`, written the way publishing writes it.
     fn written(views: &ModViews, host: InstalledHost, view: &mut HostView) {
-        write_view(view, views.host(host).expect("shown"));
+        write_view(view, views.host(host).expect("shown"), views.enabled_first);
     }
 
     fn pending_paths(view: &HostView) -> Vec<String> {
@@ -1414,6 +1439,107 @@ mod tests {
 
         assert_eq!(row_number(&view.mods, "mods/b.jar"), 2);
         assert_eq!(row_number(&view.mods, "mods/missing.jar"), 0);
+    }
+
+    fn shown_paths(view: &HostView) -> Vec<String> {
+        view.mods
+            .iter()
+            .map(|row| row.logical_path.to_string())
+            .collect()
+    }
+
+    #[test]
+    fn enabled_mods_are_listed_above_disabled_ones_with_each_group_in_list_order() {
+        let (mut views, host) = shown_host();
+        let mut view = HostView::default();
+        views.apply_list(
+            host,
+            vec![
+                off("mods/a.jar"),
+                on("mods/b.jar"),
+                off("mods/c.jar"),
+                on("mods/d.jar"),
+            ],
+            String::new(),
+            true,
+            0,
+        );
+
+        written(&views, host, &mut view);
+        assert_eq!(
+            shown_paths(&view),
+            ["mods/a.jar", "mods/b.jar", "mods/c.jar", "mods/d.jar"],
+            "the list stays in its own order until the setting is on"
+        );
+
+        assert!(views.set_enabled_first(true));
+        assert!(!views.set_enabled_first(true), "nothing changed");
+        written(&views, host, &mut view);
+        assert_eq!(
+            shown_paths(&view),
+            ["mods/b.jar", "mods/d.jar", "mods/a.jar", "mods/c.jar"]
+        );
+
+        views.filter(host, "c.jar");
+        written(&views, host, &mut view);
+        assert_eq!(
+            shown_paths(&view),
+            ["mods/c.jar"],
+            "the filter still applies"
+        );
+
+        assert!(views.set_enabled_first(false));
+        views.filter(host, "");
+        written(&views, host, &mut view);
+        assert_eq!(
+            shown_paths(&view),
+            ["mods/a.jar", "mods/b.jar", "mods/c.jar", "mods/d.jar"]
+        );
+    }
+
+    #[test]
+    fn switching_a_mod_moves_it_between_the_groups_and_tells_the_list_it_moved() {
+        let (mut views, host) = shown_host();
+        let mut view = HostView::default();
+        views.set_enabled_first(true);
+        views.apply_list(
+            host,
+            vec![on("mods/a.jar"), off("mods/b.jar"), off("mods/c.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+        assert_eq!(
+            shown_paths(&view),
+            ["mods/a.jar", "mods/b.jar", "mods/c.jar"]
+        );
+        let before = view.mods_order;
+
+        // The change is pending, and the row stays where it is until the
+        // recorded list answers.
+        views.toggle_requested(host, "mods/c.jar", true);
+        written(&views, host, &mut view);
+        assert_eq!(
+            shown_paths(&view),
+            ["mods/a.jar", "mods/b.jar", "mods/c.jar"]
+        );
+        assert_eq!(view.mods_order, before);
+
+        views.apply_list(
+            host,
+            vec![on("mods/a.jar"), off("mods/b.jar"), on("mods/c.jar")],
+            String::new(),
+            true,
+            0,
+        );
+        written(&views, host, &mut view);
+        assert_eq!(
+            shown_paths(&view),
+            ["mods/a.jar", "mods/c.jar", "mods/b.jar"]
+        );
+        assert_ne!(view.mods_order, before, "the list keeps its place by this");
+        assert_eq!(row_number(&view.mods, "mods/c.jar"), 2);
     }
 
     #[test]

@@ -145,6 +145,8 @@ pub struct ApplicationDisplaySettings {
     /// [`crate::seasonal_theme`].
     pub seasonal_themes: bool,
     pub show_linked_servers: bool,
+    /// Whether a Mods list shows enabled mods above disabled ones.
+    pub enabled_mods_first: bool,
 }
 
 /// Defaults applied to new Ephervex-managed development servers.
@@ -467,6 +469,7 @@ impl App {
             theme: self.storage.config.display.theme(),
             seasonal_themes: self.storage.config.display.seasonal_themes,
             show_linked_servers: self.storage.config.display.show_linked_servers,
+            enabled_mods_first: self.storage.config.display.enabled_mods_first,
         }
     }
 
@@ -479,6 +482,11 @@ impl App {
     /// Persists whether linked servers are included in the global Servers list.
     pub fn set_show_linked_servers(&mut self, show: bool) -> CoreResult<()> {
         self.mutate_config(|config| config.display.show_linked_servers = show)
+    }
+
+    /// Persists whether a Mods list shows enabled mods above disabled ones.
+    pub fn set_enabled_mods_first(&mut self, first: bool) -> CoreResult<()> {
+        self.mutate_config(|config| config.display.enabled_mods_first = first)
     }
 
     /// Returns defaults used for operator setup on newly created servers.
@@ -3569,6 +3577,7 @@ mod tests {
                 theme: ApplicationTheme::BuiltIn(ApplicationColorScheme::Workbench),
                 seasonal_themes: true,
                 show_linked_servers: false,
+                enabled_mods_first: false,
             }
         );
 
@@ -3589,6 +3598,7 @@ mod tests {
                 theme: ApplicationTheme::BuiltIn(ApplicationColorScheme::Light),
                 seasonal_themes: true,
                 show_linked_servers: false,
+                enabled_mods_first: false,
             }
         );
     }
@@ -3693,6 +3703,27 @@ mod tests {
         assert_eq!(
             reopened.application_display_settings().text_scale,
             ApplicationTextScale::Large
+        );
+    }
+
+    #[test]
+    fn showing_enabled_mods_first_persists_and_leaves_other_display_settings_alone() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let mut app = app_rooted_at(base.path());
+        let before = app.application_display_settings();
+        assert!(!before.enabled_mods_first);
+
+        app.set_enabled_mods_first(true).expect("order");
+
+        let reopened = app_rooted_at(base.path());
+        let after = reopened.application_display_settings();
+        assert!(after.enabled_mods_first);
+        assert_eq!(
+            ApplicationDisplaySettings {
+                enabled_mods_first: false,
+                ..after
+            },
+            before
         );
     }
 

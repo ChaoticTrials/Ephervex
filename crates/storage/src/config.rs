@@ -439,6 +439,9 @@ pub struct ApplicationDisplayConfig {
     pub seasonal_themes: bool,
     /// Whether linked servers also appear in the global Servers list.
     pub show_linked_servers: bool,
+    /// Whether a Mods list shows the enabled mods above the disabled ones.
+    /// Each group keeps the list's usual order.
+    pub enabled_mods_first: bool,
     /// The key the instance list is ordered by, by its recorded name.
     ///
     /// Text so a name a newer Ephervex wrote costs this build that one
@@ -457,6 +460,7 @@ impl Default for ApplicationDisplayConfig {
             color_scheme: ApplicationColorScheme::default().as_str().to_owned(),
             seasonal_themes: true,
             show_linked_servers: false,
+            enabled_mods_first: false,
             instance_sort: DEFAULT_INSTANCE_SORT.to_owned(),
             unknown: toml::Table::new(),
         }
@@ -2113,6 +2117,7 @@ reference = ""
         let parsed = Config::from_toml_str(&legacy).expect("legacy configuration parses");
         assert_eq!(parsed.display, ApplicationDisplayConfig::default());
         assert!(!parsed.display.show_linked_servers);
+        assert!(!parsed.display.enabled_mods_first);
         assert!(parsed.display.seasonal_themes);
         assert!(parsed.server_defaults.make_default_account_operator);
         assert_eq!(parsed.server_defaults.operator_permission_level.value(), 4);
@@ -2124,6 +2129,7 @@ reference = ""
         config.display.text_scale = ApplicationTextScale::Large;
         config.display.technical_text_size = TechnicalTextSize::Comfortable;
         config.display.show_linked_servers = true;
+        config.display.enabled_mods_first = true;
         config.display.seasonal_themes = false;
         config.server_defaults.make_default_account_operator = false;
         config.server_defaults.operator_permission_level =

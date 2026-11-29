@@ -3490,6 +3490,10 @@ gui-absent-mods-detail = { $count ->
 }
 gui-remove = Remove...
 gui-provider-detail = Provider configuration remains scoped. Stored secrets are reported only as present or absent.
+gui-mods-list = Mods list
+gui-mods-list-detail = How the Mods tab orders mods.
+gui-enabled-mods-first = Show enabled mods first
+gui-enabled-mods-first-detail = Lists enabled mods above disabled ones in every instance's and server's Mods tab. Each group stays sorted by name.
 gui-mod-changes = Mod changes
 gui-mod-changes-detail = What a mod's switch does to the mods that need it.
 gui-follow-dependencies = Change the mods that need it too

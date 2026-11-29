@@ -847,6 +847,9 @@ export component AppWindow inherits Window {
     in-out property <bool> java-auto-detect: true;
     in-out property <bool> java-auto-download: true;
     in-out property <bool> show-linked-servers: false;
+    // Whether a Mods list shows enabled mods above disabled ones. Read from the
+    // stored value, like the other switches on the General page.
+    in-out property <bool> enabled-mods-first: false;
     // Whether a mod change acts on the mods its relations name, and
     // whether it stops to be confirmed when it does. Both written from the
     // stored value, never from the click, so a save that fails leaves the
@@ -1205,6 +1208,7 @@ export component AppWindow inherits Window {
     callback set-dependency-warning(bool);
     callback set-dependency-following(bool);
     callback set-seasonal-themes(bool);
+    callback set-enabled-mods-first(bool);
     // What the Java settings page asks for when it opens, against the
     // cached inventory. `refresh-java` is the page's own button, which
     // rescans because the cache cannot notice a JDK installed since.
@@ -1746,6 +1750,14 @@ export component AppWindow inherits Window {
                                         SettingRow {
                                             title: GuiI18n.text("gui-default-operator-level");
                                             IndexComboBox { label: GuiI18n.text("gui-default-operator-level"); width: 220px; model: [GuiI18n.text("gui-operator-level-1"), GuiI18n.text("gui-operator-level-2"), GuiI18n.text("gui-operator-level-3"), GuiI18n.text("gui-operator-level-4")]; index: root.operator-permission-level - 1; selected(index, value) => { root.operator-permission-level = index + 1; root.save-general(); } }
+                                        }
+                                    }
+                                    SectionHeading { title: GuiI18n.text("gui-mods-list"); detail: GuiI18n.text("gui-mods-list-detail"); }
+                                    SettingsGroup {
+                                        SettingRow {
+                                            title: GuiI18n.text("gui-enabled-mods-first");
+                                            detail: GuiI18n.text("gui-enabled-mods-first-detail");
+                                            Toggle { accessible-name: GuiI18n.text("gui-enabled-mods-first"); sets-its-own-position: false; checked: root.enabled-mods-first; toggled(value) => { root.set-enabled-mods-first(value); } }
                                         }
                                     }
                                     // The same decision the mod dialog's own "do

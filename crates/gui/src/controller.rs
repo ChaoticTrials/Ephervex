@@ -8998,6 +8998,7 @@ fn apply_snapshot_event(
     workspace: &Workspace,
     commands: &Sender<Command>,
 ) -> (Vec<InstanceRow>, Vec<ServerRow>) {
+    let enabled_mods_first = snapshot.settings.enabled_mods_first;
     let rows = apply_snapshot(
         ui,
         snapshot,
@@ -9010,7 +9011,20 @@ fn apply_snapshot_event(
     apply_pending_creations(ui, &creations.borrow());
     request_minecraft_preview(ui, minecraft, commands);
     request_minecraft_languages(ui, minecraft, commands, false);
+    apply_enabled_mods_first(workspace, enabled_mods_first);
     rows
+}
+
+/// Orders every shown host's Mods list by the setting, which is the same for
+/// all of them.
+fn apply_enabled_mods_first(workspace: &Workspace, first: bool) {
+    if !workspace.mods.borrow_mut().set_enabled_first(first) {
+        return;
+    }
+    let shown = workspace.state.borrow().shown();
+    for host in shown {
+        mod_views::publish(workspace, &workspace.mods.borrow(), host);
+    }
 }
 
 /// What the Minecraft defaults screen does with its own background answers.
@@ -9349,6 +9363,11 @@ fn register_general_settings(ui: &AppWindow, commands: &Sender<Command>) {
     let sender = commands.clone();
     ui.on_set_seasonal_themes(move |enabled| {
         send(&sender, Command::SaveSeasonalThemes(enabled));
+    });
+
+    let sender = commands.clone();
+    ui.on_set_enabled_mods_first(move |first| {
+        send(&sender, Command::SaveEnabledModsFirst(first));
     });
 }
 
@@ -11357,6 +11376,7 @@ fn apply_snapshot(
         eula,
     } = snapshot;
     ui.set_show_linked_servers(settings.show_linked_servers);
+    ui.set_enabled_mods_first(settings.enabled_mods_first);
     ui.set_follow_mod_dependencies(settings.follow_mod_dependencies);
     ui.set_warn_on_dependency_impact(settings.warn_on_dependency_impact);
     apply_favorite_versions(ui, settings.favorite_minecraft_versions.clone());
@@ -15973,6 +15993,53 @@ mod tests {
         assert_eq!(titles(1), ["Lithium"], "the server's list is unfiltered");
     }
 
+    #[test]
+    fn the_enabled_mods_first_setting_reorders_the_lists_every_shown_host_already_has() {
+        let ui = test_window();
+        let workspace = test_workspace(&ui);
+        let (client, server) = (client_host(), server_host());
+        workspace.open(&ui, client, Surface::Mods);
+        let first = workspace.single_pane().expect("one pane");
+        workspace.change_pane(&ui, first, |layout| layout.split_beside(first).is_ok());
+        ui.invoke_follow_host(2, "server".into(), server.id().into(), "Mods".into());
+        let row = |title: &str, enabled: bool| ModRow {
+            enabled,
+            ..mod_row(title, &format!("{title}.jar"), "")
+        };
+        for host in [client, server] {
+            workspace.mods.borrow_mut().apply_list(
+                host,
+                vec![row("A", false), row("B", true)],
+                String::new(),
+                false,
+                0,
+            );
+            mod_views::publish(&workspace, &workspace.mods.borrow(), host);
+        }
+        let titles = |index: usize| -> Vec<String> {
+            ui.get_host_views()
+                .row_data(index)
+                .expect("view")
+                .mods
+                .iter()
+                .map(|row| row.title.to_string())
+                .collect()
+        };
+        for host in 0..2 {
+            assert_eq!(titles(host), ["A", "B"]);
+        }
+
+        apply_enabled_mods_first(&workspace, true);
+        for host in 0..2 {
+            assert_eq!(titles(host), ["B", "A"]);
+        }
+
+        apply_enabled_mods_first(&workspace, false);
+        for host in 0..2 {
+            assert_eq!(titles(host), ["A", "B"]);
+        }
+    }
+
     /// A file dropped on the window carries no cursor position, so what it is
     /// for is decided by what the window is asking for. Every state the user
     /// can be in when they let go has to have an answer.
@@ -19146,6 +19213,21 @@ mod tests {
         let sent: Vec<_> = commands.try_iter().collect();
         assert!(
             matches!(sent.as_slice(), [Command::SaveSeasonalThemes(false)]),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn the_enabled_mods_first_switch_saves_on_its_own() {
+        let ui = test_window();
+        let (sender, commands) = std::sync::mpsc::channel();
+        register_general_settings(&ui, &sender);
+
+        ui.invoke_set_enabled_mods_first(true);
+
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert!(
+            matches!(sent.as_slice(), [Command::SaveEnabledModsFirst(true)]),
             "{sent:?}"
         );
     }

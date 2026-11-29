@@ -719,6 +719,8 @@ pub enum Command {
     SaveDependencyFollowing(bool),
     /// Whether a seasonal theme may stand in for a built-in theme.
     SaveSeasonalThemes(bool),
+    /// Whether a Mods list shows enabled mods above disabled ones.
+    SaveEnabledModsFirst(bool),
     /// Ask each catalog what this host's mods need, and record the answers.
     ///
     /// `reload` is the mod whose own page is open, so the answer it is showing
@@ -1236,6 +1238,8 @@ pub struct SettingsData {
     pub branding: crate::theme_files::BrandingImages,
     pub themes_folder: String,
     pub show_linked_servers: bool,
+    /// Whether a Mods list shows enabled mods above disabled ones.
+    pub enabled_mods_first: bool,
     /// Whether a mod change acts on the mods its relations name.
     pub follow_mod_dependencies: bool,
     /// Whether a mod change that affects other mods stops to be confirmed.
@@ -6541,6 +6545,12 @@ fn run_worker(
                 }
                 send_snapshot(&mut app, &events);
             }
+            Command::SaveEnabledModsFirst(first) => {
+                if let Err(error) = app.set_enabled_mods_first(first) {
+                    send_error(&events, &error);
+                }
+                send_snapshot(&mut app, &events);
+            }
             Command::LoadModRelations { host, path } => {
                 send_mod_relations(&app, host, &path, &BTreeMap::new(), &events);
             }
@@ -7703,6 +7713,7 @@ fn application_settings_on(
         branding,
         themes_folder: themes_folder.display().to_string(),
         show_linked_servers: display.show_linked_servers,
+        enabled_mods_first: display.enabled_mods_first,
         follow_mod_dependencies: app.follow_mod_dependencies(),
         warn_on_dependency_impact: app.warn_on_dependency_impact(),
         favorite_minecraft_versions: app.favorite_minecraft_versions().to_vec(),
@@ -17504,6 +17515,26 @@ mod tests {
             received
                 .try_iter()
                 .any(|event| matches!(event, Event::Snapshot(_)))
+        );
+    }
+
+    #[test]
+    fn the_settings_report_whether_enabled_mods_are_listed_first() {
+        without_desktop_keyring();
+        let base = tempfile::tempdir().expect("a disposable root");
+        let mut app = App::open_at(ephervex_core::Paths::rooted_at(base.path())).expect("opens");
+        assert!(
+            !application_settings(&app)
+                .expect("settings")
+                .enabled_mods_first
+        );
+
+        app.set_enabled_mods_first(true).expect("saved");
+
+        assert!(
+            application_settings(&app)
+                .expect("settings")
+                .enabled_mods_first
         );
     }
 
