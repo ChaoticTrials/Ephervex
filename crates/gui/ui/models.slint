@@ -950,6 +950,8 @@ export struct HostView {
     // has to say about itself.
     mods: [ModRow],
     mods-query: string,
+    // How many listed mods are turned off, counted before the filter.
+    disabled-mods: int,
     mods-notice: string,
     // Whether a provider lookup for the list's names, artwork, and versions
     // is running or about to be.

@@ -751,6 +751,15 @@ fn write_view(view: &mut HostView, mods: &HostMods, enabled_first: bool) {
         view.mods_order = view.mods_order.wrapping_add(1);
     }
     view.mods = reuse(&view.mods, rows);
+    // Counted over the whole list, so a filter that hides them does not hide
+    // the way to delete them.
+    view.disabled_mods = i32::try_from(
+        mods.rows
+            .iter()
+            .filter(|row| !row.enabled && !row.deleted)
+            .count(),
+    )
+    .unwrap_or(i32::MAX);
     view.mods_query = mods.query.as_str().into();
     // A failed refresh is said until another starts, unless the list has
     // something of its own to say.
@@ -1108,6 +1117,42 @@ mod tests {
         );
         assert_eq!(view.mods_notice, "", "a new lookup clears the old failure");
         assert!(view.mods_refreshing);
+    }
+
+    #[test]
+    fn the_turned_off_count_covers_the_whole_list_and_skips_jars_already_put_aside() {
+        let (mut views, host) = shown_host();
+        let off = |path: &str, file: &str| ModRow {
+            enabled: false,
+            ..named(path, file, file)
+        };
+        let gone = ModRow {
+            deleted: true,
+            ..off("mods/gone.jar", "gone.jar")
+        };
+        views.apply_list(
+            host,
+            vec![
+                named("mods/zeta.jar", "Zeta", "zeta.jar"),
+                off("mods/a.jar", "a.jar"),
+                off("mods/b.jar", "b.jar"),
+                gone,
+            ],
+            String::new(),
+            true,
+            0,
+        );
+        views.filter(host, "zeta");
+
+        let mut view = HostView::default();
+        write_view(
+            &mut view,
+            views.host(host).expect("shown"),
+            views.enabled_first,
+        );
+
+        assert_eq!(view.mods.row_count(), 1, "the filter hides the others");
+        assert_eq!(view.disabled_mods, 2, "the count is not filtered");
     }
 
     #[test]

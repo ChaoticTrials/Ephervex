@@ -19,6 +19,7 @@ mod create_instance_dialog;
 mod create_server_dialog;
 mod dialog_bottom_spacing;
 mod disabled_control_reasons;
+mod disabled_mods_deletion;
 mod disk_usage_view;
 mod dropdown_entries_show_their_full_text;
 mod favorite_versions;

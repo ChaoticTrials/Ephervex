@@ -432,6 +432,7 @@ export component ManagedModsPanel inherits Rectangle {
     callback filter(string);
     callback add-mods();
     callback add-jars();
+    callback delete-disabled();
     callback refresh();
     callback manage(string);
     callback toggle(string, bool, bool);
@@ -454,6 +455,12 @@ export component ManagedModsPanel inherits Rectangle {
                 input-type: InputType.search;
                 horizontal-stretch: 1;
                 edited(text) => { root.filter(text); }
+            }
+            if root.host.disabled-mods > 0 : AppButton {
+                text: GuiI18n.text("gui-delete-disabled-mods");
+                enabled: !root.read-only && !root.host.isolation-active && root.host.isolation-led-by == "";
+                hint: root.read-only ? GuiI18n.text("gui-available-after-import") : GuiI18n.text("gui-hint-delete-disabled-mods-isolation");
+                clicked => { root.delete-disabled(); }
             }
             AppButton { text: GuiI18n.text("gui-add-local-mods"); enabled: !root.read-only; hint: GuiI18n.text("gui-available-after-import"); clicked => { root.add-jars(); } }
             IconButton { icon: @image-url("../../../../assets/icons/refresh.svg"); accessible-name: GuiI18n.text("gui-refresh-mod-details"); lift: Theme.shadow-offset-card; enabled: !root.read-only && !root.host.mods-refreshing; hint: root.host.mods-refreshing ? GuiI18n.text("gui-hint-mods-refreshing") : GuiI18n.text("gui-available-after-import"); clicked => { root.refresh(); } }

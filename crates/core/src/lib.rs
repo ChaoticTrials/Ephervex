@@ -122,8 +122,8 @@ pub use curseforge::StoredApiKey;
 pub use declared_relations::{DeclaredProject, ProjectAvailability};
 pub use dependencies::{
     DeclaredConflict, DependencyKnowledge, DependencyPolicy, DependencyRefreshReport,
-    DependentMods, ImpactedMod, ModRelations, RelatedMod, RequiredMods, RequirementProblems,
-    UnmetDependency, UnmetRequirement,
+    DependentMods, DisabledModsDeletion, ImpactedMod, ModRelations, RelatedMod, RequiredMods,
+    RequirementProblems, UnmetDependency, UnmetRequirement,
 };
 pub use diagnosis::{
     DamagedSharedFile, DiagnosisRequest, DiagnosticFix, Finding, FindingClass, FindingKind,

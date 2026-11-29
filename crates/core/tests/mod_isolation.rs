@@ -1546,6 +1546,7 @@ fn local_mod_changes_are_refused_while_a_session_owns_the_host() {
     );
     assert_isolation_refusal(app.delete_mod_file(fixture.host, Path::new("mods/c.jar")));
     assert_isolation_refusal(app.delete_mod_files(fixture.host, &mods(&["c"])));
+    assert_isolation_refusal(app.plan_delete_disabled_mods(fixture.host));
     assert_isolation_refusal(app.add_local_mods(fixture.host, &[dropped]));
 
     assert_eq!(enabled_files(&fixture), before);

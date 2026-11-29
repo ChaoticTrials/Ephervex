@@ -3439,6 +3439,27 @@ gui-delete-mod-note = You added this JAR yourself, so Ephervex cannot fetch it a
 gui-delete-restorable-mod-detail = Put { $value } aside?
 gui-delete-restorable-mod-note = The JAR is removed from the mods folder, but the mod stays in this list so you can restore it.
 gui-mod-deleted = Deleted { $value }.
+gui-delete-disabled-mods = Delete Disabled...
+gui-modal-delete-disabled-mods = Delete Disabled Mods
+gui-hint-delete-disabled-mods-isolation = Mods cannot be deleted while an isolation session is active.
+gui-delete-disabled-mods-detail = { $count ->
+    [one] Delete the one mod that is turned off?
+   *[other] Delete the { $count } mods that are turned off?
+}
+gui-delete-disabled-mods-note = JARs the pack or a catalog supplied are removed from the mods folder but stay in the list, so you can restore them. JARs you added yourself are removed from disk.
+gui-delete-disabled-mods-needed-by = { $count ->
+    [one] One mod that is turned on requires one of them. It cannot load without it, and is not deleted:
+   *[other] { $count } mods that are turned on require one of them. They cannot load without it, and are not deleted:
+}
+gui-delete-disabled-mods-degrades = { $count ->
+    [one] One mod lists one of them as optional and keeps loading with less:
+   *[other] { $count } mods list one of them as optional and keep loading with less:
+}
+gui-delete-disabled-mods-none = No mods are turned off.
+gui-disabled-mods-deleted = { $count ->
+    [one] Deleted one mod that was turned off.
+   *[other] Deleted { $count } mods that were turned off.
+}
 gui-mod-deleted-with-dependents = { $count ->
     [one] Deleted { $value } and one mod that required it.
    *[other] Deleted { $value } and { $count } mods that required it.

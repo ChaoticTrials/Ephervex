@@ -5561,6 +5561,7 @@ fn register_mod_state_actions(
     drop: &Rc<RefCell<LocalModDrop>>,
 ) {
     register_local_mod_actions(ui, commands, drop);
+    register_disabled_mod_deletion(ui, commands);
 
     let sender = commands.clone();
     ui.on_load_server_mods(move |id| {
@@ -5736,6 +5737,23 @@ fn apply_mod_impact(ui: &AppWindow, impact: &ModImpactPresentation) {
     ui.set_mod_impact_remember(false);
     ui.set_modal_error(SharedString::new());
     ui.set_modal("mod-impact".into());
+}
+
+/// Shows which turned-off jars deleting them all would take.
+fn apply_disabled_mods_deletion(
+    ui: &AppWindow,
+    plan: &crate::presentation::DisabledModsDeletionPresentation,
+) {
+    if !make_room_for_dialog(ui) {
+        return;
+    }
+    ui.set_delete_disabled_kind(plan.host_kind.as_str().into());
+    ui.set_delete_disabled_host(plan.host_id.as_str().into());
+    ui.set_delete_disabled_rows(impact_rows(&plan.disabled));
+    ui.set_delete_disabled_needed_by(impact_rows(&plan.needed_by));
+    ui.set_delete_disabled_degrades(impact_rows(&plan.degrades));
+    ui.set_modal_error(SharedString::new());
+    ui.set_modal("delete-disabled-mods".into());
 }
 
 /// Shows what turning a mod on needs first.
@@ -5946,6 +5964,36 @@ fn register_promotion_actions(ui: &AppWindow, commands: &Sender<Command>) {
             .filter_map(|server| backend::parse_server_id(&server.id))
             .collect();
         send(&sender, Command::PromoteInstance { instance, servers });
+    });
+}
+
+/// Deleting every turned-off jar of a host: the preview and its confirmation.
+fn register_disabled_mod_deletion(ui: &AppWindow, commands: &Sender<Command>) {
+    let sender = commands.clone();
+    ui.on_plan_delete_disabled_mods(move |kind, host| {
+        if let Some(host) = backend::parse_mod_host(&kind, &host) {
+            send(&sender, Command::PlanDeleteDisabledMods { host });
+        }
+    });
+
+    let sender = commands.clone();
+    let handle = ui.as_weak();
+    ui.on_confirm_delete_disabled_mods(move || {
+        let Some(ui) = handle.upgrade() else {
+            return;
+        };
+        let Some(host) = backend::parse_mod_host(
+            &ui.get_delete_disabled_kind(),
+            &ui.get_delete_disabled_host(),
+        ) else {
+            return;
+        };
+        let paths = ui
+            .get_delete_disabled_rows()
+            .iter()
+            .map(|row| mod_path_key::decode(row.logical_path.as_str()))
+            .collect();
+        send(&sender, Command::DeleteDisabledMods { host, paths });
     });
 }
 
@@ -10149,6 +10197,7 @@ fn apply_event(
             end_toggle_wait(workspace, &needs.host_kind, &needs.host_id, &needs.path);
             apply_mod_requirements(ui, &needs);
         }
+        Event::DisabledModsDeletion(plan) => apply_disabled_mods_deletion(ui, &plan),
         Event::ModalError { scope, message } => apply_modal_error(ui, scope, message),
         Event::HostError {
             host,

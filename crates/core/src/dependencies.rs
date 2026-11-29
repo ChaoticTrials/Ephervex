@@ -147,6 +147,22 @@ pub struct DependentMods {
     pub unidentifiable: Vec<ImpactedMod>,
 }
 
+/// What deleting every turned-off jar of a host would do.
+///
+/// The jars to delete, and the enabled mods that declare a relation to one of
+/// them. Nothing here is taken along: a mod that requires a turned-off jar is
+/// not loading now and does not start loading when the jar is deleted, so it
+/// is named as a warning and left alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisabledModsDeletion {
+    /// Every turned-off jar whose file may be deleted.
+    pub disabled: Vec<ImpactedMod>,
+    /// Enabled mods that require one of them, transitively. Proven.
+    pub needed_by: Vec<ImpactedMod>,
+    /// Enabled mods that declare one of them optional.
+    pub degrades: Vec<ImpactedMod>,
+}
+
 impl DependentMods {
     /// Whether anything at all is worth putting in front of the user.
     #[must_use]
@@ -772,6 +788,69 @@ impl App {
 
         self.delete_mod_files_together(host, &ordered)?;
         Ok(ordered.into_iter().map(Path::to_path_buf).collect())
+    }
+
+    /// What deleting every turned-off jar of a host would take, for a preview.
+    ///
+    /// Offline and pure, like [`Self::dependents_of`]. The jars it names are
+    /// the ones to pass to [`Self::delete_mod_files`], which is what makes the
+    /// deletion itself recoverable exactly as a single one is. Refused while an
+    /// isolation session owns the host, as the deletion would be.
+    pub fn plan_delete_disabled_mods(
+        &self,
+        host: InstalledHost,
+    ) -> CoreResult<DisabledModsDeletion> {
+        self.refuse_mod_change_during_isolation(host)?;
+        let graph = ModGraph::build(self, host)?;
+        let deletable: BTreeSet<PathBuf> = self
+            .host_mod_snapshot(host)?
+            .mods
+            .into_iter()
+            .filter(|entry| crate::mutation::ModMutability::of(entry).can_delete_file)
+            .map(|entry| entry.logical_path)
+            .collect();
+        let targets: Vec<usize> = graph
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| {
+                entry.mod_entry.presence == ModPresence::Disabled
+                    && deletable.contains(&entry.mod_entry.logical_path)
+            })
+            .map(|(index, _)| index)
+            .collect();
+
+        let mut needed_by = BTreeMap::new();
+        for &target in &targets {
+            for entry in graph.dependents_of(target) {
+                needed_by.entry(entry.logical_path.clone()).or_insert(entry);
+            }
+        }
+        let degrades = graph
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(candidate, entry)| {
+                entry.mod_entry.presence == ModPresence::Installed
+                    && entry.mod_entry.knowledge == DependencyKnowledge::Recorded
+                    && !needed_by.contains_key(&entry.mod_entry.logical_path)
+                    && targets.iter().any(|&target| {
+                        graph.declares(*candidate, target, ModRelationKind::Optional)
+                    })
+            })
+            .map(|(_, entry)| ImpactedMod {
+                distance: 1,
+                ..entry.mod_entry.clone()
+            })
+            .collect();
+        Ok(DisabledModsDeletion {
+            disabled: targets
+                .into_iter()
+                .map(|index| graph.entries[index].mod_entry.clone())
+                .collect(),
+            needed_by: needed_by.into_values().collect(),
+            degrades,
+        })
     }
 
     /// Turns several mods on or off in one call.
@@ -3031,6 +3110,71 @@ mod tests {
                 .any(|file| file.file_name() == "LibX.jar"),
             "the record outlives the file, so the file can come back"
         );
+    }
+
+    #[test]
+    fn deleting_disabled_mods_plans_only_turned_off_jars_and_names_what_needs_them() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, instance, root) = library_and_its_dependents(base.path());
+        let host = InstalledHost::Instance(instance);
+        let mods = ephervex_storage::metadata::client_game_dir(&root).join("mods");
+        std::fs::rename(mods.join("LibX.jar"), mods.join("LibX.jar.disabled"))
+            .expect("disable the library");
+
+        let plan = app.plan_delete_disabled_mods(host).expect("plan");
+        assert_eq!(names(&plan.disabled), ["LibX.jar"]);
+        let mut needing = names(&plan.needed_by);
+        needing.sort_unstable();
+        assert_eq!(
+            needing,
+            ["SkyGUIs.jar", "SkyblockBuilder.jar", "UtilitiX.jar"],
+            "what requires a deleted jar is named, transitively"
+        );
+
+        let paths: Vec<PathBuf> = plan
+            .disabled
+            .iter()
+            .map(|entry| entry.logical_path.clone())
+            .collect();
+        app.delete_mod_files(host, &paths).expect("delete");
+        assert!(!mods.join("LibX.jar.disabled").exists());
+        for jar in ["SkyblockBuilder.jar", "SkyGUIs.jar", "UtilitiX.jar"] {
+            assert!(mods.join(jar).is_file(), "{jar} is enabled and stays");
+        }
+        assert!(
+            app.plan_delete_disabled_mods(host)
+                .expect("plan")
+                .disabled
+                .is_empty(),
+            "nothing turned off is left to delete"
+        );
+    }
+
+    #[test]
+    fn deleting_disabled_mods_names_enabled_mods_that_list_one_as_optional() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, instance, root) = library_and_its_dependents(base.path());
+        let mods = ephervex_storage::metadata::client_game_dir(&root).join("mods");
+        std::fs::rename(mods.join("SkyGUIs.jar"), mods.join("SkyGUIs.jar.disabled"))
+            .expect("disable");
+
+        let plan = app
+            .plan_delete_disabled_mods(InstalledHost::Instance(instance))
+            .expect("plan");
+        assert_eq!(names(&plan.disabled), ["SkyGUIs.jar"]);
+        assert!(plan.needed_by.is_empty());
+        assert_eq!(names(&plan.degrades), ["SkyblockBuilder.jar"]);
+    }
+
+    #[test]
+    fn a_host_with_nothing_turned_off_has_nothing_to_delete() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, instance, _root) = library_and_its_dependents(base.path());
+
+        let plan = app
+            .plan_delete_disabled_mods(InstalledHost::Instance(instance))
+            .expect("plan");
+        assert!(plan.disabled.is_empty() && plan.needed_by.is_empty() && plan.degrades.is_empty());
     }
 
     #[test]

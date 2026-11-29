@@ -59,9 +59,9 @@ use ephervex_model::{
 use crate::diagnosis_view::{self, DiagnosisView, OutcomeView, PreviewView};
 use crate::java_view::{JavaChoiceView, JavaStatusView};
 use crate::presentation::{
-    ActivityPresentation, ImportErrorKind, ImportFailure, ImportPresentation, InstancePresentation,
-    ModImpactPresentation, ModRequirementPresentation, PairPresentation, ServerPresentation,
-    diagnostic_kind_label, diagnostic_scope_label,
+    ActivityPresentation, DisabledModsDeletionPresentation, ImportErrorKind, ImportFailure,
+    ImportPresentation, InstancePresentation, ModImpactPresentation, ModRequirementPresentation,
+    PairPresentation, ServerPresentation, diagnostic_kind_label, diagnostic_scope_label,
 };
 use crate::server_statistics_view::ServerStatisticsData;
 use crate::settings_drafts::SettingsSave;
@@ -751,6 +751,16 @@ pub enum Command {
     /// What the dialog sends once the user has agreed that taking one jar off
     /// disk takes the ones that need it too.
     DeleteModFiles {
+        host: InstalledHost,
+        paths: Vec<PathBuf>,
+    },
+    /// Work out which turned-off jars deleting them all would take, and which
+    /// enabled mods name them.
+    PlanDeleteDisabledMods {
+        host: InstalledHost,
+    },
+    /// Delete the turned-off jars a preview listed, as one change.
+    DeleteDisabledMods {
         host: InstalledHost,
         paths: Vec<PathBuf>,
     },
@@ -2032,6 +2042,7 @@ impl ModalScope {
     pub const DELETE_INSTANCE: Self = Self::Dialogs(&["delete-instance"]);
     pub const DELETE_SERVER: Self = Self::Dialogs(&["delete-server"]);
     pub const DELETE_MOD: Self = Self::Dialogs(&["delete-mod", "mod-impact"]);
+    pub const DELETE_DISABLED_MODS: Self = Self::Dialogs(&["delete-disabled-mods"]);
     pub const EULA: Self = Self::Dialogs(&["eula"]);
     pub const LOADER_CHANGE: Self = Self::Dialogs(&["loader-change"]);
     pub const MAKE_PERSISTENT: Self = Self::Dialogs(&["make-persistent"]);
@@ -2439,6 +2450,8 @@ pub enum Event {
     ModImpact(Box<ModImpactPresentation>),
     /// What turning a mod on needs first.
     ModRequirements(Box<ModRequirementPresentation>),
+    /// Which turned-off jars deleting them all would take.
+    DisabledModsDeletion(Box<DisabledModsDeletionPresentation>),
     /// A failure to put where the user can read it: in the dialog it is about
     /// when that is still open, as a toast otherwise.
     ModalError {
@@ -6626,6 +6639,23 @@ fn run_worker(
                     Ok(_) => send_host_mods(&app, host, &events, &refreshed_mods, false),
                     Err(error) => send_error(&events, &error),
                 }
+            }
+            Command::PlanDeleteDisabledMods { host } => {
+                if refuse_mod_change_while_changing(&app, &changing, host, &events, &refreshed_mods)
+                {
+                    continue;
+                }
+                plan_delete_disabled_mods(&app, host, &events);
+            }
+            Command::DeleteDisabledMods { host, paths } => {
+                if let Some(refusal) = change_in_flight(&changing, host) {
+                    let _ = events.send(Event::ModalError {
+                        scope: ModalScope::DELETE_DISABLED_MODS,
+                        message: lookup(refusal),
+                    });
+                    continue;
+                }
+                delete_disabled_mods(&app, host, &paths, &events, &refreshed_mods);
             }
             Command::SetModsEnabled { host, changes } => {
                 if refuse_mod_change_while_changing(&app, &changing, host, &events, &refreshed_mods)
@@ -15679,6 +15709,56 @@ fn set_mod_enabled(
     }
 }
 
+/// Answers what deleting every turned-off jar of `host` would take: a dialog
+/// listing them, or a notice when none is turned off.
+fn plan_delete_disabled_mods(app: &App, host: InstalledHost, events: &Sender<Event>) {
+    match app.plan_delete_disabled_mods(host) {
+        Ok(plan) if plan.disabled.is_empty() => {
+            let _ = events.send(Event::Toast {
+                message: lookup("gui-delete-disabled-mods-none"),
+                error: false,
+            });
+        }
+        Ok(plan) => {
+            let view = DisabledModsDeletionPresentation::new(
+                host_kind(host),
+                &host.id(),
+                app.dependency_policy().cascades(),
+                &plan,
+            );
+            let _ = events.send(Event::DisabledModsDeletion(Box::new(view)));
+        }
+        Err(error) => send_error(events, &error),
+    }
+}
+
+/// Deletes the jars a preview listed as one change and says how many went.
+fn delete_disabled_mods(
+    app: &App,
+    host: InstalledHost,
+    paths: &[PathBuf],
+    events: &Sender<Event>,
+    refreshed: &RefreshedHosts,
+) {
+    match app.delete_mod_files(host, paths) {
+        Ok(deleted) => {
+            let _ = events.send(Event::CloseModal(ModalScope::DELETE_DISABLED_MODS));
+            let _ = events.send(Event::Toast {
+                message: lookup_args(
+                    "gui-disabled-mods-deleted",
+                    [(
+                        "count",
+                        Arg::from(i64::try_from(deleted.len()).unwrap_or(0)),
+                    )],
+                ),
+                error: false,
+            });
+            send_host_mods(app, host, events, refreshed, false);
+        }
+        Err(error) => send_scoped_modal_error(events, ModalScope::DELETE_DISABLED_MODS, &error),
+    }
+}
+
 /// A switch's whole change, and the other mods it takes along with the
 /// sentence and Undo that report them.
 type Cascade = (Vec<(PathBuf, bool)>, Option<(String, CascadeUndo)>);
@@ -18703,6 +18783,79 @@ mod tests {
             );
             assert_eq!(toasts(&received), [expected], "{follow} {warn}");
         }
+    }
+
+    fn preview(received: &mpsc::Receiver<Event>) -> DisabledModsDeletionPresentation {
+        received
+            .try_iter()
+            .find_map(|event| match event {
+                Event::DisabledModsDeletion(view) => Some(*view),
+                _ => None,
+            })
+            .expect("a preview is offered")
+    }
+
+    #[test]
+    fn the_disabled_mods_preview_lists_the_turned_off_jars_and_what_requires_them() {
+        let (_root, app, host, mods) = library_instance(true, true);
+        std::fs::rename(mods.join("LibX.jar"), mods.join("LibX.jar.disabled"))
+            .expect("turn the library off");
+        let (events, received) = mpsc::channel();
+
+        plan_delete_disabled_mods(&app, host, &events);
+
+        let view = preview(&received);
+        let named = |rows: &[crate::presentation::ImpactRowPresentation]| -> Vec<String> {
+            rows.iter().map(|row| row.name.clone()).collect()
+        };
+        assert_eq!(named(&view.disabled), ["LibX.jar"]);
+        assert_eq!(named(&view.needed_by), ["UtilitiX.jar"]);
+    }
+
+    #[test]
+    fn the_disabled_mods_preview_names_no_dependents_when_relations_are_not_followed() {
+        let (_root, app, host, mods) = library_instance(false, true);
+        std::fs::rename(mods.join("LibX.jar"), mods.join("LibX.jar.disabled"))
+            .expect("turn the library off");
+        let (events, received) = mpsc::channel();
+
+        plan_delete_disabled_mods(&app, host, &events);
+
+        let view = preview(&received);
+        assert_eq!(view.disabled.len(), 1);
+        assert!(view.needed_by.is_empty() && view.degrades.is_empty());
+    }
+
+    #[test]
+    fn a_host_with_nothing_turned_off_says_so_instead_of_offering_a_preview() {
+        let (_root, app, host, _mods) = library_instance(true, true);
+        let (events, received) = mpsc::channel();
+
+        plan_delete_disabled_mods(&app, host, &events);
+
+        assert_eq!(toasts(&received), [lookup("gui-delete-disabled-mods-none")]);
+    }
+
+    #[test]
+    fn confirming_the_disabled_mods_preview_deletes_only_those_jars_and_counts_them() {
+        let (_root, app, host, mods) = library_instance(true, true);
+        std::fs::rename(mods.join("LibX.jar"), mods.join("LibX.jar.disabled"))
+            .expect("turn the library off");
+        let (events, received) = mpsc::channel();
+        let refreshed: RefreshedHosts = Arc::new(Mutex::new(HashSet::new()));
+
+        delete_disabled_mods(
+            &app,
+            host,
+            &[PathBuf::from("mods/LibX.jar")],
+            &events,
+            &refreshed,
+        );
+
+        assert!(!mods.join("LibX.jar.disabled").exists());
+        assert!(mods.join("UtilitiX.jar").exists(), "an enabled mod stays");
+        let expected = lookup_args("gui-disabled-mods-deleted", [("count", Arg::from(1_i64))]);
+        assert_eq!(toasts(&received), [expected]);
     }
 
     #[test]

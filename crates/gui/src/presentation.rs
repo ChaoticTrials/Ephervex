@@ -12,11 +12,11 @@ use chrono::{DateTime, Utc};
 use ephervex_core::{
     ARTIFACT_CACHE_LIMIT_PRESETS, ArtifactCacheLimit, ArtifactCacheLimitError, BlockedProviderFile,
     ByteUnit, ClientRecord, DEFAULT_ARTIFACT_CACHE_LIMIT_BYTES, DeclaredProject,
-    DependencyKnowledge, DependentMods, DiagnosticKind, DiagnosticScope, DuplicateFileReason,
-    DuplicateProviderFile, ImpactedMod, InstalledHost, InstanceFacts, LaunchAndConnectAvailability,
-    LinkedPair, LinkingState, ModPresence, ModRelations, NetworkAccess, PackAnalysis, PackSide,
-    ProjectAvailability, ProviderFileIdentity, RelatedMod, RequiredMods, RuntimeClassification,
-    ServerRecord, ServerStatus, format_binary_bytes,
+    DependencyKnowledge, DependentMods, DiagnosticKind, DiagnosticScope, DisabledModsDeletion,
+    DuplicateFileReason, DuplicateProviderFile, ImpactedMod, InstalledHost, InstanceFacts,
+    LaunchAndConnectAvailability, LinkedPair, LinkingState, ModPresence, ModRelations,
+    NetworkAccess, PackAnalysis, PackSide, ProjectAvailability, ProviderFileIdentity, RelatedMod,
+    RequiredMods, RuntimeClassification, ServerRecord, ServerStatus, format_binary_bytes,
 };
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use ephervex_model::{
@@ -1160,6 +1160,49 @@ impl ModImpactPresentation {
             .collect();
         paths.push(self.path.clone());
         paths
+    }
+}
+
+/// What a frontend shows before every turned-off jar of a host is deleted.
+///
+/// The jars come first because they are what the confirmation is for. The two
+/// groups after them are enabled mods that declare a relation to one of those
+/// jars; they are warnings, never part of the deletion.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DisabledModsDeletionPresentation {
+    pub host_kind: String,
+    pub host_id: String,
+    pub disabled: Vec<ImpactRowPresentation>,
+    pub needed_by: Vec<ImpactRowPresentation>,
+    pub degrades: Vec<ImpactRowPresentation>,
+}
+
+impl DisabledModsDeletionPresentation {
+    /// Builds the view for one answered question.
+    ///
+    /// `show_relations` is whether the user's dependency settings follow
+    /// relations at all; when they do not, the dialog names no mod that needs a
+    /// deleted jar, exactly as a single deletion would not.
+    pub fn new(
+        host_kind: &str,
+        host_id: &str,
+        show_relations: bool,
+        plan: &DisabledModsDeletion,
+    ) -> Self {
+        let rows = |mods: &[ImpactedMod], shown: bool| -> Vec<ImpactRowPresentation> {
+            if shown {
+                mods.iter().map(Into::into).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        Self {
+            host_kind: host_kind.to_owned(),
+            host_id: host_id.to_owned(),
+            disabled: rows(&plan.disabled, true),
+            needed_by: rows(&plan.needed_by, show_relations),
+            degrades: rows(&plan.degrades, show_relations),
+        }
     }
 }
 

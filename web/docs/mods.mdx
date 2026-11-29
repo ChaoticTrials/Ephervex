@@ -260,6 +260,17 @@ opens a removal plan instead. The plan removes the mod and any dependencies
 nothing else needs, and offers no **Restore**.
 Deleting a JAR you added by hand removes that file.
 
+To clear out every mod that is turned off, such as after a mod isolation
+session, select **Delete Disabled...** above the list. It appears while at
+least one mod is turned off, counted before the filter, and lists every JAR it
+would delete. While Ephervex follows mod dependencies, enabled mods that
+require one of those JARs, or list it as optional, are named as warnings and
+are never deleted with them. Confirming
+deletes the whole set as one change that either happens completely or not at
+all, and each JAR is treated as a single deletion would treat it: recorded
+mods are put aside and can be restored, and hand-placed JARs are removed from
+disk. The action is unavailable while a mod isolation session is active.
+
 <ThemeScreenshot state="mod-missing-file" alt="Mods list where a deleted pack mod shows Deleted and a Restore button" />
 
 <ThemeScreenshot state="mod-impact" alt="Impact dialog listing mods affected when another mod is turned off" />
