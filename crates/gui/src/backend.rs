@@ -441,8 +441,8 @@ pub enum Command {
         request: u64,
     },
     /// Stops a running client or server and reports, once it is gone or the
-    /// wait has run out, whether it stopped. `request` is the isolation change
-    /// the host's running refused.
+    /// wait has run out, whether it stopped. `request` is the change the
+    /// host's running refused.
     StopHostAndWait {
         host: InstalledHost,
         request: u64,
@@ -2450,6 +2450,14 @@ pub enum Event {
         /// The name `running` is shown under.
         name: String,
     },
+    /// A snapshot action was refused because `host` is running. The window
+    /// offers to stop it and run `action` again.
+    SnapshotHostRunning {
+        host: InstalledHost,
+        action: SnapshotAction,
+        /// The name `host` is shown under.
+        name: String,
+    },
     /// A stop asked for by [`Command::StopHostAndWait`] has ended.
     HostStopSettled {
         host: InstalledHost,
@@ -2684,7 +2692,7 @@ fn spawn_storage_operation<F, Fut>(
             entity: lookup("gui-settings-disk-usage"),
             allow_cancel: true,
             dialogs: ModalScope::NONE,
-            isolation_change: None,
+            stop_and_retry: None,
             finished: Some(Event::StorageMaintenance(Box::new(
                 StorageMaintenanceEvent::Settled,
             ))),
@@ -4616,7 +4624,12 @@ fn run_worker(
                         entity: label.clone(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: Some(StopAndRetry::Snapshot {
+                            host,
+                            action: SnapshotAction::Create {
+                                label: label.clone(),
+                            },
+                        }),
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4650,7 +4663,13 @@ fn run_worker(
                         entity: snapshot.to_string(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: Some(StopAndRetry::Snapshot {
+                            host,
+                            action: SnapshotAction::Restore {
+                                snapshot,
+                                safety_snapshot,
+                            },
+                        }),
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4717,7 +4736,7 @@ fn run_worker(
                         entity: label.clone(),
                         allow_cancel: false,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4748,7 +4767,7 @@ fn run_worker(
                         entity: snapshot.to_string(),
                         allow_cancel: false,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: None,
                     },
                     move |app, _reporter, cancel| async move {
@@ -4851,7 +4870,10 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: Some(IsolationChange { host, request }),
+                        stop_and_retry: Some(StopAndRetry::Isolation(IsolationChange {
+                            host,
+                            request,
+                        })),
                         finished: Some(Event::IsolationSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -5076,7 +5098,10 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: Some(IsolationChange { host, request }),
+                        stop_and_retry: Some(StopAndRetry::Isolation(IsolationChange {
+                            host,
+                            request,
+                        })),
                         finished: Some(Event::IsolationSettled { request }),
                     },
                     move |app, _reporter, cancel| async move {
@@ -5119,7 +5144,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: Some(Event::DiagnosisSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -5171,7 +5196,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: Some(Event::DiagnosisSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -5227,7 +5252,7 @@ fn run_worker(
                         entity: lookup("gui-settings-disk-usage"),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: Some(Event::DiskUsageSettled { request }),
                     },
                     move |app, reporter, cancel| async move {
@@ -5409,7 +5434,7 @@ fn run_worker(
                             entity: host.id(),
                             allow_cancel: false,
                             dialogs: ModalScope::NONE,
-                            isolation_change: None,
+                            stop_and_retry: None,
                             finished: Some(Event::BundleSettled { request }),
                         },
                         move |app, _reporter, _cancel| async move {
@@ -5464,7 +5489,7 @@ fn run_worker(
                             entity: lookup("gui-settings-diagnostics"),
                             allow_cancel: false,
                             dialogs: ModalScope::NONE,
-                            isolation_change: None,
+                            stop_and_retry: None,
                             finished: Some(Event::BundleSettled { request }),
                         },
                         move |app, _reporter, _cancel| async move {
@@ -5634,7 +5659,7 @@ fn run_worker(
                         entity: project.clone(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: Some(finished),
                     },
                     move |app, reporter, cancel| async move {
@@ -5727,7 +5752,7 @@ fn run_worker(
                         entity: project.clone(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: Some(Event::ModInstallFinished {
                             server: false,
                             instance: instance.to_string(),
@@ -7049,7 +7074,7 @@ fn run_worker(
                         entity: host.id(),
                         allow_cancel: true,
                         dialogs: ModalScope::NONE,
-                        isolation_change: None,
+                        stop_and_retry: None,
                         finished: Some(Event::HostJavaInstallSettled(host)),
                     },
                     move |app, reporter, cancel| async move {
@@ -11643,9 +11668,9 @@ struct AsyncOperationRequest {
     /// close. None when the operation's dialog closed as it was confirmed.
     dialogs: ModalScope,
     finished: Option<Event>,
-    /// The isolation change this operation is, so a refusal because a host is
-    /// running can offer to stop it and run the change again.
-    isolation_change: Option<IsolationChange>,
+    /// What this operation is, so a refusal because a host is running can
+    /// offer to stop it and run the same change again.
+    stop_and_retry: Option<StopAndRetry>,
 }
 
 /// An isolation change the window can run again once the running host that
@@ -11654,6 +11679,38 @@ struct AsyncOperationRequest {
 struct IsolationChange {
     host: InstalledHost,
     request: u64,
+}
+
+/// A change the window offers to run again once the running host that refused
+/// it has stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StopAndRetry {
+    Isolation(IsolationChange),
+    Snapshot {
+        host: InstalledHost,
+        action: SnapshotAction,
+    },
+}
+
+/// A snapshot action as the user asked for it, kept so a refusal because the
+/// host is running can run it again unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SnapshotAction {
+    Create {
+        label: String,
+    },
+    Restore {
+        snapshot: SnapshotId,
+        safety_snapshot: bool,
+    },
+}
+
+/// The name of the running host a snapshot action was refused for.
+fn snapshot_host_running(error: &CoreError) -> Option<&str> {
+    match error {
+        CoreError::Snapshot(ephervex_core::SnapshotError::HostRunning { host }) => Some(host),
+        _ => None,
+    }
 }
 
 fn refresh_snapshot(paths: &Paths, events: &Sender<Event>) {
@@ -11681,7 +11738,7 @@ fn spawn_async_operation<F, Fut>(
         allow_cancel,
         dialogs,
         finished,
-        isolation_change,
+        stop_and_retry,
     } = request;
     let announcement = finished.clone();
     spawn_detached_with_setup_failure(
@@ -11729,9 +11786,22 @@ fn spawn_async_operation<F, Fut>(
                         });
                     } else {
                         reporter.finish(OperationStatus::Failed(localized_error(&error)));
-                        match isolation_change {
-                            Some(change) if isolation_host_running(&error).is_some() => {
+                        match stop_and_retry {
+                            Some(StopAndRetry::Isolation(change))
+                                if isolation_host_running(&error).is_some() =>
+                            {
                                 send_isolation_error(&events, change, &error);
+                            }
+                            Some(StopAndRetry::Snapshot { host, action }) => {
+                                if let Some(name) = snapshot_host_running(&error) {
+                                    let _ = events.send(Event::SnapshotHostRunning {
+                                        host,
+                                        action,
+                                        name: name.to_owned(),
+                                    });
+                                } else {
+                                    send_error(&events, &error);
+                                }
                             }
                             _ => send_error(&events, &error),
                         }
@@ -15764,6 +15834,106 @@ mod tests {
         assert!(
             received.try_recv().is_err(),
             "no toast for a stop that was not needed"
+        );
+    }
+
+    /// Runs a failing snapshot operation and returns what it reported before
+    /// it finished.
+    fn failed_snapshot_operation(
+        client: InstalledHost,
+        action: SnapshotAction,
+        error: ephervex_core::SnapshotError,
+    ) -> Vec<Event> {
+        without_desktop_keyring();
+        let base = tempfile::tempdir().expect("a disposable root");
+        let paths = ephervex_core::Paths::rooted_at(base.path());
+        let (events, received) = std::sync::mpsc::channel();
+
+        spawn_async_operation(
+            paths,
+            &events,
+            Arc::new(Mutex::new(HashMap::new())),
+            AsyncOperationRequest {
+                title: "operation-creating-snapshot",
+                entity: "before".to_owned(),
+                allow_cancel: true,
+                dialogs: ModalScope::NONE,
+                stop_and_retry: Some(StopAndRetry::Snapshot {
+                    host: client,
+                    action,
+                }),
+                finished: Some(Event::IsolationSettled { request: 0 }),
+            },
+            move |_, _, _| async move { Err(CoreError::from(error)) },
+        );
+
+        let mut reported = Vec::new();
+        loop {
+            let event = received
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("the operation finishes");
+            if matches!(event, Event::IsolationSettled { request: 0 }) {
+                return reported;
+            }
+            reported.push(event);
+        }
+    }
+
+    #[test]
+    fn a_snapshot_refusal_by_a_running_host_is_sent_as_an_offer_to_stop_it() {
+        let client = InstalledHost::Instance(ephervex_model::InstanceId::new());
+        let action = SnapshotAction::Restore {
+            snapshot: SnapshotId::new(),
+            safety_snapshot: true,
+        };
+
+        let reported = failed_snapshot_operation(
+            client,
+            action.clone(),
+            ephervex_core::SnapshotError::HostRunning {
+                host: "Pack".to_owned(),
+            },
+        );
+
+        assert!(
+            reported.iter().any(|event| matches!(
+                event,
+                Event::SnapshotHostRunning { host, action: refused, name }
+                    if *host == client && *refused == action && name == "Pack"
+            )),
+            "{reported:?}"
+        );
+        assert!(
+            !reported
+                .iter()
+                .any(|event| matches!(event, Event::Toast { error: true, .. })),
+            "the refusal is an offer, not an error notification: {reported:?}"
+        );
+    }
+
+    #[test]
+    fn a_snapshot_failure_other_than_a_running_host_stays_an_error_notification() {
+        let client = InstalledHost::Instance(ephervex_model::InstanceId::new());
+
+        let reported = failed_snapshot_operation(
+            client,
+            SnapshotAction::Create {
+                label: "before".to_owned(),
+            },
+            ephervex_core::SnapshotError::LabelInvalid,
+        );
+
+        assert!(
+            reported
+                .iter()
+                .any(|event| matches!(event, Event::Toast { error: true, .. })),
+            "{reported:?}"
+        );
+        assert!(
+            !reported
+                .iter()
+                .any(|event| matches!(event, Event::SnapshotHostRunning { .. })),
+            "{reported:?}"
         );
     }
 

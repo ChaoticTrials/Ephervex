@@ -1483,18 +1483,27 @@ enum IsolationRetry {
     Recover,
 }
 
-/// An isolation change refused because a host is running, while the dialog
-/// that offers to stop that host is open.
+/// What to ask for again once the running host that refused a change has
+/// stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct RefusedIsolation {
-    /// The host whose isolation the change was for.
+enum ChangeRetry {
+    Isolation(IsolationRetry),
+    Snapshot(backend::SnapshotAction),
+}
+
+/// A change refused because a host is running, while the dialog that offers to
+/// stop that host is open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RefusedChange {
+    /// The host the change was for.
     host: InstalledHost,
-    /// The change the worker refused, which is also the stop's request.
+    /// What the stop is answered for: the isolation change the worker refused,
+    /// or a number from the same sequence for a snapshot action.
     request: u64,
     /// The host that has to stop first.
     running: InstalledHost,
     name: String,
-    retry: IsolationRetry,
+    retry: ChangeRetry,
 }
 
 /// One host's isolation setup, as far as this window has it.
@@ -1537,10 +1546,15 @@ struct IsolationFlowState {
     pending: Option<PendingIsolation>,
     /// What the pending change, or the last one, was asked to do.
     retry: Option<IsolationRetry>,
-    refused: Option<RefusedIsolation>,
 }
 
 impl IsolationFlowState {
+    /// A request number no isolation change or earlier stop offer has used.
+    fn next_request(&mut self) -> u64 {
+        self.last_request = self.last_request.wrapping_add(1);
+        self.last_request
+    }
+
     /// Starts a fresh load of `host`'s isolation, answering its generation.
     fn begin(&mut self, host: InstalledHost) -> u64 {
         self.last_generation = self.last_generation.wrapping_add(1);
@@ -2922,6 +2936,7 @@ pub fn attach(ui: &AppWindow, keys: &BindingCapture) -> Controller {
         mods: Rc::default(),
         browser: Rc::clone(&browser),
         isolation: Rc::clone(&isolation_flow),
+        refused_change: Rc::default(),
         diagnosis: Rc::clone(&diagnosis_flow),
         acquisition_prompts: Rc::default(),
         stand_in_prompts: Rc::default(),
@@ -4066,9 +4081,8 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
             return;
         }
         let Some((running, request)) = views
-            .isolation
+            .refused_change
             .borrow()
-            .refused
             .as_ref()
             .map(|refused| (refused.running, refused.request))
         else {
@@ -6037,6 +6051,8 @@ struct Workspace {
     browser: Rc<ModBrowser>,
     /// Each shown host's isolation setup, and the one isolation change in flight.
     isolation: Rc<RefCell<IsolationFlowState>>,
+    /// The change the dialog that offers to stop a running host will run again.
+    refused_change: Rc<RefCell<Option<RefusedChange>>>,
     /// Each shown host's Diagnostics surface, and the one diagnosis or fix
     /// in flight.
     diagnosis: Rc<RefCell<DiagnosisFlowState>>,
@@ -10090,6 +10106,9 @@ fn apply_event(
             running,
             name,
         } => apply_isolation_host_running(ui, workspace, host, request, running, name),
+        Event::SnapshotHostRunning { host, action, name } => {
+            apply_snapshot_host_running(ui, workspace, host, action, name);
+        }
         Event::HostStopSettled {
             host,
             request,
@@ -12167,9 +12186,7 @@ fn apply_isolation_host_running(
             .filter(|pending| pending.request == request)
             .and(flow.retry.clone())
     };
-    let modal = ui.get_modal();
-    let free = modal.is_empty() || modal == "host-running";
-    let Some(retry) = retry.filter(|_| free) else {
+    let Some(retry) = retry.filter(|_| host_running_dialog_is_free(ui)) else {
         let message = lookup_args("error-isolation-host-running", [("host", Arg::from(name))]);
         apply_host_error(
             workspace,
@@ -12179,22 +12196,70 @@ fn apply_isolation_host_running(
         );
         return;
     };
-    ui.set_host_running_kind(isolation_host_kind(running).into());
-    ui.set_host_running_name(name.clone().into());
+    offer_to_stop_host(
+        ui,
+        workspace,
+        RefusedChange {
+            host,
+            request,
+            running,
+            name,
+            retry: ChangeRetry::Isolation(retry),
+        },
+    );
+}
+
+/// Offers to stop the running host that refused a snapshot action, then run
+/// the action again.
+///
+/// A dialog the user has open for something else is left alone: the refusal is
+/// then shown as a notification, as any other failed action is.
+fn apply_snapshot_host_running(
+    ui: &AppWindow,
+    workspace: &Workspace,
+    host: InstalledHost,
+    action: backend::SnapshotAction,
+    name: String,
+) {
+    if !host_running_dialog_is_free(ui) {
+        let message = lookup_args("error-snapshot-host-running", [("host", Arg::from(name))]);
+        ui.invoke_present_toast(message.into(), true);
+        return;
+    }
+    let request = workspace.isolation.borrow_mut().next_request();
+    offer_to_stop_host(
+        ui,
+        workspace,
+        RefusedChange {
+            host,
+            request,
+            running: host,
+            name,
+            retry: ChangeRetry::Snapshot(action),
+        },
+    );
+}
+
+/// Whether the stop-to-continue dialog may take the screen: nothing else is
+/// open, or it is already the dialog showing.
+fn host_running_dialog_is_free(ui: &AppWindow) -> bool {
+    let modal = ui.get_modal();
+    modal.is_empty() || modal == "host-running"
+}
+
+/// Opens the dialog that stops `refused.running` and then asks for the change
+/// again.
+fn offer_to_stop_host(ui: &AppWindow, workspace: &Workspace, refused: RefusedChange) {
+    ui.set_host_running_kind(isolation_host_kind(refused.running).into());
+    ui.set_host_running_name(refused.name.clone().into());
     ui.set_host_running_stopping(false);
     ui.set_modal_error(SharedString::default());
     ui.set_modal("host-running".into());
-    workspace.isolation.borrow_mut().refused = Some(RefusedIsolation {
-        host,
-        request,
-        running,
-        name,
-        retry,
-    });
+    *workspace.refused_change.borrow_mut() = Some(refused);
 }
 
-/// Runs the refused isolation change again once the host that refused it has
-/// stopped, or says that it did not stop and keeps the offer open.
+/// Runs the refused change again once the host that refused it has stopped, or
+/// says that it did not stop and keeps the offer open.
 fn apply_host_stop_settled(
     ui: &AppWindow,
     workspace: &Workspace,
@@ -12203,9 +12268,8 @@ fn apply_host_stop_settled(
     stopped: bool,
 ) {
     let refused = workspace
-        .isolation
+        .refused_change
         .borrow()
-        .refused
         .clone()
         .filter(|refused| refused.request == request && refused.running == running);
     let Some(refused) = refused else { return };
@@ -12213,7 +12277,7 @@ fn apply_host_stop_settled(
     if ui.get_modal() != "host-running" {
         // The user closed the dialog while the host was stopping: the change
         // they walked away from is not run.
-        workspace.isolation.borrow_mut().refused = None;
+        *workspace.refused_change.borrow_mut() = None;
         return;
     }
     if !stopped {
@@ -12226,10 +12290,29 @@ fn apply_host_stop_settled(
         );
         return;
     }
-    workspace.isolation.borrow_mut().refused = None;
+    *workspace.refused_change.borrow_mut() = None;
     ui.set_modal(SharedString::default());
     ui.set_modal_error(SharedString::default());
-    rerun_isolation_change(ui, refused.host, &refused.retry);
+    match &refused.retry {
+        ChangeRetry::Isolation(retry) => rerun_isolation_change(ui, refused.host, retry),
+        ChangeRetry::Snapshot(action) => rerun_snapshot_action(ui, refused.host, action),
+    }
+}
+
+/// Asks for a snapshot action again through the same controls the user used,
+/// so everything that gates the action is checked again.
+fn rerun_snapshot_action(ui: &AppWindow, host: InstalledHost, action: &backend::SnapshotAction) {
+    let kind = SharedString::from(isolation_host_kind(host));
+    let id = SharedString::from(host.id());
+    match action {
+        backend::SnapshotAction::Create { label } => {
+            ui.invoke_create_snapshot(kind, id, label.as_str().into());
+        }
+        backend::SnapshotAction::Restore {
+            snapshot,
+            safety_snapshot,
+        } => ui.invoke_restore_snapshot(kind, id, snapshot.to_string().into(), *safety_snapshot),
+    }
 }
 
 /// Asks for an isolation change again through the same controls the user used,
@@ -14087,7 +14170,7 @@ mod tests {
         apply_host_stop_settled(&ui, &workspace, host, request, true);
 
         assert!(commands.try_recv().is_err());
-        assert!(workspace.isolation.borrow().refused.is_none());
+        assert!(workspace.refused_change.borrow().is_none());
     }
 
     #[test]
@@ -14111,7 +14194,189 @@ mod tests {
                 [("host", Arg::from("Pack".to_owned()))]
             )
         );
-        assert!(workspace.isolation.borrow().refused.is_none());
+        assert!(workspace.refused_change.borrow().is_none());
+    }
+
+    /// A window with the snapshot and stop-host controls, whose commands can
+    /// be read back.
+    fn snapshot_window() -> (AppWindow, Workspace, std::sync::mpsc::Receiver<Command>) {
+        let ui = test_window();
+        let (workspace, commands) = test_workspace_sending(&ui);
+        let (sender, snapshot_commands) = std::sync::mpsc::channel();
+        register_snapshot_actions(&ui, &sender);
+        register_isolation_actions(&ui, &sender, &workspace);
+        drop(commands);
+        (ui, workspace, snapshot_commands)
+    }
+
+    #[test]
+    fn a_snapshot_capture_refused_by_a_running_host_offers_to_stop_it_and_captures_after() {
+        let host = client_host();
+        let (ui, workspace, commands) = snapshot_window();
+        let (kind, id) = kind_and_id(host);
+        ui.invoke_create_snapshot(kind, id, "before the update".into());
+        let Ok(Command::CreateSnapshot { label, .. }) = commands.try_recv() else {
+            panic!("the capture is sent");
+        };
+        assert_eq!(label, "before the update");
+
+        apply_snapshot_host_running(
+            &ui,
+            &workspace,
+            host,
+            backend::SnapshotAction::Create { label },
+            "Pack".to_owned(),
+        );
+
+        assert_eq!(ui.get_modal(), "host-running");
+        assert_eq!(ui.get_host_running_name(), "Pack");
+        assert_eq!(ui.get_host_running_kind(), "client");
+        assert!(
+            commands.try_recv().is_err(),
+            "nothing runs before the user agrees"
+        );
+
+        ui.invoke_stop_running_host();
+        ui.invoke_stop_running_host();
+        let sent: Vec<_> = commands.try_iter().collect();
+        assert_eq!(sent.len(), 1, "stopping is asked once: {sent:?}");
+        let Command::StopHostAndWait {
+            host: stopped,
+            request,
+        } = sent[0]
+        else {
+            panic!("the host is asked to stop: {sent:?}");
+        };
+        assert_eq!(stopped, host);
+
+        apply_host_stop_settled(&ui, &workspace, host, request, true);
+
+        assert_eq!(ui.get_modal(), "");
+        assert!(!ui.get_host_running_stopping());
+        let Ok(Command::CreateSnapshot {
+            host: captured,
+            label,
+        }) = commands.try_recv()
+        else {
+            panic!("the refused capture is asked again");
+        };
+        assert_eq!(captured, host);
+        assert_eq!(label, "before the update");
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_snapshot_restore_refused_by_a_running_server_restores_the_same_snapshot_after() {
+        let host = server_host();
+        let (ui, workspace, commands) = snapshot_window();
+        let snapshot = ephervex_model::SnapshotId::new();
+
+        apply_snapshot_host_running(
+            &ui,
+            &workspace,
+            host,
+            backend::SnapshotAction::Restore {
+                snapshot,
+                safety_snapshot: false,
+            },
+            "Survival".to_owned(),
+        );
+
+        assert_eq!(ui.get_modal(), "host-running");
+        assert_eq!(ui.get_host_running_kind(), "server");
+        ui.invoke_stop_running_host();
+        let Ok(Command::StopHostAndWait { request, .. }) = commands.try_recv() else {
+            panic!("the server is asked to stop");
+        };
+
+        apply_host_stop_settled(&ui, &workspace, host, request, true);
+
+        let Ok(Command::RestoreSnapshot {
+            host: restored,
+            snapshot: again,
+            safety_snapshot,
+        }) = commands.try_recv()
+        else {
+            panic!("the refused restore is asked again");
+        };
+        assert_eq!(restored, host);
+        assert_eq!(again, snapshot);
+        assert!(!safety_snapshot, "the choice of a safety copy is kept");
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_host_that_did_not_stop_keeps_the_snapshot_offer_open_and_runs_nothing() {
+        let host = client_host();
+        let (ui, workspace, commands) = snapshot_window();
+        apply_snapshot_host_running(
+            &ui,
+            &workspace,
+            host,
+            backend::SnapshotAction::Create {
+                label: "label".to_owned(),
+            },
+            "Pack".to_owned(),
+        );
+        ui.invoke_stop_running_host();
+        let Ok(Command::StopHostAndWait { request, .. }) = commands.try_recv() else {
+            panic!("the host is asked to stop");
+        };
+
+        apply_host_stop_settled(&ui, &workspace, host, request, false);
+
+        assert_eq!(ui.get_modal(), "host-running");
+        assert!(ui.get_modal_error().contains("Pack"));
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_snapshot_dialog_closed_while_the_host_stops_does_not_run_the_action() {
+        let host = client_host();
+        let (ui, workspace, commands) = snapshot_window();
+        apply_snapshot_host_running(
+            &ui,
+            &workspace,
+            host,
+            backend::SnapshotAction::Restore {
+                snapshot: ephervex_model::SnapshotId::new(),
+                safety_snapshot: true,
+            },
+            "Pack".to_owned(),
+        );
+        ui.invoke_stop_running_host();
+        let Ok(Command::StopHostAndWait { request, .. }) = commands.try_recv() else {
+            panic!("the host is asked to stop");
+        };
+        ui.set_modal(SharedString::default());
+
+        apply_host_stop_settled(&ui, &workspace, host, request, true);
+
+        assert!(commands.try_recv().is_err());
+        assert!(workspace.refused_change.borrow().is_none());
+    }
+
+    #[test]
+    fn a_snapshot_refusal_does_not_replace_a_dialog_the_user_has_open() {
+        let host = client_host();
+        let (ui, workspace, commands) = snapshot_window();
+        register_toasts(&ui, &workspace.commands, &workspace.undo_offers);
+        ui.set_modal("rename".into());
+
+        apply_snapshot_host_running(
+            &ui,
+            &workspace,
+            host,
+            backend::SnapshotAction::Create {
+                label: "label".to_owned(),
+            },
+            "Pack".to_owned(),
+        );
+
+        assert_eq!(ui.get_modal(), "rename");
+        assert_eq!(ui.get_toasts().row_count(), 1, "the refusal is still said");
+        assert!(workspace.refused_change.borrow().is_none());
+        assert!(commands.try_recv().is_err());
     }
 
     #[test]
@@ -16186,6 +16451,7 @@ mod tests {
             mods: Rc::default(),
             browser: Rc::default(),
             isolation: Rc::default(),
+            refused_change: Rc::default(),
             diagnosis: Rc::default(),
             acquisition_prompts: Rc::default(),
             stand_in_prompts: Rc::default(),

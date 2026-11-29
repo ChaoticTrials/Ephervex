@@ -18,7 +18,10 @@ part of a snapshot, so a restore leaves them as they are.
 
 Snapshots stay inside that host's local storage until you delete them or
 delete the host's files. They are not modpack exports or off-device backups.
-Stop the client or server before capturing or restoring a snapshot.
+Stop the client or server before capturing or restoring a snapshot. In the
+desktop app, if it is still running, a dialog names it and offers **Stop and
+continue**: Ephervex stops it and then captures or restores as you asked. The
+command line refuses and leaves stopping the host to you.
 
 ## Capture a snapshot
 
