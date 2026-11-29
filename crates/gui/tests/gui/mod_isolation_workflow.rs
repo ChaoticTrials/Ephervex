@@ -500,6 +500,57 @@ fn detailed_round_names_the_exact_configuration_and_records_either_answer() {
 }
 
 #[test]
+fn a_round_sits_on_the_pane_color_with_no_block_of_its_own() {
+    let ui = window();
+    client_workspace(&ui);
+    support::set_surface(&ui, 1, "Isolation");
+    support::update_host(&ui, 0, |view| view.isolation_phase = "round".into());
+    support::update_host(&ui, 0, |view| view.isolation_round = 4);
+    support::update_host(&ui, 0, |view| {
+        view.isolation_enabled = strings(&["mods/a.jar"]);
+    });
+    support::update_host(&ui, 0, |view| {
+        view.isolation_disabled = strings(&["mods/b.jar"]);
+    });
+    settle(&ui);
+
+    let image = ui.window().take_snapshot().expect("render");
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let pixel_at = |x: f32, y: f32| {
+        let at = image.as_slice()[y as usize * image.width() as usize + x as usize];
+        [at.r, at.g, at.b]
+    };
+
+    let heading = ElementHandle::find_by_accessible_label(
+        &ui,
+        &lookup_args("gui-isolation-round", [("value", Arg::from("4"))]),
+    )
+    .next()
+    .expect("the round heading");
+    let (heading_at, heading_size) = (heading.absolute_position(), heading.size());
+    let row = heading_at.y + heading_size.height / 2.0;
+    // The body's own padding is bare pane on the left; the far end of the
+    // heading's row is where a surface of its own color would show.
+    let pane = pixel_at(heading_at.x - 8.0, row);
+    let beside_heading = pixel_at(heading_at.x + heading_size.width - 4.0, row);
+    assert_eq!(
+        beside_heading, pane,
+        "the round paints a block beside its heading"
+    );
+
+    let answers = button(&ui, "gui-isolation-issue-present");
+    let (answers_at, answers_size) = (answers.absolute_position(), answers.size());
+    let below_answers = pixel_at(
+        answers_at.x + answers_size.width / 2.0,
+        answers_at.y + answers_size.height + 6.0,
+    );
+    assert_eq!(
+        below_answers, pane,
+        "the round paints a block under its buttons"
+    );
+}
+
+#[test]
 fn a_busy_isolation_change_disables_answers_and_launch_and_says_what_it_is_doing() {
     let ui = window();
     client_workspace(&ui);
