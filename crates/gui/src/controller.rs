@@ -1424,6 +1424,8 @@ enum IsolationMutation {
     Finish,
     Cancel,
     Recover,
+    /// Enabling a tested mod for the round, or pinning it for the session.
+    Adjust,
 }
 
 impl IsolationMutation {
@@ -1436,6 +1438,7 @@ impl IsolationMutation {
             Self::Finish => "gui-isolation-busy-finish",
             Self::Cancel => "operation-canceling-isolation",
             Self::Recover => "gui-isolation-busy-recover",
+            Self::Adjust => "gui-isolation-busy-adjust",
         }
     }
 
@@ -1444,7 +1447,7 @@ impl IsolationMutation {
         match self {
             Self::Start => Some("operation-starting-isolation"),
             Self::Cancel => Some("operation-canceling-isolation"),
-            Self::Answer | Self::Undo | Self::Finish | Self::Recover => None,
+            Self::Answer | Self::Undo | Self::Finish | Self::Recover | Self::Adjust => None,
         }
     }
 }
@@ -3725,8 +3728,12 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
             return;
         };
         views.update(host, |view| match what.as_str() {
-            "missing" => view.isolation_accept_missing = accepted,
-            "unrecorded" => view.isolation_accept_unrecorded = accepted,
+            // One acknowledgement covers every gap the setup lists.
+            "gaps" => {
+                view.isolation_accept_missing = accepted;
+                view.isolation_accept_unrecorded = accepted;
+                view.isolation_accept_unknown = accepted;
+            }
             "linked" => view.isolation_sync_linked_servers = accepted,
             _ => {}
         });
@@ -3756,7 +3763,7 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
     let state = Rc::clone(flow);
     let weak = ui.as_weak();
     ui.on_start_isolation(
-        move |kind, id, accept_unrecorded, accept_missing, sync_linked_servers| {
+        move |kind, id, accept_unrecorded, accept_missing, accept_unknown, sync_linked_servers| {
             let Some(host) = backend::parse_mod_host(&kind, &id) else {
                 return;
             };
@@ -3783,11 +3790,40 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
                     pinned,
                     accept_unrecorded,
                     accept_missing,
+                    accept_unknown,
                     sync_linked_servers,
                 },
             );
         },
     );
+
+    let sender = commands.clone();
+    let state = Rc::clone(flow);
+    let weak = ui.as_weak();
+    ui.on_adjust_isolation_round(move |kind, id, path, pin| {
+        let Some(host) = backend::parse_mod_host(&kind, &id) else {
+            return;
+        };
+        let mut state = state.borrow_mut();
+        let Some(generation) = answerable(&state, host) else {
+            return;
+        };
+        let Some(request) =
+            claim_isolation_change(&weak, &mut state, host, IsolationMutation::Adjust)
+        else {
+            return;
+        };
+        send(
+            &sender,
+            Command::AdjustIsolationRound {
+                host,
+                generation,
+                request,
+                path: mod_path_key::decode(path.as_str()),
+                pin,
+            },
+        );
+    });
 
     let sender = commands.clone();
     let state = Rc::clone(flow);
@@ -3811,10 +3847,10 @@ fn register_isolation_actions(ui: &AppWindow, commands: &Sender<Command>, worksp
                 host,
                 generation,
                 request,
-                answer: if answer == "present" {
-                    ephervex_core::RoundAnswer::Reproduced
-                } else {
-                    ephervex_core::RoundAnswer::DidNotReproduce
+                answer: match answer.as_str() {
+                    "present" => ephervex_core::RoundAnswer::Reproduced,
+                    "untested" => ephervex_core::RoundAnswer::CouldNotTest,
+                    _ => ephervex_core::RoundAnswer::DidNotReproduce,
                 },
             },
         );
@@ -3984,7 +4020,7 @@ fn route_workflow_action(
                 });
             }
         }
-        "gone" | "present" => ui.invoke_answer_isolation(kind, id, action.into()),
+        "gone" | "present" | "untested" => ui.invoke_answer_isolation(kind, id, action.into()),
         "undo" => ui.invoke_undo_isolation(kind, id),
         "finish" => ui.invoke_finish_isolation(kind, id),
         "dismiss" => ui.invoke_dismiss_isolation(kind, id),
@@ -8510,11 +8546,24 @@ fn apply_isolation_data(workspace: &Workspace, data: IsolationData) -> bool {
         view.isolation_enabled = string_model(data.enabled);
         view.isolation_disabled = string_model(data.disabled);
         view.isolation_unrecorded = string_model(data.unrecorded);
-        view.isolation_unidentifiable = string_model(data.unidentifiable);
+        view.isolation_unknown = string_model(data.unknown);
         view.isolation_missing = string_model(data.missing);
+        view.isolation_disabled_candidates = model(
+            data.disabled_candidates
+                .into_iter()
+                .map(|candidate| IsolationCandidateRow {
+                    path: candidate.path.into(),
+                    display_path: candidate.display_path.into(),
+                    name: candidate.name.into(),
+                    selected: false,
+                })
+                .collect(),
+        );
+        view.isolation_kept = string_model(data.kept);
         view.isolation_linked_servers = string_model(data.linked_servers);
         view.isolation_linked_unrecorded = string_model(data.linked_unrecorded);
         view.isolation_linked_missing = string_model(data.linked_missing);
+        view.isolation_linked_unknown = string_model(data.linked_unknown);
         view.isolation_followed_servers = string_model(data.followed_servers);
         view.isolation_untested_server_mods = string_model(data.untested_server_mods);
         view.isolation_led_by = data.led_by.into();
@@ -8534,6 +8583,7 @@ fn apply_isolation_data(workspace: &Workspace, data: IsolationData) -> bool {
         if is_setup {
             view.isolation_accept_unrecorded = false;
             view.isolation_accept_missing = false;
+            view.isolation_accept_unknown = false;
             view.isolation_sync_linked_servers = false;
         }
         if is_setup || is_inactive {
@@ -8708,6 +8758,12 @@ fn isolation_workflow(data: &IsolationData) -> WorkflowPresentation {
         // Until the round's mods are back, only the detailed view is offered.
         _ if !data.recovery.is_empty() => {}
         "round" => {
+            actions.push(action(
+                "untested",
+                "gui-isolation-could-not-test",
+                "secondary",
+                true,
+            ));
             actions.push(action(
                 "gone",
                 "gui-isolation-issue-gone",
@@ -13124,11 +13180,14 @@ mod tests {
             disabled: vec!["mods/b.jar".to_owned()],
             candidates: Vec::new(),
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
+            disabled_candidates: Vec::new(),
+            kept: Vec::new(),
             linked_servers: Vec::new(),
             linked_unrecorded: Vec::new(),
             linked_missing: Vec::new(),
+            linked_unknown: Vec::new(),
             followed_servers: Vec::new(),
             untested_server_mods: Vec::new(),
             led_by: String::new(),
@@ -13506,7 +13565,7 @@ mod tests {
                 .setup(host)
                 .is_some_and(|setup| setup.pinned.is_empty())
         );
-        ui.invoke_start_isolation(kind, id, false, false, false);
+        ui.invoke_start_isolation(kind, id, false, false, false, false);
         assert!(
             commands.try_recv().is_err(),
             "a discarded setup cannot start"
@@ -13706,8 +13765,8 @@ mod tests {
             .expect("loaded")
             .generation;
 
-        ui.invoke_start_isolation(kind.clone(), id.clone(), false, false, false);
-        ui.invoke_start_isolation(kind.clone(), id.clone(), false, false, false);
+        ui.invoke_start_isolation(kind.clone(), id.clone(), false, false, false, false);
+        ui.invoke_start_isolation(kind.clone(), id.clone(), false, false, false, false);
         ui.invoke_discard_isolation_setup(kind, id);
 
         assert_eq!(commands.try_iter().count(), 1);
@@ -14247,7 +14306,14 @@ mod tests {
         register_isolation_actions(&ui, &isolation_sender, &workspace);
         workspace.open(&ui, host, Surface::Isolation);
         apply_isolation_data(&workspace, isolation_data(&host.id(), false, "setup"));
-        ui.invoke_start_isolation("client".into(), host.id().into(), false, false, false);
+        ui.invoke_start_isolation(
+            "client".into(),
+            host.id().into(),
+            false,
+            false,
+            false,
+            false,
+        );
         assert!(isolation_commands.try_recv().is_err());
 
         settled(&ui, &workspace, request);

@@ -25,6 +25,7 @@ use crate::app::App;
 use crate::error::{CoreError, CoreResult};
 use crate::host_recipe_gate;
 use crate::identified_jars::IdentifiedJars;
+use crate::jar_requirements::{DeclaredGraph, DeclaredState};
 use crate::mod_display_cache::{self, RememberedDisplay};
 use crate::mods::{InstalledHost, ModPresence, SecondCopies, recipe_relations};
 
@@ -1070,6 +1071,9 @@ pub(crate) struct ModGraph {
     /// purpose, never unmet. A deselected optional entry is not among them: a
     /// mod that requires it still needs it.
     other_side: BTreeSet<String>,
+    /// What the jars themselves declare they require, when a caller asked for
+    /// it. Mod isolation does; the catalog-based relation views do not.
+    declared: Option<DeclaredGraph>,
 }
 
 #[derive(Debug)]
@@ -1081,6 +1085,22 @@ pub(crate) struct GraphEntry {
     version_id: Option<String>,
     /// What this mod's catalog said it needs, when anything asked.
     relations: Option<Vec<RecipeRelation>>,
+}
+
+/// How much is known about what one mod requires, for a plan that must
+/// never leave a requirement out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequirementKnowledge {
+    Known,
+    /// Identified, never asked, and its jar declares nothing the loader reads.
+    /// A refresh can answer this one.
+    Unrecorded,
+    /// Nothing a refresh can answer: the jar declares nothing the loader
+    /// reads and no catalog can be asked, or it requires mod ids no jar here
+    /// provides.
+    Unknown {
+        unprovided: Vec<String>,
+    },
 }
 
 #[derive(Debug)]
@@ -1105,9 +1125,18 @@ impl ModGraph {
             distance += 1;
             let mut next = Vec::new();
             for current in frontier {
+                // The loader enforces what a jar declares. Once that was read,
+                // a catalog relation no jar here satisfies is not missing: it
+                // typically names the mod by another catalog's project id.
+                let jar_declares = self.jar_declares(current);
                 for relation in self.entries[current].relations.iter().flatten() {
                     let found = self.target_of(relation);
                     match (relation.kind, found) {
+                        (ModRelationKind::Required, Some(found))
+                            if jar_declares
+                                && self.entries[found].mod_entry.presence
+                                    == ModPresence::Missing => {}
+                        (ModRelationKind::Required, None) if jar_declares => {}
                         (ModRelationKind::Required, Some(found)) => {
                             if !seen.insert(found) {
                                 continue;
@@ -1150,6 +1179,19 @@ impl ModGraph {
                             });
                         }
                         _ => {}
+                    }
+                }
+                let declared = self
+                    .declared
+                    .as_ref()
+                    .and_then(|declared| declared.requires.get(current));
+                for &found in declared.into_iter().flatten() {
+                    if seen.insert(found) {
+                        present.push(ImpactedMod {
+                            distance,
+                            ..self.entries[found].mod_entry.clone()
+                        });
+                        next.push(found);
                     }
                 }
             }
@@ -1249,7 +1291,59 @@ impl ModGraph {
             by_project,
             by_file_name,
             other_side,
+            declared: None,
         })
+    }
+
+    /// The same graph, with the requirements each jar declares added to the
+    /// catalog's, so a required closure also holds what the loader enforces.
+    pub(crate) fn with_declared_requirements(
+        mut self,
+        app: &App,
+        host: InstalledHost,
+    ) -> CoreResult<Self> {
+        self.declared = app.declared_graph(host, &self.entries)?;
+        Ok(self)
+    }
+
+    /// Whether the jar at `index` declared, in metadata the loader reads, what
+    /// it requires.
+    fn jar_declares(&self, index: usize) -> bool {
+        self.declared
+            .as_ref()
+            .and_then(|declared| declared.states.get(index))
+            .is_some_and(|state| matches!(state, DeclaredState::Read { .. }))
+    }
+
+    /// How much is known about what the mod at `index` requires, counting the
+    /// jar's own metadata before the catalog's answer.
+    ///
+    /// A jar whose metadata was read is known whatever the catalog said: the
+    /// loader enforces what the jar declares, and a catalog relation the jar
+    /// does not declare cannot stop the game from starting.
+    pub(crate) fn requirement_knowledge(&self, index: usize) -> RequirementKnowledge {
+        let state = self
+            .declared
+            .as_ref()
+            .and_then(|declared| declared.states.get(index));
+        if let Some(DeclaredState::Read { unprovided }) = state {
+            return if unprovided.is_empty() {
+                RequirementKnowledge::Known
+            } else {
+                RequirementKnowledge::Unknown {
+                    unprovided: unprovided.clone(),
+                }
+            };
+        }
+        match self.entries[index].mod_entry.knowledge {
+            DependencyKnowledge::Recorded => RequirementKnowledge::Known,
+            DependencyKnowledge::Unrecorded => RequirementKnowledge::Unrecorded,
+            DependencyKnowledge::Unidentified | DependencyKnowledge::Unidentifiable => {
+                RequirementKnowledge::Unknown {
+                    unprovided: Vec::new(),
+                }
+            }
+        }
     }
 
     /// The mod a relation is about, whichever way the catalog named it.

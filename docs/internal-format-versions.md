@@ -1,8 +1,9 @@
 # Internal format versions
 
 Ephervex owns several private formats. They are implementation state, not an
-exchange format or a compatibility promise to another launcher. ADR 0033 keeps
-every format version below at `1` until the 1.0.0 boundary.
+exchange format or a compatibility promise to another launcher. ADR 0033 kept
+every format version at `1` until the 1.0.0 boundary. Since then a change that
+cannot stay additive bumps its version, as described below.
 
 | Format | Version source | Current value | Compatibility rule |
 |---|---|---:|---|
@@ -14,7 +15,7 @@ every format version below at `1` until the 1.0.0 boundary.
 | Minecraft options dataset | `DATASET_FORMAT_VERSION` | 1 | A document with a newer format is rejected as a whole. |
 | Third-party license inventory | `LICENSE_INVENTORY_FORMAT_VERSION` | 1 | A document with any other format version is rejected as a whole. Generated from `Cargo.lock` and compiled in, so a mismatch is a broken build rather than stale user data. |
 | Server properties saved while running | `PENDING_PROPERTIES_FORMAT_VERSION` | 1 | A newer document is refused, and the start that would apply it fails rather than drop it. The next start that applies it removes it. |
-| Mod isolation session | `ISOLATION_VERSION` | 1 | A newer document is rejected. Retained state changes remain additive before 1.0.0; finish or cancel removes the session. |
+| Mod isolation session | `ISOLATION_VERSION` | 2 | A newer document is rejected. Version 2 added the not-testable round answer, which a version-1 reader cannot parse; a version-1 document is read with the newer fields defaulted. Finish or cancel removes the session. |
 | Mod isolation server marker | `LEADER_VERSION` | 1 | A newer document is rejected. The marker only names the client to ask; a leftover file is inert, and ownership comes from the client session that lists the server. |
 | Instance organization | `ORGANIZATION_FORMAT_VERSION` | 1 | Additive fields default when absent. Unknown fields survive a load and save. A file from a newer build, or one that cannot be read, is moved aside and replaced by `organization.old.json`, the copy from before the last change, or by an empty organization when that copy cannot be used either (ADR 0048). |
 | SQLite index | ordered migrations | 1 | The pre-1.0 schema is one initial migration. Later migrations are append-only. A database from a newer build is refused. The index remains a recovery copy, not host authority. |

@@ -738,6 +738,14 @@ enum IsolateCommand {
         /// appears independent may have an unrecorded required dependency.
         #[arg(long)]
         accept_unrecorded: bool,
+        /// Continue even though what some mods require cannot be known.
+        ///
+        /// Requirements are read from each jar's own metadata. A jar the
+        /// loader reads no metadata from, or one requiring a mod id no jar
+        /// provides, could need something a round turns off. They are tested
+        /// anyway, and the result is marked as reduced confidence.
+        #[arg(long)]
+        accept_unknown: bool,
         /// Also keep this linked server's mods in step with each round.
         ///
         /// The server enables a mod exactly when the client round enables the
@@ -765,6 +773,29 @@ enum IsolateCommand {
         #[arg(value_enum)]
         answer: IsolationAnswerArg,
     },
+    /// Enable mods in the current round only, with everything they require.
+    ///
+    /// For a round that cannot start because it turned off a mod that is
+    /// needed. The answer then describes the configuration as changed. Later
+    /// rounds may turn the mods off again.
+    Enable {
+        #[command(flatten)]
+        host: HostArgs,
+        /// A tested mod's path inside the game directory, such as `mods/foo.jar`.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+    },
+    /// Keep mods, and everything they require, enabled for the rest of the session.
+    ///
+    /// Pinned mods are no longer tested for removal and are reported as
+    /// pinned. Answers already given stay as they were.
+    Pin {
+        #[command(flatten)]
+        host: HostArgs,
+        /// A tested mod's path inside the game directory, such as `mods/foo.jar`.
+        #[arg(required = true, value_name = "PATH")]
+        paths: Vec<PathBuf>,
+    },
     /// Remove the latest answer and restore that round for another test.
     Undo {
         #[command(flatten)]
@@ -790,6 +821,11 @@ enum IsolationAnswerArg {
     /// The issue is gone in the tested configuration.
     #[value(name = "issue-gone", alias = "did-not-reproduce")]
     IssueGone,
+    /// The configuration could not be tested, for example because the game
+    /// did not start. The round narrows nothing and the result is marked as
+    /// reduced confidence.
+    #[value(name = "could-not-test")]
+    CouldNotTest,
 }
 
 impl IsolationAnswerArg {
@@ -797,6 +833,7 @@ impl IsolationAnswerArg {
         match self {
             Self::IssueStillPresent => RoundAnswer::Reproduced,
             Self::IssueGone => RoundAnswer::DidNotReproduce,
+            Self::CouldNotTest => RoundAnswer::CouldNotTest,
         }
     }
 }
@@ -5391,6 +5428,7 @@ fn run_mod_isolate(app: &App, command: &IsolateCommand, json: bool) -> anyhow::R
             host,
             pinned,
             accept_unrecorded,
+            accept_unknown,
             linked_servers,
         } => {
             let round = app.begin_isolation(
@@ -5399,6 +5437,7 @@ fn run_mod_isolate(app: &App, command: &IsolateCommand, json: bool) -> anyhow::R
                     pinned: pinned.clone(),
                     accept_unrecorded: *accept_unrecorded,
                     accept_missing: false,
+                    accept_unknown: *accept_unknown,
                     linked_servers: linked_servers.clone(),
                 },
                 &CancellationToken::new(),
@@ -5414,6 +5453,10 @@ fn run_mod_isolate(app: &App, command: &IsolateCommand, json: bool) -> anyhow::R
                     object.insert(
                         "server_configurations".to_owned(),
                         serde_json::to_value(session.server_configurations())?,
+                    );
+                    object.insert(
+                        "result_unproven".to_owned(),
+                        serde_json::Value::Bool(session.confidence_is_reduced()),
                     );
                 }
                 print_json(&value);
@@ -5434,6 +5477,15 @@ fn run_mod_isolate(app: &App, command: &IsolateCommand, json: bool) -> anyhow::R
             )?;
             print_followed_servers(app, host.host()?, json);
         }
+        IsolateCommand::Enable { host, paths } => {
+            let round = app.keep_isolation_mods_this_round(host.host()?, paths)?;
+            print_isolation_step(IsolationStep::AwaitingAnswer(round), json)?;
+            print_followed_servers(app, host.host()?, json);
+        }
+        IsolateCommand::Pin { host, paths } => {
+            print_isolation_step(app.pin_isolation_mods(host.host()?, paths)?, json)?;
+            print_followed_servers(app, host.host()?, json);
+        }
         IsolateCommand::Undo { host } => {
             let round = app.undo_isolation_round(host.host()?)?;
             print_isolation_step(IsolationStep::AwaitingAnswer(round), json)?;
@@ -5449,37 +5501,42 @@ fn run_mod_isolate(app: &App, command: &IsolateCommand, json: bool) -> anyhow::R
         }
         IsolateCommand::Cancel { host } => {
             let canceled = app.cancel_isolation(host.host()?, &CancellationToken::new())?;
-            if json {
-                print_json(&serde_json::json!({
-                    "canceled": true,
-                    "warnings": client_commit_warnings_json(&canceled.warnings)
-                        .into_iter()
-                        .chain(server_commit_warnings_json(&canceled.server_warnings))
-                        .collect::<Vec<_>>(),
-                    "unreached": canceled.unreached,
-                }));
-            } else {
-                if canceled.unreached.is_empty() {
-                    outln!("Isolation canceled. The pre-isolation state was restored.");
-                } else {
-                    outln!(
-                        "Isolation canceled. The pre-isolation state was restored, except for the linked servers below."
-                    );
-                }
-                print_client_commit_warnings(&canceled.warnings);
-                print_server_commit_warnings(&canceled.server_warnings);
-                for server in &canceled.unreached {
-                    outln!(
-                        "Linked server {} ({}) could not be reached, so it was not restored. Its safety snapshot {} keeps its state from before isolation.",
-                        server.name,
-                        server.server,
-                        server.safety_snapshot
-                    );
-                }
-            }
+            print_isolation_cancel(&canceled, json);
         }
     }
     Ok(())
+}
+
+/// Says what canceling a session restored.
+fn print_isolation_cancel(canceled: &ephervex_core::IsolationCancel, json: bool) {
+    if json {
+        print_json(&serde_json::json!({
+            "canceled": true,
+            "warnings": client_commit_warnings_json(&canceled.warnings)
+                .into_iter()
+                .chain(server_commit_warnings_json(&canceled.server_warnings))
+                .collect::<Vec<_>>(),
+            "unreached": canceled.unreached,
+        }));
+    } else {
+        if canceled.unreached.is_empty() {
+            outln!("Isolation canceled. The pre-isolation state was restored.");
+        } else {
+            outln!(
+                "Isolation canceled. The pre-isolation state was restored, except for the linked servers below."
+            );
+        }
+        print_client_commit_warnings(&canceled.warnings);
+        print_server_commit_warnings(&canceled.server_warnings);
+        for server in &canceled.unreached {
+            outln!(
+                "Linked server {} ({}) could not be reached, so it was not restored. Its safety snapshot {} keeps its state from before isolation.",
+                server.name,
+                server.server,
+                server.safety_snapshot
+            );
+        }
+    }
 }
 
 fn print_isolation_step(step: IsolationStep, json: bool) -> anyhow::Result<()> {
@@ -5514,13 +5571,19 @@ fn print_isolation_step(step: IsolationStep, json: bool) -> anyhow::Result<()> {
 /// Prints what a finished session kept, for people rather than scripts.
 fn print_isolation_report(report: &ephervex_core::IsolationReport) {
     outln!("Isolation finished after {} rounds.", report.rounds);
+    if report.rounds_not_tested > 0 {
+        outln!(
+            "{} rounds could not be tested and narrowed nothing.",
+            report.rounds_not_tested
+        );
+    }
     outln!("Confidence: {}", report.confidence.as_str());
     outln!("Remaining testable candidates:");
     for candidate in &report.remaining_candidates {
         outln!("  {} ({})", candidate.name, candidate.root.display());
     }
     if !report.pinned.is_empty() {
-        outln!("Pinned throughout, not tested for removal:");
+        outln!("Pinned, not tested for removal once pinned:");
         for path in &report.pinned {
             outln!("  {}", path.display());
         }
@@ -5537,8 +5600,11 @@ fn print_isolation_report(report: &ephervex_core::IsolationReport) {
             outln!("  {}", path.display());
         }
     }
+    print_unknown_requirements(&report.unknown);
     if report.reduced_confidence {
-        outln!("Dependency information was incomplete; treat this result as unproven.");
+        outln!(
+            "Dependency information was incomplete or a round could not be tested; treat this result as unproven."
+        );
     }
     outln!("Safety snapshot retained: {}", report.safety_snapshot);
     for server in &report.servers {
@@ -5616,7 +5682,44 @@ fn print_isolation_round(round: &IsolationRound) {
     for path in &round.disabled {
         outln!("  {}", path.display());
     }
-    outln!("Launch and test the host, then answer `issue-still-present` or `issue-gone`.");
+    if !round.kept.is_empty() {
+        outln!("Kept enabled for this round only:");
+        for path in &round.kept {
+            outln!("  {}", path.display());
+        }
+    }
+    outln!(
+        "Launch and test the host, then answer `issue-still-present`, `issue-gone`, or `could-not-test`."
+    );
+    outln!(
+        "If the game stops because a mod is missing, `enable` it for this round or `pin` it for the session first."
+    );
+}
+
+/// The mods whose requirements are not known, and why.
+fn print_unknown_requirements(unknown: &[ephervex_core::IsolationUnknownRequirements]) {
+    if unknown.is_empty() {
+        return;
+    }
+    outln!(
+        "What these mods require is not known, so a round may have left something they need disabled:"
+    );
+    for mod_entry in unknown {
+        if mod_entry.unprovided.is_empty() {
+            outln!(
+                "  {} ({}): declares nothing this loader reads",
+                mod_entry.name,
+                mod_entry.path.display()
+            );
+        } else {
+            outln!(
+                "  {} ({}): requires {}, which no jar here provides",
+                mod_entry.name,
+                mod_entry.path.display(),
+                mod_entry.unprovided.join(", ")
+            );
+        }
+    }
 }
 
 fn print_isolation_status(session: &IsolationSession) {
@@ -5626,9 +5729,12 @@ fn print_isolation_status(session: &IsolationSession) {
         session.host_id,
         session.history.len()
     );
-    if session.reduced_confidence {
-        outln!("Dependency information is incomplete; the result will be unproven.");
+    if session.confidence_is_reduced() {
+        outln!(
+            "Dependency information is incomplete or a round could not be tested; the result will be unproven."
+        );
     }
+    print_unknown_requirements(&session.plan.unknown);
     let unchanged = session.unchanged_linked_servers();
     if !unchanged.is_empty() {
         outln!("Linked servers are not changed by this session:");

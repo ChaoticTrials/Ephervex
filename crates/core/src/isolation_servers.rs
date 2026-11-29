@@ -17,12 +17,10 @@ use tracing::warn;
 use crate::dependencies::{ImpactedMod, ModGraph};
 use crate::isolation::{
     IsolationError, IsolationLinkedServer, IsolationMissingDependency, IsolationPlan,
-    IsolationSession, read_session_at,
+    IsolationSession, IsolationUnknownRequirements, read_session_at, requirement_gaps,
 };
 use crate::mods::SecondCopies;
-use crate::{
-    App, CoreError, CoreResult, DependencyKnowledge, InstalledHost, ModPresence, SnapshotOrigin,
-};
+use crate::{App, CoreError, CoreResult, InstalledHost, ModPresence, SnapshotOrigin};
 
 const LEADER_VERSION: u32 = 1;
 
@@ -46,7 +44,8 @@ pub struct IsolationServerPlan {
     pub name: String,
     pub mods: Vec<IsolationServerMod>,
     pub unrecorded: Vec<PathBuf>,
-    pub unidentifiable: Vec<PathBuf>,
+    #[serde(default)]
+    pub unknown: Vec<IsolationUnknownRequirements>,
     pub missing: Vec<IsolationMissingDependency>,
 }
 
@@ -81,7 +80,7 @@ impl IsolationServerPlan {
             name: name.to_owned(),
             mods: Vec::new(),
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
         }
     }
@@ -342,7 +341,7 @@ impl App {
                     name: server.name,
                     installed: server.installation.is_installed(),
                     unrecorded: gaps.unrecorded,
-                    unidentifiable: gaps.unidentifiable,
+                    unknown: gaps.unknown,
                     missing: gaps.missing,
                 }
             })
@@ -409,7 +408,8 @@ impl App {
         server: ServerId,
         name: String,
     ) -> CoreResult<IsolationServerPlan> {
-        let graph = ModGraph::build(self, InstalledHost::Server(server))?;
+        let graph = ModGraph::build(self, InstalledHost::Server(server))?
+            .with_declared_requirements(self, InstalledHost::Server(server))?;
         let participating: BTreeSet<&Path> = participating.iter().map(PathBuf::as_path).collect();
         let mut counterparts: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
         for entry in &client.entries {
@@ -428,11 +428,12 @@ impl App {
             name,
             mods: Vec::new(),
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
         };
         let mut relevant = BTreeSet::new();
         let mut missing = BTreeSet::new();
+        let mut titles = crate::isolation::DependencyTitles::new(self);
         for (index, entry) in graph.entries.iter().enumerate() {
             let entry = &entry.mod_entry;
             if entry.presence == ModPresence::Missing {
@@ -447,12 +448,16 @@ impl App {
             let initially_enabled = entry.presence == ModPresence::Installed;
             if initially_enabled {
                 relevant.extend(requires.iter().cloned());
-                missing.extend(closure.absent.into_iter().map(|absent| {
-                    IsolationMissingDependency {
-                        required_by: entry.logical_path.clone(),
-                        dependency: absent.name,
-                    }
-                }));
+                missing.extend(
+                    closure
+                        .absent
+                        .iter()
+                        .map(|absent| IsolationMissingDependency {
+                            required_by: entry.logical_path.clone(),
+                            required_by_name: entry.name.clone(),
+                            dependency: titles.of(absent),
+                        }),
+                );
             }
             plan.mods.push(IsolationServerMod {
                 path: entry.logical_path.clone(),
@@ -467,22 +472,8 @@ impl App {
                 initially_enabled,
             });
         }
-        for entry in &graph.entries {
-            let entry = &entry.mod_entry;
-            if !relevant.contains(&entry.logical_path) {
-                continue;
-            }
-            match entry.knowledge {
-                DependencyKnowledge::Recorded => {}
-                DependencyKnowledge::Unrecorded => plan.unrecorded.push(entry.logical_path.clone()),
-                DependencyKnowledge::Unidentified | DependencyKnowledge::Unidentifiable => {
-                    plan.unidentifiable.push(entry.logical_path.clone());
-                }
-            }
-        }
+        (plan.unrecorded, plan.unknown) = requirement_gaps(&graph, &relevant);
         plan.mods.sort_by(|a, b| a.path.cmp(&b.path));
-        plan.unrecorded.sort();
-        plan.unidentifiable.sort();
         plan.missing = missing.into_iter().collect();
         Ok(plan)
     }

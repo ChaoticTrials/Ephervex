@@ -4,6 +4,39 @@ Mod isolation narrows a reproducing problem to a smaller dependency-safe mod
 configuration. It changes one client or local server in place while the session
 is active, so Ephervex captures a safety snapshot before the first round.
 
+## Where requirements come from
+
+Forge and NeoForge refuse to start when a loaded mod's required dependency is
+not loaded, and every jar states those dependencies itself. Isolation reads the
+metadata file the host's loader reads: `META-INF/neoforge.mods.toml` on NeoForge
+for Minecraft 1.20.5 and later, and `META-INF/mods.toml` on Forge and on older
+NeoForge. A dependency counts when its `type` is `required` (in any letter
+case), or, in a file without `type`, when `mandatory` is true or absent. A
+dependency limited to the other side of the game does not count. Dependencies on
+the loader and the game (`minecraft`, `forge`, `neoforge`, and similar) are not
+jars and are left out. A jar packed inside another jar (listed in
+`META-INF/jarjar/metadata.json`) loads with it, so the mods it declares and
+requires count as the outer jar's.
+
+Each required mod id is matched to the jar that provides it. When several jars
+provide one id, typically a library packed inside several mods, every mod that
+requires it is tied to the same jar: one that is enabled, then one declaring the
+id itself rather than packing it, then the one providing the most mod ids. This
+reads no network and does not depend on which catalog recognized which jar, so
+it covers imported Prism or MultiMC instances, override jars, and jars added by
+hand. Relations recorded from Modrinth or CurseForge are added on top, but for a
+jar whose metadata was read, the jar decides what is missing: a catalog relation
+that no jar here satisfies usually names an installed mod by the other catalog's
+project id, so it is not reported. Jars are read under fixed size and entry
+limits and are never extracted.
+
+What some mods require cannot be known: a jar with no metadata the loader reads
+(such as a Fabric-only jar on a NeoForge host) and no relations recorded by a
+catalog, or a jar requiring a mod id that no jar in the folder provides. Setup
+lists each such mod and why. The search includes them only after an explicit
+acknowledgement, which the session remembers, and the result is then marked as
+unproven, because a round may turn off something they need.
+
 ## Desktop workflow
 
 Open a client's or server's **Isolation** tab and choose **Set up isolation**.
@@ -17,21 +50,34 @@ discards a setup that has not started. Set up
 isolation again to plan from the current mods. A change that fails or leaves the
 mods as they were keeps the setup.
 
-The setup screen requires a separate acknowledgement when a required dependency
-is missing. If dependency information can be refreshed but has not been
-recorded, refresh it first or explicitly continue with reduced confidence.
-The Mods tab's refresh button records dependency information for every mod the
-catalogs can identify, in one pass. Mods a catalog could not answer for stay
-listed as incomplete.
-Either acknowledgement marks the result as unproven. Both choices sit directly
-above **Start isolation**. While Start waits on the user, the setup names what
-it needs beside it: stopping the host or giving an acknowledgement. While a
+The setup screen lists every gap in what it knows, each mod by name and file
+with what it needs: required dependencies that are missing, dependency
+information that can be refreshed but has not been recorded, and mods whose
+requirements cannot be known, as described above. The Mods tab's refresh button
+records dependency information for every mod the catalogs can identify, in one
+pass. Mods a catalog could not answer for stay listed as incomplete. One
+acknowledgement, directly above **Start isolation**, continues with all of them
+and marks the result as unproven. While Start waits on the user, the setup names
+what it needs above that choice: stopping the host or giving the
+acknowledgement. While a
 requested start is in progress, Start stays disabled and the workspace's
-progress banner names the current stage. Jars that cannot be identified can
-still be tested, with the same caveat.
+progress banner names the current stage.
 
 For each round, launch the host using the exact enabled configuration shown in
-the Isolation tab. Then answer **Still failing** or **Issue gone**. The active
+the Isolation tab. Then answer **Still failing** or **Issue gone**. If the round
+could not be tested, for example because the game stopped at the loading screen,
+answer **Could not test**: the search moves on without narrowing anything, and
+the result is marked as unproven. A confirmation round answered that way is
+asked again.
+
+The disabled side of a round lists each tested mod it turned off with two
+actions. **Enable this round** turns that mod and everything it requires on for
+the current round only; the answer then describes the configuration as changed,
+and later rounds may turn it off again. **Keep in every round** pins the mod and everything it
+requires on for the rest of the session: it is no longer tested for removal, the
+next round is chosen without it, and the result lists it as pinned. Earlier
+answers stay as they were given, and undoing one keeps the pin. Use these when
+the game reports that a mod the round turned off is missing. The active
 workflow area keeps the current round and common answers available while
 switching among Isolation, Logs, Mods, and the other host surfaces. **Detailed
 view** returns to the complete Isolation surface without closing Logs or
@@ -45,9 +91,9 @@ tested as one candidate. A
 round never enables a mod without everything it requires, so a dependency can
 be tested without the mods requiring it, but not the other way around. The
 result lists the remaining candidates that no other remaining candidate
-requires. Mods they require are listed separately, as are mods that were
-pinned throughout and the mods those pinned mods require. Pinned mods and their
-requirements were never tested for removal, so a remaining candidate is not
+requires. Mods they require are listed separately, as are pinned mods and the
+mods those pinned mods require. Once pinned, a mod and its requirements were
+never tested for removal, so a remaining candidate is not
 presented as the sole cause. **Finish** leaves the smallest tested configuration enabled
 and keeps the pre-isolation snapshot in the Snapshots tab. Until the finished
 result is closed, the host's banner says the tested configuration is still
@@ -108,6 +154,9 @@ ephervex mod isolate start --instance <id> --keep mods/always-on.jar
 ephervex mod isolate status --instance <id>
 ephervex mod isolate answer --instance <id> issue-still-present
 ephervex mod isolate answer --instance <id> issue-gone
+ephervex mod isolate answer --instance <id> could-not-test
+ephervex mod isolate enable --instance <id> mods/library.jar
+ephervex mod isolate pin --instance <id> mods/library.jar
 ephervex mod isolate undo --instance <id>
 ephervex mod isolate resume --instance <id>
 ephervex mod isolate finish --instance <id>
@@ -121,6 +170,8 @@ ephervex mod isolate cancel --instance <id>
 
 `start` refuses refreshable unrecorded dependency information by default.
 `--accept-unrecorded` explicitly continues with a reduced-confidence result.
+`start` also refuses while what some mods require cannot be known, and
+`--accept-unknown` tests them anyway with a reduced-confidence result.
 `start` also refuses when a required dependency is missing. The CLI has no way to
 continue past that; install the dependency first, or use the desktop setup,
 which can acknowledge it.
@@ -129,6 +180,10 @@ server's mods in step with each round, as described above; every command that
 prints a round then also prints what each server was set to, and `status --json`
 includes the same in `server_configurations`.
 Pass `--json` before `mod` for structured session, round, and result output.
+
+`enable` turns tested mods on for the current round only, and `pin` keeps them
+on for the rest of the session, as the desktop's **Enable this round** and
+**Keep in every round** do. Both print the round to test next.
 
 If Ephervex or the machine stops during a session, run `status` to inspect the
 persisted round and `resume` to reapply its exact configuration before testing.

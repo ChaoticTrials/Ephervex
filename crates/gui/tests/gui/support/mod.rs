@@ -285,9 +285,13 @@ pub(crate) fn follow_acknowledgements(ui: &AppWindow) {
     ui.on_acknowledge_isolation(move |_, _, what, accepted| {
         if let Some(ui) = weak.upgrade() {
             update_host(&ui, 0, |view| match what.as_str() {
-                "missing" => view.isolation_accept_missing = accepted,
+                "gaps" => {
+                    view.isolation_accept_missing = accepted;
+                    view.isolation_accept_unrecorded = accepted;
+                    view.isolation_accept_unknown = accepted;
+                }
                 "linked" => view.isolation_sync_linked_servers = accepted,
-                _ => view.isolation_accept_unrecorded = accepted,
+                _ => {}
             });
         }
     });

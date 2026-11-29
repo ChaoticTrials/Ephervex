@@ -12,7 +12,7 @@ import {isolationAnswerCallouts} from '@site/src/components/screenshot-callouts'
 
 Use mod isolation when a problem reliably happens with the current mod set and
 you need to find a smaller set that still reproduces it. Ephervex turns groups
-of mods on and off between test launches while keeping their known required
+of mods on and off between test launches while keeping their required
 dependencies together. Each round changes one client instance or local server
 in place. A safety snapshot records its state before the first round.
 
@@ -27,22 +27,48 @@ Pin mods that must stay enabled in every round, such as one needed to start
 the test. Their required dependencies stay enabled too. Pinned mods are not
 tested for removal, so the final result cannot rule them out.
 
-Dependency information may be incomplete, especially for mods imported from
-a Modrinth pack or JARs added by hand. [Refresh dependency information](./mods.mdx#review-dependency-information)
-before starting when Ephervex can identify the mods. Continuing with unknown
-relations or missing required mods reduces confidence in the result. Starting
-is refused when a disabled JAR the session would turn on provides the same mod
-id as another JAR it would load.
+## Where requirements come from
+
+Forge and NeoForge will not start when a mod's required dependency is missing,
+and every mod JAR lists those dependencies itself. Ephervex reads that list
+from each JAR, offline, in the file your loader reads: `neoforge.mods.toml` on
+NeoForge for Minecraft 1.20.5 and later, `mods.toml` on Forge and older
+NeoForge. Libraries packed inside another JAR count as part of that JAR. This
+works for every JAR in the folder, enabled or disabled, whether it came from a
+catalog, an imported Prism or MultiMC export, a pack's overrides, or was copied
+in by hand. Relations recorded from Modrinth or CurseForge are added on top;
+when a JAR's own metadata was read, a recorded relation that no JAR here
+satisfies is not reported as missing, because it usually names an installed mod
+by the other catalog's project id.
+Requirements on the game and the loader itself are ignored.
+
+A round therefore never turns off a library that a mod it keeps on requires,
+including a library of a library.
+
+Some requirements cannot be known:
+
+- a JAR with no metadata your loader reads, such as a Fabric-only JAR on a
+  NeoForge instance, when no catalog recorded what it needs;
+- a JAR that requires a mod id no JAR in the folder provides.
+
+The setup lists each of these mods and the reason. They are tested only after
+you explicitly accept it, and the result is then marked as unproven, because a
+round may turn off something they need. [Refresh dependency information](./mods.mdx#review-dependency-information)
+first when Ephervex can identify the mods, since recorded relations can fill
+some of these gaps. Continuing with missing required mods also reduces
+confidence in the result. Starting is refused when a disabled JAR the session
+would turn on provides the same mod id as another JAR it would load.
 
 <Tabs groupId="interface" queryString="interface">
 <TabItem value="gui" label="Desktop" default>
 
 Open the client or server workspace, select **Isolation**, then **Set up
 isolation**. Use the switches beside candidate mods to pin any that must stay
-on. Review the missing and incomplete dependency notices. Refresh relations
-from **Mods** if possible. The setup requires a separate acknowledgement to
-continue with missing dependencies or refreshable unknown relations. Select
-**Start isolation** when the host is stopped.
+on. Review the missing, incomplete, and unknown dependency notices. Refresh
+relations from **Mods** if possible. One acknowledgement continues with
+everything listed: missing dependencies, refreshable unknown relations, and
+mods whose requirements cannot be known. Select **Start isolation** when the
+host is stopped.
 
 <ThemeScreenshot state="mod-isolation-setup" alt="Isolation setup showing candidate mods, pinned choices, and incomplete dependency notices" />
 
@@ -61,7 +87,9 @@ ephervex mod isolate status --instance INSTANCE_ID
 
 `start` refuses when refreshable dependency information has not been recorded.
 Refresh it with `ephervex mod refresh --instance INSTANCE_ID` first, or add
-`--accept-unrecorded` to continue with a reduced-confidence result. The CLI
+`--accept-unrecorded` to continue with a reduced-confidence result. It also
+refuses while some mods' requirements cannot be known; add `--accept-unknown`
+to test them anyway with a reduced-confidence result. The CLI
 does not offer the desktop's acknowledgement for required dependencies that
 are actually missing; install those dependencies before starting.
 
@@ -79,12 +107,24 @@ the game or server. Answer **Still failing** if it reproduced; answer
 **Issue gone** if it did not. Ephervex applies the next configuration after
 each answer.
 
+If the game did not get far enough to test, for example because it stopped at
+the loading screen saying a mod is missing, you have two ways forward:
+
+- Turn the missing mod back on. **Enable this round** turns it, and everything
+  it requires, on for the current round only, so you can test the round as
+  changed. **Keep in every round** keeps it on for the rest of the session; it
+  is no longer tested for removal and the result lists it as pinned.
+- Answer **Could not test**. The search moves on without learning anything from
+  the round, and the result is marked as unproven.
+
 <Tabs groupId="interface" queryString="interface">
 <TabItem value="gui" label="Desktop" default>
 
-The **Isolation** tab lists the round's enabled and disabled files. Launch
+The **Isolation** tab lists the round's enabled and disabled files. Each tested
+mod on the disabled side has **Enable this round** and **Keep in every round**
+buttons. Launch
 the client or start the server with the workspace controls, run the test, then
-stop it and select **Still failing** or **Issue gone**. The active isolation
+stop it and select **Still failing**, **Issue gone**, or **Could not test**. The active isolation
 banner keeps those actions available while you inspect **Logs** or **Mods**;
 **Detailed view** returns to the full round.
 
@@ -112,9 +152,18 @@ stopped, record one of these answers:
 ```bash
 ephervex mod isolate answer --instance INSTANCE_ID issue-still-present
 ephervex mod isolate answer --instance INSTANCE_ID issue-gone
+ephervex mod isolate answer --instance INSTANCE_ID could-not-test
 ```
 
-Run only the command that matches what you observed. Each answer prints the
+Run only the command that matches what you observed. To turn a mod the round
+disabled back on, use `enable` for this round only or `pin` for the rest of the
+session, then test again:
+
+```bash
+ephervex mod isolate enable --instance INSTANCE_ID mods/library.jar
+ephervex mod isolate pin --instance INSTANCE_ID mods/library.jar
+```
+Each answer prints the
 next round or says the result is ready. Use `status` to see the current round
 again, and `undo` to reverse a mistaken answer:
 
@@ -132,10 +181,11 @@ continue. The same commands work for a server with `--server SERVER_ID`.
 ## Finish or restore the original setup
 
 When the result is ready, Ephervex reports the remaining testable candidates
-separately from mods they require and mods pinned throughout. The result is
+separately from mods they require and pinned mods. The result is
 the smallest configuration this search tested while the issue still happened.
 It does not prove that one mod alone caused the problem. Missing or unknown
-dependency information makes the result less certain.
+dependency information, or rounds that could not be tested, make the result
+less certain.
 
 **Finish** keeps the tested configuration enabled and retains the
 pre-isolation safety snapshot in **Snapshots**. **Cancel isolation** restores
@@ -144,7 +194,7 @@ the state from before the session. Both require the host to be stopped.
 <Tabs groupId="interface" queryString="interface">
 <TabItem value="gui" label="Desktop" default>
 
-Review **Remaining testable candidates**, **Pinned throughout**, and
+Review **Remaining testable candidates**, **Pinned**, and
 **Required by the remaining candidates** on the result screen. Choose
 **Finish** to keep this setup, or **Cancel isolation** to restore the original
 one. You can also cancel during an earlier round.

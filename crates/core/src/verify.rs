@@ -1749,6 +1749,7 @@ mod tests {
                 pinned: Vec::new(),
                 accept_unrecorded: true,
                 accept_missing: true,
+                accept_unknown: false,
                 linked_servers: Vec::new(),
             },
             &CancellationToken::new(),

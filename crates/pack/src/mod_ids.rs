@@ -29,9 +29,9 @@ const FABRIC_METADATA: &str = "fabric.mod.json";
 /// Where Quilt reads a mod's own metadata.
 const QUILT_METADATA: &str = "quilt.mod.json";
 /// Where Forge, and NeoForge before 20.5, read a mod's metadata.
-const FORGE_METADATA: &str = "META-INF/mods.toml";
+pub(crate) const FORGE_METADATA: &str = "META-INF/mods.toml";
 /// Where NeoForge from 20.5 on reads a mod's metadata.
-const NEOFORGE_METADATA: &str = "META-INF/neoforge.mods.toml";
+pub(crate) const NEOFORGE_METADATA: &str = "META-INF/neoforge.mods.toml";
 
 /// The longest mod id any of these loaders accepts.
 const MAX_MOD_ID_LEN: usize = 64;
@@ -333,7 +333,7 @@ fn enabled_jars(game_dir: &Path, folder: &Path) -> Vec<PathBuf> {
 /// The central directory of a large mod runs to tens of thousands of entries,
 /// so the entry count is generous; the metadata files themselves are a few
 /// kilobytes, so what is read into memory is not.
-fn metadata_limits() -> ExtractionLimits {
+pub(crate) fn metadata_limits() -> ExtractionLimits {
     ExtractionLimits {
         max_entries: 200_000,
         max_total_bytes: 4 * 1024 * 1024,
@@ -389,7 +389,7 @@ fn declared_mod_ids(path: &Path) -> BTreeSet<DeclaredModId> {
 
 /// Rejects what no loader would accept as an id, including an unexpanded
 /// build-time placeholder such as `${mod_id}`.
-fn is_plausible_mod_id(id: &str) -> bool {
+pub(crate) fn is_plausible_mod_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_MOD_ID_LEN
         && !id.contains("${")

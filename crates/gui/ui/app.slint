@@ -1127,7 +1127,9 @@ export component AppWindow inherits Window {
     // A durable workflow's action, routed to the feature that owns it:
     // (pane, kind, id, workflow, action).
     callback workflow-action(int, string, string, string, string);
-    callback start-isolation(string, string, bool, bool, bool);
+    callback start-isolation(string, string, bool, bool, bool, bool);
+    // (kind, id, path, pin): enable a tested mod for the round, or pin it for the session.
+    callback adjust-isolation-round(string, string, string, bool);
     callback answer-isolation(string, string, string);
     callback undo-isolation(string, string);
     callback finish-isolation(string, string);
@@ -2573,15 +2575,16 @@ export component AppWindow inherits Window {
                                     host-running: is-client ? host.client.can-kill : host.server.can-stop;
                                     summary: host.isolation-summary; confidence: host.isolation-confidence; round: host.isolation-round; granularity: host.isolation-granularity;
                                     candidates: host.isolation-candidates; enabled-items: host.isolation-enabled; disabled-items: host.isolation-disabled;
-                                    unrecorded: host.isolation-unrecorded; unidentifiable: host.isolation-unidentifiable; missing: host.isolation-missing;
-                                    linked-servers: host.isolation-linked-servers; linked-unrecorded: host.isolation-linked-unrecorded; linked-missing: host.isolation-linked-missing; followed-servers: host.isolation-followed-servers; untested-server-mods: host.isolation-untested-server-mods; led-by: host.isolation-led-by; sync-linked-servers: host.isolation-sync-linked-servers; remaining-candidates: host.isolation-remaining-candidates; pinned: host.isolation-pinned; required-dependencies: host.isolation-required-dependencies; history: host.isolation-history;
+                                    unrecorded: host.isolation-unrecorded; unknown: host.isolation-unknown; missing: host.isolation-missing; disabled-candidates: host.isolation-disabled-candidates; kept: host.isolation-kept;
+                                    linked-servers: host.isolation-linked-servers; linked-unrecorded: host.isolation-linked-unrecorded; linked-missing: host.isolation-linked-missing; linked-unknown: host.isolation-linked-unknown; followed-servers: host.isolation-followed-servers; untested-server-mods: host.isolation-untested-server-mods; led-by: host.isolation-led-by; sync-linked-servers: host.isolation-sync-linked-servers; remaining-candidates: host.isolation-remaining-candidates; pinned: host.isolation-pinned; required-dependencies: host.isolation-required-dependencies; history: host.isolation-history;
                                     reduced-confidence: host.isolation-reduced-confidence; query: host.isolation-query;
-                                    accept-unrecorded: host.isolation-accept-unrecorded; accept-missing: host.isolation-accept-missing; error: host.isolation-error;
+                                    accept-unrecorded: host.isolation-accept-unrecorded; accept-missing: host.isolation-accept-missing; accept-unknown: host.isolation-accept-unknown; error: host.isolation-error;
                                     begin => { root.open-isolation(host.kind, host.id); }
                                     filter(query) => { root.filter-isolation-candidates(host.kind, host.id, query); }
                                     toggle-pin(path, selected) => { root.toggle-isolation-pin(host.kind, host.id, path, selected); }
                                     acknowledge(what, accepted) => { root.acknowledge-isolation(host.kind, host.id, what, accepted); }
-                                    start-session(accept-unrecorded, accept-missing, sync-linked) => { root.start-isolation(host.kind, host.id, accept-unrecorded, accept-missing, sync-linked); }
+                                    start-session(accept-unrecorded, accept-missing, accept-unknown, sync-linked) => { root.start-isolation(host.kind, host.id, accept-unrecorded, accept-missing, accept-unknown, sync-linked); }
+                                    adjust-round(path, pin) => { root.adjust-isolation-round(host.kind, host.id, path, pin); }
                                     answer(answer) => { root.answer-isolation(host.kind, host.id, answer); }
                                     undo => { root.undo-isolation(host.kind, host.id); }
                                     finish => { root.finish-isolation(host.kind, host.id); }

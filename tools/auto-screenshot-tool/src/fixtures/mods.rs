@@ -369,19 +369,25 @@ pub(crate) fn mod_isolation_setup(ui: &AppWindow) {
         .iter()
         .filter(|row| row.origin == "override")
         .take(2)
-        .map(|row| SharedString::from(row.file_name.as_str()))
+        .map(|row| {
+            SharedString::from(lookup_args(
+                "gui-isolation-unknown-no-metadata",
+                [("mod", Arg::from(row.file_name.as_str()))],
+            ))
+        })
         .collect::<Vec<_>>();
     cavestone_workspace(ui, Surface::Isolation, |view| {
         view.isolation_phase = "setup".into();
         view.isolation_summary = summary.into();
         view.isolation_candidates = rows(candidates);
         view.isolation_unrecorded = rows(hand_placed);
-        view.isolation_unidentifiable = rows(overrides);
+        view.isolation_unknown = rows(overrides);
         view.isolation_linked_servers = strings(&[
             "CaveStone Server (cavestone-server)",
             "CaveStone Staging (cavestone-staging)",
         ]);
         view.isolation_accept_unrecorded = true;
+        view.isolation_accept_unknown = true;
     });
 }
 
@@ -431,13 +437,18 @@ pub(crate) fn mod_isolation_round(ui: &AppWindow) {
             "Just Enough Items (JEI)",
             "Patchouli",
         ]);
-        view.isolation_disabled = jar_strings(&[
-            "Crafting Tweaks",
-            "Extra Disks",
-            "KleeSlabs",
-            "Refined Storage",
-            "Waystones",
-        ]);
+        view.isolation_disabled_candidates = rows(
+            [
+                "Crafting Tweaks",
+                "Extra Disks",
+                "KleeSlabs",
+                "Refined Storage",
+                "Waystones",
+            ]
+            .iter()
+            .map(|title| candidate(title, false))
+            .collect(),
+        );
         view.isolation_history = rows(
             [
                 history_entry(2, "gui-isolation-issue-present", "complement", 7),
@@ -454,6 +465,12 @@ pub(crate) fn mod_isolation_round(ui: &AppWindow) {
         view.workflow_summary = summary.into();
         view.workflow_actions = rows(vec![
             workflow_action("details", "gui-isolation-detailed-view", "secondary", false),
+            workflow_action(
+                "untested",
+                "gui-isolation-could-not-test",
+                "secondary",
+                true,
+            ),
             workflow_action("gone", "gui-isolation-issue-gone", "secondary", true),
             workflow_action("present", "gui-isolation-issue-present", "primary", true),
             workflow_action("undo", "gui-isolation-undo", "secondary", true),

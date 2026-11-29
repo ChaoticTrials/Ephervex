@@ -120,8 +120,16 @@ fn request(pinned: &[&str]) -> IsolationRequest {
         pinned: mods(pinned),
         accept_unrecorded: false,
         accept_missing: false,
+        accept_unknown: false,
         linked_servers: Vec::new(),
     }
+}
+
+fn unknown_paths(plan: &ephervex_core::IsolationPlan) -> Vec<PathBuf> {
+    plan.unknown
+        .iter()
+        .map(|unknown| unknown.path.clone())
+        .collect()
 }
 
 fn enabled_files(fixture: &Fixture) -> Vec<String> {
@@ -287,7 +295,12 @@ fn unknown_dependency_knowledge_is_not_reported_as_recorded_independence() {
     fixture.write("minecraft/mods/handplaced.jar", b"unknown");
     let plan = fixture.app().plan_isolation(fixture.host, &[]).unwrap();
     assert_eq!(plan.unrecorded, mods(&["a"]));
-    assert_eq!(plan.unidentifiable, mods(&["b", "handplaced"]));
+    assert_eq!(unknown_paths(&plan), mods(&["b", "handplaced"]));
+    assert!(
+        plan.unknown
+            .iter()
+            .all(|unknown| unknown.unprovided.is_empty())
+    );
 }
 
 #[test]
@@ -601,7 +614,7 @@ fn a_failed_reconciliation_keeps_the_session_and_can_be_retried() {
 }
 
 #[test]
-fn persisted_sessions_use_compact_version_one_documents_and_reject_newer_versions() {
+fn persisted_sessions_are_compact_documents_that_reject_newer_versions() {
     let fixture = Fixture::new();
     let app = fixture.app();
     app.begin_isolation(fixture.host, request(&["pin"]), &CancellationToken::new())
@@ -610,18 +623,42 @@ fn persisted_sessions_use_compact_version_one_documents_and_reject_newer_version
     let bytes = std::fs::read(&path).unwrap();
     assert!(!bytes.contains(&b'\n'));
     let mut document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(document["isolation_version"], 1);
+    assert_eq!(document["isolation_version"], 2);
 
-    document["isolation_version"] = json!(2);
+    document["isolation_version"] = json!(3);
     std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
     assert!(matches!(
         app.isolation_state(fixture.host),
         Err(CoreError::Isolation(IsolationError::UnsupportedVersion {
-            found: 2,
-            supported: 1,
+            found: 3,
+            supported: 2,
             ..
         }))
     ));
+}
+
+#[test]
+fn a_session_written_before_requirements_were_read_from_jars_still_resumes() {
+    let fixture = Fixture::new();
+    let app = fixture.app();
+    let round = app
+        .begin_isolation(fixture.host, request(&["pin"]), &CancellationToken::new())
+        .unwrap();
+    let path = fixture.root.join(".launcher/isolation.json");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    document["isolation_version"] = json!(1);
+    let session = document.as_object_mut().unwrap();
+    session.remove("accepted_unknown");
+    let plan = session["plan"].as_object_mut().unwrap();
+    plan.remove("unknown");
+    plan.insert("unidentifiable".to_owned(), json!([]));
+    std::fs::write(&path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    let state = app.isolation_state(fixture.host).unwrap().unwrap();
+    assert!(!state.accepted_unknown);
+    assert!(state.plan.unknown.is_empty());
+    assert_eq!(state.current_round, Some(round));
 }
 
 #[test]
@@ -851,7 +888,11 @@ fn canceling_a_server_session_reports_an_index_write_that_failed_after_the_resto
     let host = InstalledHost::Server(server.id);
     let app = App::open_at(paths.clone()).unwrap();
     let cancel = CancellationToken::new();
-    app.begin_isolation(host, request(&[]), &cancel).unwrap();
+    let request = IsolationRequest {
+        accept_unknown: true,
+        ..request(&[])
+    };
+    app.begin_isolation(host, request, &cancel).unwrap();
     Registry::open(paths)
         .unwrap()
         .index()
@@ -1110,6 +1151,7 @@ fn unrecorded_knowledge_requires_an_explicit_reduced_confidence_override() {
                 pinned: Vec::new(),
                 accept_unrecorded: true,
                 accept_missing: false,
+                accept_unknown: false,
                 linked_servers: Vec::new(),
             },
             &cancel,
@@ -1122,15 +1164,31 @@ fn unrecorded_knowledge_requires_an_explicit_reduced_confidence_override() {
 }
 
 #[test]
-fn unidentifiable_mods_continue_as_candidates_with_a_caveat() {
+fn mods_whose_requirements_are_unknown_are_tested_only_after_the_opt_in() {
     let fixture = Fixture::new();
     fixture.write("minecraft/mods/handplaced.jar", b"unknown");
     let app = fixture.app();
     let cancel = CancellationToken::new();
-    app.begin_isolation(fixture.host, request(&[]), &cancel)
-        .unwrap();
+    let refused = app
+        .begin_isolation(fixture.host, request(&[]), &cancel)
+        .unwrap_err();
+    assert!(
+        matches!(&refused, CoreError::Isolation(IsolationError::UnknownRequirements { paths }) if *paths == mods(&["handplaced"])),
+        "{refused:?}"
+    );
+    assert!(app.snapshots(fixture.host).unwrap().is_empty());
+    app.begin_isolation(
+        fixture.host,
+        IsolationRequest {
+            accept_unknown: true,
+            ..request(&[])
+        },
+        &cancel,
+    )
+    .unwrap();
     let state = app.isolation_state(fixture.host).unwrap().unwrap();
-    assert_eq!(state.plan.unidentifiable, mods(&["handplaced"]));
+    assert_eq!(unknown_paths(&state.plan), mods(&["handplaced"]));
+    assert!(state.accepted_unknown);
     assert!(state.reduced_confidence);
     assert!(
         state
@@ -1169,6 +1227,7 @@ fn acknowledged_missing_dependencies_mark_the_session_and_result_unproven() {
             pinned: Vec::new(),
             accept_unrecorded: false,
             accept_missing: true,
+            accept_unknown: false,
             linked_servers: Vec::new(),
         },
         &cancel,

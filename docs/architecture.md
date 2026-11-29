@@ -636,7 +636,11 @@ leaves the host stopped and is reported as a failed start.
 
 ## Dependency-aware mod isolation
 
-Isolation planning uses the same required-dependency graph as mod toggles.
+Isolation planning uses the required-dependency graph of mod toggles with the
+requirements each jar declares added to it (`crates/pack/src/mod_requirements.rs`
+reads them, `crates/core/src/jar_requirements.rs` maps each required mod id to
+one jar and caches what it read while a jar is unchanged). The catalog-based
+relation views keep catalog relations only.
 Every enabled mod outside the pinned closure is a candidate, carrying its
 complete required closure, including mods that another candidate requires; a
 required edge constrains which configurations are valid, not which mods can be
@@ -655,7 +659,7 @@ session would turn on, pinned or reached by a closure, declares the mod id of
 another jar it would load beside it, with the same check installs use. Two
 jars the host already loaded together are left as they were.
 
-An active session is a compact version-1 document at
+An active session is a compact version-2 document at
 `<host>/.launcher/isolation.json`. It records the pre-isolation snapshot, the
 complete plan and search state, every answered round, and the exact intended
 current configuration. The document is published atomically before the mod
@@ -682,9 +686,12 @@ silently advancing.
 Start and round mutations refuse while the selected client or server is
 running, but a waiting session holds no launch lock. A client session reports
 its linked servers without changing them. Missing dependencies and unrecorded
-knowledge require separate explicit reduced-confidence acknowledgements.
-Unidentifiable jars carry the same caveat because no catalog query can make
-their dependency information complete.
+knowledge require separate explicit reduced-confidence acknowledgements, and so
+do mods whose requirements cannot be known: a jar that declares nothing the
+loader reads and has no catalog relations, or one requiring a mod id no jar
+provides. While a round waits, a candidate can be enabled for that round only or
+pinned for the rest of the session, and a round can be answered as not testable,
+which narrows nothing and makes the result reduced-confidence.
 
 Finish leaves the smallest tested configuration enabled, removes the session
 marker, and retains the dated safety snapshot. Its result names the remaining

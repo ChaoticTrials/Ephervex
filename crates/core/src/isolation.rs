@@ -9,17 +9,16 @@ use ephervex_storage::{ClientCommitWarning, ServerCommitWarning};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::dependencies::ModGraph;
+use crate::dependencies::{ModGraph, RequirementKnowledge};
 use crate::isolation_servers::{
     IsolationFollowedServer, IsolationServerPlan, IsolationServerResult, IsolationUnreachedServer,
 };
 use crate::mods::SecondCopies;
 use crate::{
-    App, CoreError, CoreResult, DependencyKnowledge, InstalledHost, ModPresence, SnapshotError,
-    SnapshotOrigin,
+    App, CoreError, CoreResult, InstalledHost, ModPresence, SnapshotError, SnapshotOrigin,
 };
 
-const ISOLATION_VERSION: u32 = 1;
+const ISOLATION_VERSION: u32 = 2;
 
 /// A suspect the user can test, together with everything it requires.
 ///
@@ -37,7 +36,26 @@ pub struct IsolationCandidate {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct IsolationMissingDependency {
     pub required_by: PathBuf,
+    /// What to call the mod that requires it.
+    #[serde(default)]
+    pub required_by_name: String,
+    /// The dependency's remembered catalog title, else the id the catalog gave.
     pub dependency: String,
+}
+
+/// A mod whose requirements cannot all be known.
+///
+/// A round cannot be kept loadable around what is not known, so a session
+/// includes such mods only after an explicit acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct IsolationUnknownRequirements {
+    pub path: PathBuf,
+    pub name: String,
+    /// Required mod ids that no jar here provides. Empty when the jar carries
+    /// no metadata the host's loader reads and no catalog recorded what it
+    /// requires.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unprovided: Vec<String>,
 }
 
 /// A server linked to the client being isolated.
@@ -55,12 +73,13 @@ pub struct IsolationLinkedServer {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unrecorded: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unidentifiable: Vec<PathBuf>,
+    pub unknown: Vec<IsolationUnknownRequirements>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<IsolationMissingDependency>,
 }
 
-/// An offline plan derived entirely from the shared dependency graph.
+/// An offline plan derived from the shared dependency graph and the
+/// requirements each jar declares.
 ///
 /// Two plans for one host are equal exactly when nothing the plan depends on
 /// changed, which is what lets a frontend tell that a setup has gone stale.
@@ -72,7 +91,8 @@ pub struct IsolationPlan {
     pub available: Vec<PathBuf>,
     pub initially_enabled: Vec<PathBuf>,
     pub unrecorded: Vec<PathBuf>,
-    pub unidentifiable: Vec<PathBuf>,
+    #[serde(default)]
+    pub unknown: Vec<IsolationUnknownRequirements>,
     pub missing: Vec<IsolationMissingDependency>,
     pub linked_servers: Vec<IsolationLinkedServer>,
 }
@@ -172,6 +192,12 @@ pub struct IsolationRequest {
     /// it marks the session and result as reduced confidence.
     #[serde(default)]
     pub accept_missing: bool,
+    /// Continue even when what some mods require cannot be known.
+    ///
+    /// A round may then leave out something such a mod needs, so accepting it
+    /// marks the session and result as reduced confidence.
+    #[serde(default)]
+    pub accept_unknown: bool,
     /// Linked servers whose mods follow every round of a client session.
     ///
     /// A server not named here is listed and left alone.
@@ -185,6 +211,9 @@ pub struct IsolationRequest {
 pub enum RoundAnswer {
     Reproduced,
     DidNotReproduce,
+    /// The configuration could not be tested, for example because the game did
+    /// not start. It narrows nothing and proves nothing.
+    CouldNotTest,
 }
 
 impl RoundAnswer {
@@ -193,6 +222,7 @@ impl RoundAnswer {
         match self {
             Self::Reproduced => "reproduced",
             Self::DidNotReproduce => "did_not_reproduce",
+            Self::CouldNotTest => "could_not_test",
         }
     }
 }
@@ -228,6 +258,10 @@ pub struct IsolationRound {
     pub enabled_roots: Vec<PathBuf>,
     pub enabled: Vec<PathBuf>,
     pub disabled: Vec<PathBuf>,
+    /// Candidates the user kept enabled in this round only, beyond what the
+    /// search chose. The round's answer describes the configuration with them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<PathBuf>,
 }
 
 /// A pair of observations that cannot both describe a monotonic reproduction.
@@ -256,7 +290,10 @@ pub enum IsolationConfidence {
     /// Removing any one remaining candidate, together with the candidates that
     /// require it, stopped the issue.
     OneMinimal,
-    /// The search reached zero or one candidate, so no smaller candidate set exists.
+    /// The search reached its last configuration without proving that every
+    /// remaining candidate is needed: zero or one candidate was left, a
+    /// confirmation round with candidates kept for it reproduced, or some
+    /// round could not be tested.
     SmallestReached,
 }
 
@@ -282,6 +319,8 @@ pub struct IsolationOutcome {
 
 /// The persisted session. Its intended configuration is sufficient to repair
 /// an interrupted batch by applying it again.
+// One flag per acknowledgement is the persisted document's shape.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IsolationSession {
     pub host_kind: String,
@@ -292,6 +331,8 @@ pub struct IsolationSession {
     pub accepted_unrecorded: bool,
     #[serde(default)]
     pub accepted_missing: bool,
+    #[serde(default)]
+    pub accepted_unknown: bool,
     pub reduced_confidence: bool,
     pub suspects: Vec<PathBuf>,
     pub granularity: usize,
@@ -321,6 +362,17 @@ impl IsolationSession {
         } else {
             &self.plan.initially_enabled
         }
+    }
+
+    /// Whether the result cannot be presented as proven: a dependency gap was
+    /// acknowledged at the start, or a round could not be tested.
+    #[must_use]
+    pub fn confidence_is_reduced(&self) -> bool {
+        self.reduced_confidence
+            || self
+                .history
+                .iter()
+                .any(|record| record.answer == RoundAnswer::CouldNotTest)
     }
 
     /// The report `finish` would return for the outcome waiting to be kept.
@@ -378,7 +430,8 @@ pub struct IsolationReport {
     pub safety_snapshot: SnapshotId,
     /// Remaining candidates that no other remaining candidate requires.
     pub remaining_candidates: Vec<IsolationResultCandidate>,
-    /// Roots that stayed enabled throughout and were never tested for removal.
+    /// Roots pinned at the start or during the session. Once pinned they were
+    /// never tested for removal.
     pub pinned: Vec<PathBuf>,
     /// Files the pinned roots require. They were never tested for removal.
     pub pinned_dependencies: Vec<PathBuf>,
@@ -388,10 +441,14 @@ pub struct IsolationReport {
     pub enabled: Vec<PathBuf>,
     pub disabled: Vec<PathBuf>,
     pub rounds: usize,
+    /// Rounds answered as not testable. They narrowed nothing.
+    #[serde(default)]
+    pub rounds_not_tested: usize,
     pub confidence: IsolationConfidence,
     pub reduced_confidence: bool,
     pub unrecorded: Vec<PathBuf>,
-    pub unidentifiable: Vec<PathBuf>,
+    #[serde(default)]
+    pub unknown: Vec<IsolationUnknownRequirements>,
     pub missing: Vec<IsolationMissingDependency>,
     /// Linked servers the session left alone.
     pub linked_servers: Vec<IsolationLinkedServer>,
@@ -458,6 +515,10 @@ pub enum IsolationError {
     MissingDependencies {
         dependencies: Vec<IsolationMissingDependency>,
     },
+    #[error("what some mods require cannot be known")]
+    UnknownRequirements { paths: Vec<PathBuf> },
+    #[error("{path} is not a mod this isolation session tests")]
+    NotACandidate { path: PathBuf },
     #[error("the current isolation round has already been answered")]
     NotAwaitingAnswer,
     #[error("the mods of {host} no longer match the current isolation round")]
@@ -513,6 +574,8 @@ impl IsolationError {
             Self::NotActive { .. } => "error-isolation-not-active",
             Self::UnrecordedDependencies { .. } => "error-isolation-unrecorded",
             Self::MissingDependencies { .. } => "error-isolation-missing-dependencies",
+            Self::UnknownRequirements { .. } => "error-isolation-unknown-requirements",
+            Self::NotACandidate { .. } => "error-isolation-not-a-candidate",
             Self::NotAwaitingAnswer => "error-isolation-not-awaiting-answer",
             Self::NotApplied { .. } => "error-isolation-not-applied",
             Self::NotFinished => "error-isolation-not-finished",
@@ -544,9 +607,10 @@ impl IsolationError {
             Self::SafetySnapshotInUse { snapshot } => {
                 vec![("snapshot", snapshot.to_string())]
             }
-            Self::UnrecordedDependencies { paths } => {
+            Self::UnrecordedDependencies { paths } | Self::UnknownRequirements { paths } => {
                 vec![("count", paths.len().to_string())]
             }
+            Self::NotACandidate { path } => vec![("path", path.display().to_string())],
             Self::MissingDependencies { dependencies } => {
                 vec![("count", dependencies.len().to_string())]
             }
@@ -584,13 +648,16 @@ impl IsolationError {
 
 impl App {
     /// Plans an isolation session without modifying files or reaching a catalog.
-    /// Unrecorded and missing dependencies are returned for an explicit decision.
+    ///
+    /// Requirements come from each jar's own metadata and from what catalogs
+    /// recorded. Unrecorded, unknown, and missing requirements are returned for
+    /// an explicit decision.
     pub fn plan_isolation(
         &self,
         host: InstalledHost,
         keep: &[PathBuf],
     ) -> CoreResult<IsolationPlan> {
-        let graph = ModGraph::build(self, host)?;
+        let graph = ModGraph::build(self, host)?.with_declared_requirements(self, host)?;
         let mut plan = IsolationPlan {
             pinned: keep
                 .iter()
@@ -603,7 +670,7 @@ impl App {
             available: Vec::new(),
             initially_enabled: Vec::new(),
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
             linked_servers: Vec::new(),
         };
@@ -618,6 +685,7 @@ impl App {
         let mut closures = BTreeMap::new();
         let mut relevant = BTreeSet::new();
         let mut missing = BTreeSet::new();
+        let mut titles = DependencyTitles::new(self);
         for (index, entry) in graph.entries.iter().enumerate() {
             let entry = &entry.mod_entry;
             if entry.presence == ModPresence::Missing {
@@ -642,10 +710,11 @@ impl App {
             missing.extend(
                 closure
                     .absent
-                    .into_iter()
+                    .iter()
                     .map(|absent| IsolationMissingDependency {
                         required_by: entry.logical_path.clone(),
-                        dependency: absent.name,
+                        required_by_name: entry.name.clone(),
+                        dependency: titles.of(absent),
                     }),
             );
             if plan.pinned.contains(&entry.logical_path) {
@@ -656,23 +725,9 @@ impl App {
         plan.pinned_closure.sort();
         plan.pinned_closure.dedup();
         populate_candidates(&mut plan, &closures);
-        for entry in &graph.entries {
-            let entry = &entry.mod_entry;
-            if !relevant.contains(&entry.logical_path) {
-                continue;
-            }
-            match entry.knowledge {
-                DependencyKnowledge::Recorded => {}
-                DependencyKnowledge::Unrecorded => plan.unrecorded.push(entry.logical_path.clone()),
-                DependencyKnowledge::Unidentified | DependencyKnowledge::Unidentifiable => {
-                    plan.unidentifiable.push(entry.logical_path.clone());
-                }
-            }
-        }
+        (plan.unrecorded, plan.unknown) = requirement_gaps(&graph, &relevant);
         plan.available.sort();
         plan.initially_enabled.sort();
-        plan.unrecorded.sort();
-        plan.unidentifiable.sort();
         plan.candidates.sort_by(|a, b| a.root.cmp(&b.root));
         plan.missing = missing.into_iter().collect();
         if let InstalledHost::Instance(id) = host {
@@ -738,6 +793,7 @@ impl App {
             pinned,
             accept_unrecorded,
             accept_missing,
+            accept_unknown,
             linked_servers: _,
         } = request;
         reporter.set_stage(Some("operation-stage-planning-isolation".to_owned()));
@@ -748,8 +804,15 @@ impl App {
             .into_iter()
             .map(|(id, name)| self.plan_isolation_server(&client_graph, &participating, id, name))
             .collect::<CoreResult<Vec<_>>>()?;
-        let gaps =
-            require_acknowledged_gaps(&plan, &server_plans, accept_unrecorded, accept_missing)?;
+        let gaps = require_acknowledged_gaps(
+            &plan,
+            &server_plans,
+            Acknowledged {
+                unrecorded: accept_unrecorded,
+                missing: accept_missing,
+                unknown: accept_unknown,
+            },
+        )?;
         self.refuse_second_copies(host, &plan)?;
         self.refuse_server_second_copies(&plan, &server_plans)?;
         reporter.set_stage(Some("operation-stage-snapshot-isolation".to_owned()));
@@ -774,7 +837,8 @@ impl App {
             safety_snapshot: snapshot.id,
             accepted_unrecorded: gaps.unrecorded,
             accepted_missing: gaps.missing,
-            reduced_confidence: gaps.reduced_confidence,
+            accepted_unknown: gaps.unknown,
+            reduced_confidence: gaps.reduce_confidence(),
             suspects,
             granularity: search.granularity,
             history: Vec::new(),
@@ -852,7 +916,7 @@ impl App {
         if !self.isolation_configuration_applied(host, &session)? {
             return Err(IsolationError::NotApplied { host: host.id() }.into());
         }
-        let contradiction = contradiction_for(&session.history, &round, answer);
+        let contradiction = contradiction_for(&session.history, &session.search, &round, answer);
         session.history.push(IsolationRoundRecord {
             round: round.clone(),
             answer,
@@ -888,9 +952,72 @@ impl App {
         session.current_round = Some(record.round.clone());
         session.contradiction = None;
         session.outcome = None;
+        // A pin holds for the rest of the session, so a round from before it
+        // comes back with the pinned mods enabled.
+        if violates_pins(&session.plan, &session.search, &record.round) {
+            resettle(&mut session, record.round.index, &record.round.kept);
+        }
         write_session(&path, &session)?;
-        self.apply_isolation_configuration(host, &session, &record.round.enabled)?;
-        Ok(record.round)
+        self.apply_isolation_configuration(host, &session, session.intended_enabled())?;
+        session
+            .current_round
+            .ok_or_else(|| IsolationError::InconsistentState.into())
+    }
+
+    /// Enables candidates in the current round only, together with everything
+    /// they require, and applies that configuration.
+    ///
+    /// For a round that cannot start because a mod the round turned off is
+    /// needed. The answer then describes the configuration as changed.
+    pub fn keep_isolation_mods_this_round(
+        &self,
+        host: InstalledHost,
+        paths: &[PathBuf],
+    ) -> CoreResult<IsolationRound> {
+        self.refuse_isolation_while_running(host)?;
+        let path = self.isolation_path(host)?;
+        let mut session = self.read_required_session(host)?;
+        self.refuse_followed_servers_running(&session)?;
+        let round = session
+            .current_round
+            .take()
+            .ok_or(IsolationError::NotAwaitingAnswer)?;
+        require_candidates(&session.plan, paths)?;
+        let added = paths
+            .iter()
+            .filter(|path| !round.enabled_roots.contains(path));
+        let kept: Vec<PathBuf> = round.kept.iter().chain(added).cloned().collect();
+        let round = with_kept(&session.plan, round, &kept);
+        session.current_round = Some(round.clone());
+        write_session(&path, &session)?;
+        self.apply_isolation_configuration(host, &session, &round.enabled)?;
+        Ok(round)
+    }
+
+    /// Pins candidates, and everything they require, for the rest of the
+    /// session, and applies the round that follows.
+    ///
+    /// Pinned mods are never tested for removal again and are reported as
+    /// pinned. Earlier answers stay as they were given.
+    pub fn pin_isolation_mods(
+        &self,
+        host: InstalledHost,
+        paths: &[PathBuf],
+    ) -> CoreResult<IsolationStep> {
+        self.refuse_isolation_while_running(host)?;
+        let path = self.isolation_path(host)?;
+        let mut session = self.read_required_session(host)?;
+        self.refuse_followed_servers_running(&session)?;
+        let round = session
+            .current_round
+            .take()
+            .ok_or(IsolationError::NotAwaitingAnswer)?;
+        require_candidates(&session.plan, paths)?;
+        pin_candidates(&mut session.plan, paths);
+        resettle(&mut session, round.index, &round.kept);
+        write_session(&path, &session)?;
+        self.apply_isolation_configuration(host, &session, session.intended_enabled())?;
+        Ok(step_for(&session)?)
     }
 
     /// Keeps the smallest tested configuration and its safety snapshot, then
@@ -1152,11 +1279,93 @@ impl App {
     }
 }
 
+/// Names for required projects no jar here provides, from the catalog titles
+/// Ephervex remembers. Read on first use, since most plans need none.
+pub(crate) struct DependencyTitles {
+    cache: ephervex_download::CacheLayout,
+    remembered: Option<Vec<crate::mod_display_cache::RememberedDisplay>>,
+}
+
+impl DependencyTitles {
+    pub(crate) fn new(app: &App) -> Self {
+        Self {
+            cache: ephervex_download::CacheLayout::new(app.paths().cache_dir()),
+            remembered: None,
+        }
+    }
+
+    /// The remembered title of `absent`'s project, else the name it carries.
+    pub(crate) fn of(&mut self, absent: &crate::dependencies::ImpactedMod) -> String {
+        let Some(project) = absent.project_id.as_deref() else {
+            return absent.name.clone();
+        };
+        let cache = &self.cache;
+        self.remembered
+            .get_or_insert_with(|| {
+                [
+                    ephervex_model::ModProvider::Modrinth,
+                    ephervex_model::ModProvider::CurseForge,
+                ]
+                .into_iter()
+                .map(|provider| crate::mod_display_cache::read(cache, provider.as_str()))
+                .collect()
+            })
+            .iter()
+            .find_map(|remembered| remembered.compose(project, None))
+            .map_or_else(|| absent.name.clone(), |display| display.title)
+    }
+}
+
+/// The acknowledgements a start was given.
+#[derive(Debug, Clone, Copy)]
+struct Acknowledged {
+    unrecorded: bool,
+    missing: bool,
+    unknown: bool,
+}
+
 /// What the acknowledgements a start was given cover.
 struct AcceptedGaps {
     unrecorded: bool,
     missing: bool,
-    reduced_confidence: bool,
+    unknown: bool,
+}
+
+impl AcceptedGaps {
+    /// Whether any acknowledged gap leaves the result unproven.
+    const fn reduce_confidence(&self) -> bool {
+        self.unrecorded || self.missing || self.unknown
+    }
+}
+
+/// The mods in `relevant` whose requirements are unrecorded, and those whose
+/// requirements cannot be known.
+pub(crate) fn requirement_gaps(
+    graph: &ModGraph,
+    relevant: &BTreeSet<PathBuf>,
+) -> (Vec<PathBuf>, Vec<IsolationUnknownRequirements>) {
+    let mut unrecorded = Vec::new();
+    let mut unknown = Vec::new();
+    for (index, entry) in graph.entries.iter().enumerate() {
+        let entry = &entry.mod_entry;
+        if !relevant.contains(&entry.logical_path) {
+            continue;
+        }
+        match graph.requirement_knowledge(index) {
+            RequirementKnowledge::Known => {}
+            RequirementKnowledge::Unrecorded => unrecorded.push(entry.logical_path.clone()),
+            RequirementKnowledge::Unknown { unprovided } => {
+                unknown.push(IsolationUnknownRequirements {
+                    path: entry.logical_path.clone(),
+                    name: entry.name.clone(),
+                    unprovided,
+                });
+            }
+        }
+    }
+    unrecorded.sort();
+    unknown.sort();
+    (unrecorded, unknown)
 }
 
 /// Refuses a start whose host or named servers have dependency gaps that
@@ -1164,8 +1373,7 @@ struct AcceptedGaps {
 fn require_acknowledged_gaps(
     plan: &IsolationPlan,
     servers: &[IsolationServerPlan],
-    accept_unrecorded: bool,
-    accept_missing: bool,
+    acknowledged: Acknowledged,
 ) -> Result<AcceptedGaps, IsolationError> {
     let missing: Vec<_> = plan
         .missing
@@ -1179,25 +1387,44 @@ fn require_acknowledged_gaps(
         .chain(servers.iter().flat_map(|server| &server.unrecorded))
         .cloned()
         .collect();
-    let unidentifiable = !plan.unidentifiable.is_empty()
-        || servers
-            .iter()
-            .any(|server| !server.unidentifiable.is_empty());
-    if !accept_missing && !missing.is_empty() {
+    let unknown: Vec<_> = plan
+        .unknown
+        .iter()
+        .chain(servers.iter().flat_map(|server| &server.unknown))
+        .map(|unknown| unknown.path.clone())
+        .collect();
+    if !acknowledged.missing && !missing.is_empty() {
         return Err(IsolationError::MissingDependencies {
             dependencies: missing,
         });
     }
-    if !accept_unrecorded && !unrecorded.is_empty() {
+    if !acknowledged.unrecorded && !unrecorded.is_empty() {
         return Err(IsolationError::UnrecordedDependencies { paths: unrecorded });
     }
-    let unrecorded = accept_unrecorded && !unrecorded.is_empty();
-    let missing = accept_missing && !missing.is_empty();
+    if !acknowledged.unknown && !unknown.is_empty() {
+        return Err(IsolationError::UnknownRequirements { paths: unknown });
+    }
+    let unrecorded = acknowledged.unrecorded && !unrecorded.is_empty();
+    let missing = acknowledged.missing && !missing.is_empty();
+    let unknown = acknowledged.unknown && !unknown.is_empty();
     Ok(AcceptedGaps {
         unrecorded,
         missing,
-        reduced_confidence: unidentifiable || unrecorded || missing,
+        unknown,
     })
+}
+
+/// Refuses a path that is not a candidate of the plan.
+fn require_candidates(plan: &IsolationPlan, paths: &[PathBuf]) -> Result<(), IsolationError> {
+    match paths.iter().find(|path| {
+        !plan
+            .candidates
+            .iter()
+            .any(|candidate| &candidate.root == *path)
+    }) {
+        Some(path) => Err(IsolationError::NotACandidate { path: path.clone() }),
+        None => Ok(()),
+    }
 }
 
 /// The search state and first round of a session over `suspects`.
@@ -1246,7 +1473,17 @@ fn advance_search(session: &mut IsolationSession, answer: RoundAnswer) {
     let next_index = current.index.saturating_add(1);
     if session.search.phase == SearchPhase::Confirmation {
         if answer == RoundAnswer::Reproduced {
+            // The outcome is the configuration that was tested, including
+            // candidates kept for this round.
+            session.search.suspects = current.enabled_roots;
             complete_search(session, IsolationConfidence::SmallestReached);
+        } else if answer == RoundAnswer::CouldNotTest {
+            // Nothing was learned, and there is no other configuration to try,
+            // so the same one is asked again once the user can test it.
+            session.current_round = Some(IsolationRound {
+                index: next_index,
+                ..current
+            });
         } else {
             // There is no smaller candidate configuration to try. Keeping the
             // round current would invite repeated answers to the same facts;
@@ -1361,6 +1598,17 @@ fn round_is_informative(
 }
 
 fn complete_search(session: &mut IsolationSession, confidence: IsolationConfidence) {
+    // A configuration that could not be tested proved nothing, so removing a
+    // remaining candidate is not known to stop the issue.
+    let untested = session
+        .history
+        .iter()
+        .any(|record| record.answer == RoundAnswer::CouldNotTest);
+    let confidence = if untested {
+        IsolationConfidence::SmallestReached
+    } else {
+        confidence
+    };
     let roots = session.search.suspects.clone();
     let enabled = session.plan.enabled_for(&roots);
     let enabled_set: BTreeSet<_> = enabled.iter().collect();
@@ -1414,6 +1662,121 @@ fn round_for(plan: &IsolationPlan, search: &SearchState, index: u32) -> Isolatio
         enabled_roots: roots,
         enabled,
         disabled,
+        kept: Vec::new(),
+    }
+}
+
+/// `round` with the candidates in `kept`, and every candidate they require,
+/// enabled as well.
+fn with_kept(plan: &IsolationPlan, mut round: IsolationRound, kept: &[PathBuf]) -> IsolationRound {
+    let closures = plan.closures();
+    let mut roots: BTreeSet<PathBuf> = round.enabled_roots.iter().cloned().collect();
+    for root in kept {
+        let Some(closure) = closures.get(root.as_path()) else {
+            continue;
+        };
+        roots.extend(
+            plan.candidates
+                .iter()
+                .filter(|candidate| closure.contains(candidate.root.as_path()))
+                .map(|candidate| candidate.root.clone()),
+        );
+    }
+    let mut kept: Vec<PathBuf> = kept
+        .iter()
+        .filter(|root| closures.contains_key(root.as_path()))
+        .cloned()
+        .collect();
+    kept.sort();
+    kept.dedup();
+    round.enabled_roots = roots.into_iter().collect();
+    round.enabled = plan.enabled_for(&round.enabled_roots);
+    let enabled: BTreeSet<_> = round.enabled.iter().collect();
+    round.disabled = plan
+        .available
+        .iter()
+        .filter(|path| !enabled.contains(path))
+        .cloned()
+        .collect();
+    round.kept = kept;
+    round
+}
+
+/// Pins `roots`, and everything they require, for the rest of the session.
+/// They stop being candidates.
+fn pin_candidates(plan: &mut IsolationPlan, roots: &[PathBuf]) {
+    let closures: BTreeMap<PathBuf, Vec<PathBuf>> = plan
+        .candidates
+        .iter()
+        .map(|candidate| (candidate.root.clone(), candidate.closure.clone()))
+        .collect();
+    for root in roots {
+        if let Some(closure) = closures.get(root) {
+            plan.pinned.push(root.clone());
+            plan.pinned_closure.extend(closure.iter().cloned());
+        }
+    }
+    plan.pinned.sort();
+    plan.pinned.dedup();
+    plan.pinned_closure.sort();
+    plan.pinned_closure.dedup();
+    let pinned: BTreeSet<&PathBuf> = plan.pinned_closure.iter().collect();
+    plan.candidates
+        .retain(|candidate| !pinned.contains(&candidate.root));
+}
+
+/// Whether the search state or `round` still treats something pinned as a
+/// candidate, or leaves something pinned disabled.
+fn violates_pins(plan: &IsolationPlan, search: &SearchState, round: &IsolationRound) -> bool {
+    let enabled: BTreeSet<&PathBuf> = round.enabled.iter().collect();
+    search
+        .suspects
+        .iter()
+        .chain(&round.enabled_roots)
+        .any(|root| plan.pinned_closure.contains(root))
+        || plan
+            .pinned_closure
+            .iter()
+            .any(|path| !enabled.contains(path))
+}
+
+/// Recomputes the round at `index` after the pins changed: pinned mods leave
+/// the suspects, and the current pass starts again over the rest.
+///
+/// Removing suspects regroups them, so a position in the old grouping names a
+/// different group in the new one. Starting the pass over asks every
+/// configuration of the new grouping that history does not already answer.
+/// Candidates kept for this round stay kept.
+fn resettle(session: &mut IsolationSession, index: u32, kept: &[PathBuf]) {
+    let pinned: BTreeSet<PathBuf> = session.plan.pinned_closure.iter().cloned().collect();
+    let search = &mut session.search;
+    search.suspects.retain(|root| !pinned.contains(root));
+    let kept: Vec<PathBuf> = kept
+        .iter()
+        .filter(|root| !pinned.contains(*root))
+        .cloned()
+        .collect();
+    let settled = if search.suspects.len() <= 1 {
+        search.granularity = search.suspects.len().max(1);
+        search.phase = SearchPhase::Confirmation;
+        search.group_index = 0;
+        Settled::Round(round_for(&session.plan, search, index))
+    } else {
+        if search.phase == SearchPhase::Confirmation {
+            search.granularity = 2;
+        }
+        search.phase = SearchPhase::Subsets;
+        search.granularity = search.granularity.clamp(2, search.suspects.len());
+        search.group_index = 0;
+        settle(&session.plan, &session.history, search, index)
+    };
+    session.suspects = session.search.suspects.clone();
+    session.granularity = session.search.granularity;
+    match settled {
+        Settled::Round(round) => {
+            session.current_round = Some(with_kept(&session.plan, round, &kept));
+        }
+        Settled::Complete(confidence) => complete_search(session, confidence),
     }
 }
 
@@ -1434,8 +1797,14 @@ fn split_groups(items: &[PathBuf], granularity: usize) -> Vec<Vec<PathBuf>> {
     groups
 }
 
+/// The earlier observation an answer cannot be reconciled with, if any.
+///
+/// The suspects always reproduce, so outside confirmation (which treats this
+/// case itself) a round enabling every suspect, possibly with mods kept for
+/// it, cannot fail to reproduce either. Round 0 stands for that premise.
 fn contradiction_for(
     history: &[IsolationRoundRecord],
+    search: &SearchState,
     current: &IsolationRound,
     answer: RoundAnswer,
 ) -> Option<RoundContradiction> {
@@ -1443,6 +1812,18 @@ fn contradiction_for(
         return None;
     }
     let conflicting_round = current.index;
+    if search.phase != SearchPhase::Confirmation
+        && !search.suspects.is_empty()
+        && search
+            .suspects
+            .iter()
+            .all(|suspect| current.enabled_roots.contains(suspect))
+    {
+        return Some(RoundContradiction {
+            reproducing_round: 0,
+            conflicting_round,
+        });
+    }
     let current: BTreeSet<_> = current.enabled.iter().collect();
     history.iter().find_map(|record| {
         if record.answer != RoundAnswer::Reproduced {
@@ -1504,10 +1885,15 @@ fn report_for(session: &IsolationSession, outcome: &IsolationOutcome) -> Isolati
         enabled: outcome.enabled.clone(),
         disabled: outcome.disabled.clone(),
         rounds: session.history.len(),
+        rounds_not_tested: session
+            .history
+            .iter()
+            .filter(|record| record.answer == RoundAnswer::CouldNotTest)
+            .count(),
         confidence: outcome.confidence,
-        reduced_confidence: session.reduced_confidence,
+        reduced_confidence: session.confidence_is_reduced(),
         unrecorded: session.plan.unrecorded.clone(),
-        unidentifiable: session.plan.unidentifiable.clone(),
+        unknown: session.plan.unknown.clone(),
         missing: session.plan.missing.clone(),
         linked_servers: session
             .unchanged_linked_servers()
@@ -1698,6 +2084,7 @@ mod tests {
             pinned: Vec::new(),
             accept_unrecorded: false,
             accept_missing: false,
+            accept_unknown: false,
             linked_servers: Vec::new(),
         }
     }

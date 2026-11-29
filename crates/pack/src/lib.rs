@@ -63,6 +63,7 @@ pub mod install;
 pub mod logged_mods;
 pub mod managed;
 mod mod_ids;
+mod mod_requirements;
 pub mod modrinth;
 pub mod mutate;
 pub mod path;
@@ -102,6 +103,7 @@ pub use managed::{
     RESOURCEPACKS_DIR, SHADERPACKS_DIR, disabled_path, install_managed,
 };
 pub use mod_ids::require_distinct_mod_id;
+pub use mod_requirements::{DeclaredRequirements, ModMetadataFile, declared_requirements};
 pub use mutate::{
     ManagedMutation, ManagedMutationReport, ManagedProject, MutationRecoveryAction,
     MutationRecoveryIssue, ReplacedMod, mutate_managed, projected, unique_retired_path,

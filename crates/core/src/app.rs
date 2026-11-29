@@ -281,6 +281,9 @@ pub struct App {
     /// deliberately not persisted: a Java installed or removed between runs
     /// would make a disk cache lie, and the launcher has no way to notice.
     java: RwLock<Option<Arc<RuntimeInventory>>>,
+    /// What each jar declares it requires, kept while the jar is unchanged so
+    /// planning an isolation again does not reread every jar.
+    jar_requirements: crate::jar_requirements::JarRequirementCache,
     /// The signed-in session, for the life of the process and no longer.
     ///
     /// The Minecraft access token lives here and is written nowhere: it expires
@@ -370,6 +373,7 @@ impl App {
             curseforge: OnceLock::new(),
             curseforge_mods: OnceLock::new(),
             java: RwLock::new(None),
+            jar_requirements: crate::jar_requirements::JarRequirementCache::default(),
             session: None,
             session_only: crate::account::SessionOnlyLogin::default(),
             #[cfg(test)]
@@ -400,6 +404,7 @@ impl App {
             curseforge: OnceLock::new(),
             curseforge_mods: OnceLock::new(),
             java: RwLock::new(None),
+            jar_requirements: crate::jar_requirements::JarRequirementCache::default(),
             session: None,
             session_only: crate::account::SessionOnlyLogin::default(),
             #[cfg(test)]
@@ -1964,6 +1969,13 @@ impl App {
     /// storage API through `App` and re-open the boundary this layer closes.
     pub(crate) fn registry(&self) -> &Registry {
         &self.storage.registry
+    }
+
+    /// The jars whose declared requirements were already read.
+    pub(crate) const fn jar_requirement_cache(
+        &self,
+    ) -> &crate::jar_requirements::JarRequirementCache {
+        &self.jar_requirements
     }
 
     /// The registry, for the services in sibling modules ([`crate::launch`],

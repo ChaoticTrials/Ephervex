@@ -406,8 +406,18 @@ pub enum Command {
         pinned: Vec<PathBuf>,
         accept_unrecorded: bool,
         accept_missing: bool,
+        accept_unknown: bool,
         /// Keep every installed linked server in step with the client's rounds.
         sync_linked_servers: bool,
+    },
+    /// Enables one candidate in the current round only, or pins it for the
+    /// rest of the session.
+    AdjustIsolationRound {
+        host: InstalledHost,
+        generation: u64,
+        request: u64,
+        path: PathBuf,
+        pin: bool,
     },
     AnswerIsolation {
         host: InstalledHost,
@@ -1889,14 +1899,21 @@ pub struct IsolationData {
     pub disabled: Vec<String>,
     pub candidates: Vec<IsolationCandidateData>,
     pub unrecorded: Vec<String>,
-    pub unidentifiable: Vec<String>,
+    /// Mods whose requirements cannot be known, each with the reason.
+    pub unknown: Vec<String>,
     pub missing: Vec<String>,
+    /// The candidates the current round turns off, which can be enabled for
+    /// the round or pinned for the session.
+    pub disabled_candidates: Vec<IsolationCandidateData>,
+    /// The candidates the user kept enabled for the current round only.
+    pub kept: Vec<String>,
     /// Linked servers the session leaves alone.
     pub linked_servers: Vec<String>,
     /// Linked servers' unrecorded and missing dependencies, which joining the
     /// session needs acknowledged. Only a setup lists them.
     pub linked_unrecorded: Vec<String>,
     pub linked_missing: Vec<String>,
+    pub linked_unknown: Vec<String>,
     /// Each linked server the session keeps in step, with its current counts.
     pub followed_servers: Vec<String>,
     /// The server mods no round tests, each with its server.
@@ -4779,6 +4796,7 @@ fn run_worker(
                 pinned,
                 accept_unrecorded,
                 accept_missing,
+                accept_unknown,
                 sync_linked_servers,
             } => {
                 if refuse_while_changing(&changing, host, &events) {
@@ -4827,6 +4845,7 @@ fn run_worker(
                                 pinned,
                                 accept_unrecorded,
                                 accept_missing,
+                                accept_unknown,
                                 linked_servers,
                             },
                             &reporter,
@@ -4891,6 +4910,48 @@ fn run_worker(
                             generation,
                             true,
                             Some(&changing),
+                            &events,
+                            &refreshed_mods,
+                        );
+                    }
+                    Err(error) => {
+                        send_host_error(&events, host, HostErrorSurface::Isolation, &error);
+                    }
+                }
+                let _ = events.send(Event::IsolationSettled { request });
+            }
+            Command::AdjustIsolationRound {
+                host,
+                generation,
+                request,
+                path,
+                pin,
+            } => {
+                if refuse_isolation_while_changing(&changing, &app, host, &events) {
+                    let _ = events.send(Event::IsolationSettled { request });
+                    continue;
+                }
+                let paths = [path];
+                let adjusted = if pin {
+                    app.pin_isolation_mods(host, &paths).map(|_| ())
+                } else {
+                    app.keep_isolation_mods_this_round(host, &paths).map(|_| ())
+                };
+                match adjusted {
+                    Ok(()) => {
+                        send_isolation_state(
+                            &app,
+                            host,
+                            generation,
+                            true,
+                            Some(&changing),
+                            &events,
+                            &refreshed_mods,
+                        );
+                        send_host_mods(&app, host, &events, &refreshed_mods, false);
+                        refresh_followed_servers(
+                            &app,
+                            &followed_server_ids(&app, host),
                             &events,
                             &refreshed_mods,
                         );
@@ -8829,11 +8890,14 @@ fn inactive_isolation_data(host: InstalledHost) -> IsolationData {
         disabled: Vec::new(),
         candidates: Vec::new(),
         unrecorded: Vec::new(),
-        unidentifiable: Vec::new(),
+        unknown: Vec::new(),
         missing: Vec::new(),
+        disabled_candidates: Vec::new(),
+        kept: Vec::new(),
         linked_servers: Vec::new(),
         linked_unrecorded: Vec::new(),
         linked_missing: Vec::new(),
+        linked_unknown: Vec::new(),
         followed_servers: Vec::new(),
         untested_server_mods: Vec::new(),
         led_by: String::new(),
@@ -8884,7 +8948,7 @@ fn isolation_plan_data(host: InstalledHost, plan: &IsolationPlan) -> IsolationDa
     data.basis = Some(isolation_plan_basis(plan));
     data.candidates = candidates;
     data.unrecorded = isolation_mod_list(&plan.unrecorded);
-    data.unidentifiable = isolation_mod_list(&plan.unidentifiable);
+    data.unknown = isolation_unknown_list(&plan.unknown);
     data.missing = isolation_missing_list(&plan.missing);
     // Only an installed server can be kept in step, so only those are offered.
     data.linked_servers = plan
@@ -8908,6 +8972,16 @@ fn isolation_plan_data(host: InstalledHost, plan: &IsolationPlan) -> IsolationDa
         .iter()
         .flat_map(|server| {
             isolation_missing_list(&server.missing)
+                .into_iter()
+                .map(|row| format!("{}: {row}", server.name))
+        })
+        .collect();
+    data.linked_unknown = plan
+        .linked_servers
+        .iter()
+        .filter(|server| server.installed)
+        .flat_map(|server| {
+            isolation_unknown_list(&server.unknown)
                 .into_iter()
                 .map(|row| format!("{}: {row}", server.name))
         })
@@ -8978,7 +9052,7 @@ fn isolation_session_data(session: &IsolationSession) -> IsolationData {
                 usize::try_from(round.index).unwrap_or(usize::MAX),
                 round.granularity,
                 isolation_mod_list(&round.enabled),
-                isolation_mod_list(&round.disabled),
+                isolation_untested_disabled(&session.plan, round),
                 String::new(),
                 Vec::new(),
             )
@@ -9025,6 +9099,7 @@ fn isolation_session_data(session: &IsolationSession) -> IsolationData {
             },
         );
     let (followed_servers, untested_server_mods) = followed_server_lines_of(session);
+    let (disabled_candidates, kept) = isolation_round_choices(session);
     IsolationData {
         host,
         host_kind,
@@ -9036,15 +9111,18 @@ fn isolation_session_data(session: &IsolationSession) -> IsolationData {
         disabled,
         candidates: Vec::new(),
         unrecorded: isolation_mod_list(&session.plan.unrecorded),
-        unidentifiable: isolation_mod_list(&session.plan.unidentifiable),
+        unknown: isolation_unknown_list(&session.plan.unknown),
         missing: Vec::new(),
+        disabled_candidates,
+        kept,
         linked_servers: unchanged_linked_servers(session),
         linked_unrecorded: Vec::new(),
         linked_missing: Vec::new(),
+        linked_unknown: Vec::new(),
         followed_servers,
         untested_server_mods,
         led_by: String::new(),
-        reduced_confidence: session.reduced_confidence,
+        reduced_confidence: session.confidence_is_reduced(),
         confidence,
         remaining_candidates,
         pinned,
@@ -9078,6 +9156,7 @@ fn isolation_history(session: &IsolationSession) -> Vec<String> {
                         Arg::from(lookup(match record.answer {
                             RoundAnswer::Reproduced => "gui-isolation-issue-present",
                             RoundAnswer::DidNotReproduce => "gui-isolation-issue-gone",
+                            RoundAnswer::CouldNotTest => "gui-isolation-could-not-test",
                         })),
                     ),
                     ("kind", Arg::from(record.round.kind.as_str())),
@@ -9100,7 +9179,7 @@ fn isolation_report_data(host: InstalledHost, report: &IsolationReport) -> Isola
     data.pinned = isolation_pinned_result(report);
     data.required_dependencies = isolation_mod_list(&report.required_dependencies);
     data.unrecorded = isolation_mod_list(&report.unrecorded);
-    data.unidentifiable = isolation_mod_list(&report.unidentifiable);
+    data.unknown = isolation_unknown_list(&report.unknown);
     data.missing = isolation_missing_list(&report.missing);
     data.linked_servers = report
         .linked_servers
@@ -9180,14 +9259,117 @@ fn isolation_mod_display(path: &Path) -> String {
         .into_owned()
 }
 
-fn isolation_missing_list(missing: &[ephervex_core::IsolationMissingDependency]) -> Vec<String> {
-    let mut rows: Vec<_> = missing
+/// A mod's name and file, or only the file when the name is the file's.
+fn isolation_mod_named(name: &str, path: &Path) -> String {
+    let file = isolation_mod_display(path);
+    if name.is_empty() || name == file {
+        file
+    } else {
+        format!("{name} ({file})")
+    }
+}
+
+/// Each mod whose requirements are unknown, with why.
+fn isolation_unknown_list(unknown: &[ephervex_core::IsolationUnknownRequirements]) -> Vec<String> {
+    let mut rows: Vec<_> = unknown
         .iter()
-        .map(|missing| {
+        .map(|unknown| {
+            let named = Arg::from(isolation_mod_named(&unknown.name, &unknown.path));
+            if unknown.unprovided.is_empty() {
+                lookup_args("gui-isolation-unknown-no-metadata", [("mod", named)])
+            } else {
+                lookup_args(
+                    "gui-isolation-unknown-unprovided",
+                    [
+                        ("mod", named),
+                        ("ids", Arg::from(unknown.unprovided.join(", "))),
+                    ],
+                )
+            }
+        })
+        .collect();
+    rows.sort_by_key(|row| (row.to_lowercase(), row.clone()));
+    rows
+}
+
+/// The files a round turns off that are not tested candidates. The candidates
+/// are listed apart, with what can be done to them.
+fn isolation_untested_disabled(
+    plan: &IsolationPlan,
+    round: &ephervex_core::IsolationRound,
+) -> Vec<String> {
+    let untested: Vec<PathBuf> = round
+        .disabled
+        .iter()
+        .filter(|path| {
+            !plan
+                .candidates
+                .iter()
+                .any(|candidate| &candidate.root == *path)
+        })
+        .cloned()
+        .collect();
+    isolation_mod_list(&untested)
+}
+
+/// The candidates the current round turns off, and those kept on for it only.
+fn isolation_round_choices(
+    session: &IsolationSession,
+) -> (Vec<IsolationCandidateData>, Vec<String>) {
+    session
+        .current_round
+        .as_ref()
+        .map_or_else(Default::default, |round| {
+            (
+                isolation_disabled_candidates(&session.plan, round),
+                isolation_mod_list(&round.kept),
+            )
+        })
+}
+
+/// The candidates a round turns off, by name.
+fn isolation_disabled_candidates(
+    plan: &IsolationPlan,
+    round: &ephervex_core::IsolationRound,
+) -> Vec<IsolationCandidateData> {
+    let mut rows: Vec<_> = plan
+        .candidates
+        .iter()
+        .filter(|candidate| round.disabled.contains(&candidate.root))
+        .map(|candidate| IsolationCandidateData {
+            path: crate::mod_path_key::encode(&candidate.root),
+            display_path: isolation_mod_display(&candidate.root),
+            name: candidate.name.clone(),
+        })
+        .collect();
+    rows.sort_by(|left, right| {
+        left.name
+            .to_lowercase()
+            .cmp(&right.name.to_lowercase())
+            .then_with(|| left.path.cmp(&right.path))
+    });
+    rows
+}
+
+/// One row per mod with missing requirements: its name, its file, and what
+/// it needs.
+fn isolation_missing_list(missing: &[ephervex_core::IsolationMissingDependency]) -> Vec<String> {
+    let mut by_mod: BTreeMap<&Path, (&str, Vec<&str>)> = BTreeMap::new();
+    for missing in missing {
+        let (_, dependencies) = by_mod
+            .entry(&missing.required_by)
+            .or_insert((missing.required_by_name.as_str(), Vec::new()));
+        if !dependencies.contains(&missing.dependency.as_str()) {
+            dependencies.push(&missing.dependency);
+        }
+    }
+    let mut rows: Vec<_> = by_mod
+        .into_iter()
+        .map(|(path, (name, dependencies))| {
             format!(
                 "{}: {}",
-                isolation_mod_display(&missing.required_by),
-                missing.dependency
+                isolation_mod_named(name, path),
+                dependencies.join(", ")
             )
         })
         .collect();
@@ -16196,9 +16378,10 @@ mod tests {
             available: logical(&["mods/zeta.jar", "mods/Alpha.jar"]),
             initially_enabled: logical(&["mods/zeta.jar", "mods/Alpha.jar"]),
             unrecorded: logical(&["mods/zeta.jar", "mods/Alpha.jar"]),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: vec![ephervex_core::IsolationMissingDependency {
                 required_by: PathBuf::from("mods/zeta.jar"),
+                required_by_name: "Zeta".to_owned(),
                 dependency: "library".to_owned(),
             }],
             linked_servers: Vec::new(),
@@ -16215,7 +16398,7 @@ mod tests {
             ]
         );
         assert_eq!(data.unrecorded, ["Alpha.jar", "zeta.jar"]);
-        assert_eq!(data.missing, ["zeta.jar: library"]);
+        assert_eq!(data.missing, ["Zeta (zeta.jar): library"]);
     }
 
     #[cfg(unix)]
@@ -16232,7 +16415,7 @@ mod tests {
             available: vec![odd.clone()],
             initially_enabled: vec![odd.clone()],
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
             linked_servers: Vec::new(),
         };
@@ -16248,7 +16431,7 @@ mod tests {
             name: name.to_owned(),
             installed,
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
         };
         let plan = IsolationPlan {
@@ -16258,7 +16441,7 @@ mod tests {
             available: Vec::new(),
             initially_enabled: Vec::new(),
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
             linked_servers: vec![server("Ready", true), server("Pending", false)],
         };
@@ -16278,7 +16461,7 @@ mod tests {
             available: logical(&["mods/a.jar", "mods/b.jar"]),
             initially_enabled: logical(enabled),
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
             linked_servers: Vec::new(),
         };
@@ -16308,10 +16491,11 @@ mod tests {
             enabled: logical(&["mods/b.jar", "mods/API.jar", "mods/a.jar"]),
             disabled: logical(&["mods/Zed.jar", "mods/ace.jar"]),
             rounds: 3,
+            rounds_not_tested: 0,
             confidence: ephervex_core::IsolationConfidence::OneMinimal,
             reduced_confidence: false,
             unrecorded: Vec::new(),
-            unidentifiable: Vec::new(),
+            unknown: Vec::new(),
             missing: Vec::new(),
             linked_servers: Vec::new(),
             servers: Vec::new(),

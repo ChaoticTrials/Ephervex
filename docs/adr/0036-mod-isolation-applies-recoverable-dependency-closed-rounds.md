@@ -18,7 +18,22 @@ state and an exact way back to the state that existed before it began.
 ## Decision
 
 The unit of isolation is a candidate root together with its complete transitive
-required-dependency closure from the same graph used by ordinary mod toggles.
+required-dependency closure. The graph is the one ordinary mod toggles use, with
+the requirements each jar declares added to it. Forge and NeoForge enforce what a
+jar's own metadata declares, so a closure built from catalog relations alone can
+leave out a library the loader requires, and a catalog relation never crosses
+catalogs (ADR 0037). Isolation therefore reads, from every present jar, the
+metadata file the host's loader reads (`neoforge.mods.toml` on NeoForge from
+Minecraft 1.20.5, otherwise `mods.toml`), including jars packed inside it, and
+maps each required mod id to one jar. When several jars provide an id, every
+requirer is mapped to the same jar, chosen as an enabled jar, then one declaring
+the id itself, then the one providing the most ids, then path order, so the
+requirements stay one plain graph and closures stay transitive. For a jar whose
+metadata was read, the jar decides absence: a catalog relation no jar here
+satisfies is not reported as missing, since across catalogs it usually names an
+installed mod by another project id. Catalog relations that a present jar
+satisfies still add to the closure. The catalog-based
+relation views keep using catalog relations only.
 Every enabled mod outside the pinned closure is a candidate, including one that
 another candidate requires. A required edge says which configurations are
 valid, not that the required mod cannot be the cause, and Ephervex does not
@@ -59,10 +74,16 @@ One session belongs to one client or one server. A client session lists its
 linked servers and changes only the installed ones its request names, as
 described below. Missing required dependencies and refreshable but unrecorded
 dependency knowledge each require an explicit reduced-confidence
-acknowledgement, and a named server's gaps count the same way. Unidentifiable jars cannot be refreshed,
-so they remain independent candidates and make the result reduced-confidence.
+acknowledgement, and a named server's gaps count the same way. A mod whose
+requirements cannot be known, because its jar declares nothing the loader reads
+and no catalog recorded its relations, or because it requires a mod id no jar
+provides, needs an acknowledgement as well. The command line takes one flag per
+kind of gap; the desktop shows every gap and asks for one acknowledgement
+covering all of them. Such a mod is never presented as an
+independent candidate: it is listed with the reason, tested only after the
+acknowledgement, and the result is reduced-confidence.
 
-The session is a compact version-1 document at
+The session is a compact version-2 document at
 `<host>/.launcher/isolation.json`. It records the safety snapshot, plan, search
 state, exact intended round, complete answered-round history, contradiction,
 and outcome. The document is atomically replaced before its intended
@@ -74,12 +95,31 @@ rewritten. An answer is refused while the host does not have the round's mods,
 because it would describe a configuration that was not tested. The desktop
 reconciles whenever it reads an active session; a running host or a failed
 reapplication leaves the session untouched and blocks answers, undo, and finish
-until a retry succeeds. The version stays at 1 under ADR 0033's pre-1.0 policy, and a
-newer document is rejected.
+until a retry succeeds. A version-1 document is still read, and a newer
+document is rejected.
 
 Each history entry retains the exact configuration, answer, timestamp, and
 pre-answer search state. Undo restores that state and reapplies that exact
-round. A non-reproducing answer for a superset of an earlier reproducing
+round.
+
+A round whose launch failed, for example because the game reported a missing
+requirement, can be answered as not testable. That answer narrows nothing: the
+search moves on as after a non-reproducing round, but the round is never used to
+skip a later configuration or to detect a contradiction, and the result is
+reduced-confidence and never claims to be one-minimal. A confirmation round
+answered that way is asked again.
+While a round waits, the user can enable a candidate for that round only, which
+adds the candidate's closure to the round's configuration and keeps the answer
+describing the configuration as changed, or pin a candidate for the rest of the
+session. A pin adds the candidate's closure to the pinned closure, removes the
+pinned candidates from the suspects, and starts the current pass again over the
+rest, since removing suspects regroups them; configurations history already
+answers are skipped as usual. Pins hold across undo: a restored round that
+predates a pin is recomputed the same way, with the pinned mods enabled. A round
+whose enabled candidates, with those kept for it, cover every suspect cannot
+fail to reproduce, so answering that it did records a contradiction. A
+confirmation round that reproduced with kept candidates keeps them in the
+outcome. A non-reproducing answer for a superset of an earlier reproducing
 configuration records a contradiction and stops progression; it is not
 silently resolved.
 
@@ -167,8 +207,11 @@ cancel re-enables the mods the plan recorded as initially enabled.
   and CLI distinguish it from a smallest testable zero- or one-candidate result.
 - A remaining candidate is not a unique culprit when pinned roots stayed in
   every round. Result presentation names those untested pinned roots separately.
-- Results based on missing, unrecorded, or unidentifiable dependency
-  information are explicitly unproven.
+- Results based on missing, unrecorded, or unknown dependency information, or
+  on rounds that could not be tested, are explicitly unproven.
+- Requirements read from jars need no network and no catalog, so isolation
+  works for imported, hand-copied, and override jars, and across mods that
+  different catalogs recognized.
 - The session document makes an interrupted workflow visible after restart and
   gives resume one authoritative intended configuration.
 - Cancel and finish have deliberately different recovery semantics. Cancel

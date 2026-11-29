@@ -202,10 +202,36 @@ impl HeaderBudget {
     }
 }
 
-/// The archive file as `zip` sees it, with [`HeaderBudget`] applied.
+/// Where an archive's bytes come from.
+#[derive(Debug)]
+enum ArchiveSource {
+    File(File),
+    /// An archive held in memory, such as a jar packed inside another jar.
+    Memory(io::Cursor<Vec<u8>>),
+}
+
+impl Read for ArchiveSource {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::File(file) => file.read(buf),
+            Self::Memory(cursor) => cursor.read(buf),
+        }
+    }
+}
+
+impl Seek for ArchiveSource {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        match self {
+            Self::File(file) => file.seek(position),
+            Self::Memory(cursor) => cursor.seek(position),
+        }
+    }
+}
+
+/// The archive as `zip` sees it, with [`HeaderBudget`] applied.
 #[derive(Debug)]
 struct BudgetedFile {
-    file: File,
+    file: ArchiveSource,
     budget: Arc<HeaderBudget>,
 }
 
@@ -292,6 +318,20 @@ impl PackArchive {
             path: path.to_path_buf(),
             source,
         })?;
+        Self::open_source(path, ArchiveSource::File(file), limits)
+    }
+
+    /// Opens an archive already read into memory, under the same limits as
+    /// one on disk. `label` names it in errors, since it has no path of its own.
+    pub(crate) fn open_in_memory(
+        label: &Path,
+        bytes: Vec<u8>,
+        limits: ExtractionLimits,
+    ) -> PackResult<Self> {
+        Self::open_source(label, ArchiveSource::Memory(io::Cursor::new(bytes)), limits)
+    }
+
+    fn open_source(path: &Path, file: ArchiveSource, limits: ExtractionLimits) -> PackResult<Self> {
         let budget = HeaderBudget::new(limits.max_entries);
         let opened = ZipArchive::new(BudgetedFile {
             file,
@@ -1622,7 +1662,7 @@ mod tests {
     /// How many central directory headers `zip` parses before the budget stops it.
     fn headers_parsed_before_refusal(path: &Path, max_entries: u64) -> (bool, u64) {
         let budget = HeaderBudget::new(max_entries);
-        let file = File::open(path).expect("open archive");
+        let file = ArchiveSource::File(File::open(path).expect("open archive"));
         let opened = ZipArchive::new(BudgetedFile {
             file,
             budget: Arc::clone(&budget),

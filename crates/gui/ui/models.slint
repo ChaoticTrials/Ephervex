@@ -982,11 +982,14 @@ export struct HostView {
     isolation-enabled: [string],
     isolation-disabled: [string],
     isolation-unrecorded: [string],
-    isolation-unidentifiable: [string],
+    isolation-unknown: [string],
     isolation-missing: [string],
+    isolation-disabled-candidates: [IsolationCandidateRow],
+    isolation-kept: [string],
     isolation-linked-servers: [string],
     isolation-linked-unrecorded: [string],
     isolation-linked-missing: [string],
+    isolation-linked-unknown: [string],
     isolation-followed-servers: [string],
     isolation-untested-server-mods: [string],
     // The client whose isolation session owns this server, or empty.
@@ -1002,6 +1005,7 @@ export struct HostView {
     isolation-reduced-confidence: bool,
     isolation-accept-unrecorded: bool,
     isolation-accept-missing: bool,
+    isolation-accept-unknown: bool,
     isolation-query: string,
     // Why the newest isolation change the user made on this host was refused.
     isolation-error: string,

@@ -11,7 +11,7 @@ use ephervex_gui::ui::{
 };
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use i_slint_backend_testing::{
-    AccessibleRole, ElementHandle, ElementQuery, TestingBackend, TestingBackendOptions,
+    AccessibleRole, ElementHandle, TestingBackend, TestingBackendOptions,
 };
 use slint::platform::PointerEventButton;
 use slint::{ComponentHandle, ModelRc, PhysicalSize, SharedString, VecModel};
@@ -50,7 +50,7 @@ fn tab(ui: &AppWindow, label: &str) -> ElementHandle {
 }
 
 #[test]
-fn setup_requires_each_reduced_confidence_acknowledgement() {
+fn setup_lists_every_gap_under_one_acknowledgement() {
     let ui = window();
     client_workspace(&ui);
     support::set_surface(&ui, 1, "Isolation");
@@ -78,7 +78,8 @@ fn setup_requires_each_reduced_confidence_acknowledgement() {
         view.isolation_unrecorded = strings(&["mods/unrecorded.jar"]);
     });
     support::update_host(&ui, 0, |view| {
-        view.isolation_unidentifiable = strings(&["mods/unidentified.jar"]);
+        view.isolation_unknown =
+            strings(&["ribbits.jar: requires geckolib, which no mod here provides"]);
     });
     support::update_host(&ui, 0, |view| {
         view.isolation_missing = strings(&["mods/b.jar: required-library"]);
@@ -89,23 +90,29 @@ fn setup_requires_each_reduced_confidence_acknowledgement() {
     assert!(visible(&ui, "b.jar"));
     assert!(!visible(&ui, "mods/b.jar"));
     assert!(visible(&ui, "mods/unrecorded.jar"));
-    assert!(visible(&ui, "mods/unidentified.jar"));
+    assert!(visible(
+        &ui,
+        "ribbits.jar: requires geckolib, which no mod here provides"
+    ));
     assert!(visible(&ui, &lookup("gui-isolation-unrecorded-detail")));
-    assert!(visible(&ui, &lookup("gui-isolation-accept-unrecorded")));
-    assert!(visible(&ui, &lookup("gui-isolation-accept-missing")));
+    assert_eq!(
+        ElementHandle::find_by_accessible_label(&ui, &lookup("gui-isolation-accept-gaps"))
+            .filter(|element| element.accessible_role() == Some(AccessibleRole::Checkbox))
+            .count(),
+        1,
+        "one acknowledgement covers every gap"
+    );
     assert!(
         !button(&ui, "gui-isolation-start")
             .accessible_enabled()
             .expect("the start button reports whether it is enabled")
     );
 
-    support::update_host(&ui, 0, |view| view.isolation_accept_unrecorded = true);
-    assert!(
-        !button(&ui, "gui-isolation-start")
-            .accessible_enabled()
-            .expect("the start button reports whether it is enabled")
-    );
-    support::update_host(&ui, 0, |view| view.isolation_accept_missing = true);
+    support::update_host(&ui, 0, |view| {
+        view.isolation_accept_unrecorded = true;
+        view.isolation_accept_missing = true;
+        view.isolation_accept_unknown = true;
+    });
     assert!(
         button(&ui, "gui-isolation-start")
             .accessible_enabled()
@@ -131,8 +138,10 @@ fn setup_on(ui: &AppWindow, server_host: bool, running: bool) {
     });
     support::update_host(ui, 0, |view| view.isolation_missing = strings(&[]));
     support::update_host(ui, 0, |view| view.isolation_unrecorded = strings(&[]));
+    support::update_host(ui, 0, |view| view.isolation_unknown = strings(&[]));
     support::update_host(ui, 0, |view| view.isolation_accept_missing = false);
     support::update_host(ui, 0, |view| view.isolation_accept_unrecorded = false);
+    support::update_host(ui, 0, |view| view.isolation_accept_unknown = false);
     ui.set_host_busy_kind("".into());
     ui.set_host_busy_id("".into());
     settle(ui);
@@ -147,42 +156,11 @@ fn start_enabled(ui: &AppWindow) -> bool {
 fn blockers_shown(ui: &AppWindow) -> Vec<&'static str> {
     [
         "gui-isolation-start-blocked-running",
-        "gui-isolation-start-blocked-missing",
-        "gui-isolation-start-blocked-unrecorded",
+        "gui-isolation-start-blocked-gaps",
     ]
     .into_iter()
     .filter(|message| visible(ui, &lookup(message)))
     .collect()
-}
-
-/// Every text shown between the given acknowledgement and the Start row, where
-/// the setup tells the user what Start is waiting for.
-fn notes_beside_start(ui: &AppWindow, acknowledgement: &str) -> Vec<String> {
-    let label = lookup(acknowledgement);
-    let top = ElementHandle::find_by_accessible_label(ui, &label)
-        .map(|element| element.absolute_position().y + element.size().height)
-        .fold(f32::MIN, f32::max);
-    let start = button(ui, "gui-isolation-start");
-    let cancel = button(ui, "gui-cancel");
-    let (left, right) = (
-        cancel.absolute_position().x,
-        start.absolute_position().x + start.size().width,
-    );
-    ElementQuery::from_root(ui)
-        .match_accessible_role(AccessibleRole::Text)
-        .find_all()
-        .into_iter()
-        .filter(|text| {
-            let (position, size) = (text.absolute_position(), text.size());
-            size.width > 0.0
-                && position.y >= top
-                && position.y + size.height <= start.absolute_position().y
-                && position.x >= left
-                && position.x + size.width <= right
-        })
-        .filter_map(|text| text.accessible_label().map(|label| label.to_string()))
-        .filter(|label| !label.is_empty())
-        .collect()
 }
 
 /// The switch for an acknowledgement, which must be on screen and usable.
@@ -228,11 +206,8 @@ fn unrecorded_dependency_information_waits_for_a_visible_acknowledgement() {
         settle(&ui);
 
         assert!(!start_enabled(&ui), "server: {server_host}");
-        assert_eq!(
-            blockers_shown(&ui),
-            ["gui-isolation-start-blocked-unrecorded"]
-        );
-        acknowledgement(&ui, "gui-isolation-accept-unrecorded").invoke_accessible_default_action();
+        assert_eq!(blockers_shown(&ui), ["gui-isolation-start-blocked-gaps"]);
+        acknowledgement(&ui, "gui-isolation-accept-gaps").invoke_accessible_default_action();
         settle(&ui);
 
         assert!(support::host(&ui, 0).isolation_accept_unrecorded);
@@ -249,7 +224,7 @@ fn the_acknowledgement_label_is_part_of_its_switch() {
         view.isolation_unrecorded = strings(&["unrecorded.jar"]);
     });
     settle(&ui);
-    ElementHandle::find_by_accessible_label(&ui, &lookup("gui-isolation-accept-unrecorded"))
+    ElementHandle::find_by_accessible_label(&ui, &lookup("gui-isolation-accept-gaps"))
         .find(|element| element.accessible_role() == Some(AccessibleRole::Text))
         .expect("the acknowledgement's label is shown")
         .mock_single_click(PointerEventButton::Left);
@@ -259,28 +234,36 @@ fn the_acknowledgement_label_is_part_of_its_switch() {
 }
 
 #[test]
-fn missing_dependencies_block_start_with_their_own_reason_until_acknowledged() {
+fn every_gap_waits_for_one_acknowledgement_that_stays_in_place() {
     let ui = window();
     for server_host in [false, true] {
         setup_on(&ui, server_host, false);
         support::update_host(&ui, 0, |view| {
-            view.isolation_missing = strings(&["feature.jar: library"]);
-        });
-        support::update_host(&ui, 0, |view| {
+            view.isolation_missing = strings(&["Feature (feature.jar): library"]);
             view.isolation_unrecorded = strings(&["unrecorded.jar"]);
+            view.isolation_unknown =
+                strings(&["Fabric (fabric.jar): its jar declares nothing this loader reads"]);
         });
-        settle(&ui);
-        assert_eq!(blockers_shown(&ui), ["gui-isolation-start-blocked-missing"]);
-
-        acknowledgement(&ui, "gui-isolation-accept-unrecorded").invoke_accessible_default_action();
         settle(&ui);
         assert!(!start_enabled(&ui), "server: {server_host}");
-        assert_eq!(blockers_shown(&ui), ["gui-isolation-start-blocked-missing"]);
+        assert_eq!(blockers_shown(&ui), ["gui-isolation-start-blocked-gaps"]);
+        let before = acknowledgement(&ui, "gui-isolation-accept-gaps").absolute_position();
 
-        acknowledgement(&ui, "gui-isolation-accept-missing").invoke_accessible_default_action();
+        acknowledgement(&ui, "gui-isolation-accept-gaps").invoke_accessible_default_action();
         settle(&ui);
+        let host = support::host(&ui, 0);
+        assert!(
+            host.isolation_accept_missing
+                && host.isolation_accept_unrecorded
+                && host.isolation_accept_unknown
+        );
         assert!(start_enabled(&ui), "server: {server_host}");
         assert!(blockers_shown(&ui).is_empty());
+        assert_eq!(
+            acknowledgement(&ui, "gui-isolation-accept-gaps").absolute_position(),
+            before,
+            "the switch moved when its note went away"
+        );
     }
 }
 
@@ -295,18 +278,21 @@ fn a_linked_servers_gaps_wait_for_an_acknowledgement_only_once_it_joins_the_sess
     settle(&ui);
     assert!(start_enabled(&ui), "a server that stays out adds no gap");
     assert!(!visible(&ui, "Linked: unrecorded.jar"));
+    let before = acknowledgement(&ui, "gui-isolation-sync-linked").absolute_position();
 
     acknowledgement(&ui, "gui-isolation-sync-linked").invoke_accessible_default_action();
     settle(&ui);
+    assert_eq!(
+        acknowledgement(&ui, "gui-isolation-sync-linked").absolute_position(),
+        before,
+        "the switch moved when the gaps it brought in were listed"
+    );
 
     assert!(support::host(&ui, 0).isolation_sync_linked_servers);
     assert!(visible(&ui, "Linked: unrecorded.jar"));
     assert!(!start_enabled(&ui));
-    assert_eq!(
-        blockers_shown(&ui),
-        ["gui-isolation-start-blocked-unrecorded"]
-    );
-    acknowledgement(&ui, "gui-isolation-accept-unrecorded").invoke_accessible_default_action();
+    assert_eq!(blockers_shown(&ui), ["gui-isolation-start-blocked-gaps"]);
+    acknowledgement(&ui, "gui-isolation-accept-gaps").invoke_accessible_default_action();
     settle(&ui);
     assert!(start_enabled(&ui));
 }
@@ -322,7 +308,7 @@ fn starting_passes_the_choice_to_keep_linked_servers_in_step() {
     settle(&ui);
     let started = Rc::new(RefCell::new(None));
     let sink = Rc::clone(&started);
-    ui.on_start_isolation(move |_, _, unrecorded, missing, linked| {
+    ui.on_start_isolation(move |_, _, unrecorded, missing, _unknown, linked| {
         *sink.borrow_mut() = Some((unrecorded, missing, linked));
     });
 
@@ -406,10 +392,7 @@ fn a_start_in_progress_disables_start_and_shows_only_its_progress() {
             view.isolation_unrecorded = strings(&["unrecorded.jar"]);
         });
         settle(&ui);
-        assert_eq!(
-            notes_beside_start(&ui, "gui-isolation-accept-unrecorded"),
-            [lookup("gui-isolation-start-blocked-unrecorded")]
-        );
+        assert_eq!(blockers_shown(&ui), ["gui-isolation-start-blocked-gaps"]);
         support::update_host(&ui, 0, |view| view.isolation_accept_unrecorded = true);
         let (kind, id) = if server_host {
             ("server", "server")
@@ -429,11 +412,6 @@ fn a_start_in_progress_disables_start_and_shows_only_its_progress() {
         );
         assert!(visible(&ui, "Creating the safety snapshot"));
         assert!(blockers_shown(&ui).is_empty(), "server: {server_host}");
-        assert_eq!(
-            notes_beside_start(&ui, "gui-isolation-accept-unrecorded"),
-            Vec::<String>::new(),
-            "server: {server_host}"
-        );
 
         ui.set_host_busy_kind("".into());
         ui.set_host_busy_id("".into());
@@ -471,6 +449,70 @@ fn canceling_setup_stays_on_the_isolation_tab() {
 }
 
 #[test]
+fn unknown_requirements_wait_for_the_gaps_acknowledgement() {
+    let ui = window();
+    for server_host in [false, true] {
+        setup_on(&ui, server_host, false);
+        support::update_host(&ui, 0, |view| {
+            view.isolation_unknown =
+                strings(&["croptopia.jar: declares nothing this loader reads"]);
+        });
+        settle(&ui);
+        assert!(!start_enabled(&ui), "server: {server_host}");
+        assert_eq!(blockers_shown(&ui), ["gui-isolation-start-blocked-gaps"]);
+        assert!(visible(&ui, &lookup("gui-isolation-unknown-detail")));
+
+        acknowledgement(&ui, "gui-isolation-accept-gaps").invoke_accessible_default_action();
+        settle(&ui);
+        assert!(start_enabled(&ui), "server: {server_host}");
+        assert!(blockers_shown(&ui).is_empty());
+    }
+}
+
+#[test]
+fn a_tested_mod_a_round_turned_off_can_be_enabled_for_the_round_or_pinned() {
+    let ui = window();
+    client_workspace(&ui);
+    support::set_surface(&ui, 1, "Isolation");
+    support::update_host(&ui, 0, |view| view.isolation_phase = "round".into());
+    support::update_host(&ui, 0, |view| view.isolation_round = 2);
+    support::update_host(&ui, 0, |view| {
+        view.isolation_disabled_candidates =
+            ModelRc::new(VecModel::from(vec![IsolationCandidateRow {
+                path: "mods/geckolib.jar".into(),
+                display_path: "geckolib.jar".into(),
+                name: "GeckoLib".into(),
+                selected: false,
+            }]));
+    });
+    support::update_host(&ui, 0, |view| {
+        view.isolation_kept = strings(&["ribbits.jar"]);
+    });
+    settle(&ui);
+
+    assert!(visible(&ui, "GeckoLib"));
+    assert!(visible(&ui, "ribbits.jar"));
+    assert!(visible(&ui, &lookup("gui-isolation-disabled-detail")));
+    let adjusted = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&adjusted);
+    ui.on_adjust_isolation_round(move |_, _, path, pin| {
+        recorded.borrow_mut().push((path.to_string(), pin));
+    });
+    let named = |message: &str| lookup_args(message, [("value", Arg::from("GeckoLib"))]);
+    labeled_button(&ui, &named("gui-isolation-enable-this-round-for"))
+        .mock_single_click(PointerEventButton::Left);
+    labeled_button(&ui, &named("gui-isolation-keep-every-round-for"))
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        *adjusted.borrow(),
+        [
+            ("mods/geckolib.jar".to_owned(), false),
+            ("mods/geckolib.jar".to_owned(), true),
+        ]
+    );
+}
+
+#[test]
 fn detailed_round_names_the_exact_configuration_and_records_either_answer() {
     let ui = window();
     client_workspace(&ui);
@@ -497,6 +539,8 @@ fn detailed_round_names_the_exact_configuration_and_records_either_answer() {
     assert_eq!(&*answer.borrow(), "gone");
     button(&ui, "gui-isolation-issue-present").mock_single_click(PointerEventButton::Left);
     assert_eq!(&*answer.borrow(), "present");
+    button(&ui, "gui-isolation-could-not-test").mock_single_click(PointerEventButton::Left);
+    assert_eq!(&*answer.borrow(), "untested");
 }
 
 #[test]

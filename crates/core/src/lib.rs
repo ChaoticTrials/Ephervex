@@ -53,6 +53,7 @@ pub mod isolation;
 mod isolation_servers;
 pub mod issue_link;
 pub mod issue_summary;
+mod jar_requirements;
 pub mod java_choices;
 pub mod java_failure;
 pub mod java_install;
@@ -159,7 +160,7 @@ pub use isolation::{
     IsolationLinkedServer, IsolationMissingDependency, IsolationOutcome, IsolationPlan,
     IsolationReconciliation, IsolationReport, IsolationRequest, IsolationResultCandidate,
     IsolationRound, IsolationRoundKind, IsolationRoundRecord, IsolationSession, IsolationStep,
-    RoundAnswer, RoundContradiction,
+    IsolationUnknownRequirements, RoundAnswer, RoundContradiction,
 };
 pub use isolation_servers::{
     IsolationFollowedServer, IsolationLeader, IsolationServerConfiguration, IsolationServerMod,

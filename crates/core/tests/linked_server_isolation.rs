@@ -151,6 +151,7 @@ impl Pair {
             pinned: Vec::new(),
             accept_unrecorded: false,
             accept_missing: false,
+            accept_unknown: false,
             linked_servers: vec![self.server],
         }
     }
@@ -352,6 +353,7 @@ fn a_followed_server_refuses_its_own_changes_while_the_client_session_runs() {
                 pinned: Vec::new(),
                 accept_unrecorded: true,
                 accept_missing: true,
+                accept_unknown: false,
                 linked_servers: Vec::new(),
             },
             &CancellationToken::new()
@@ -430,6 +432,7 @@ fn a_server_with_its_own_session_cannot_join_a_client_session() {
             pinned: Vec::new(),
             accept_unrecorded: true,
             accept_missing: true,
+            accept_unknown: false,
             linked_servers: Vec::new(),
         },
         &CancellationToken::new(),

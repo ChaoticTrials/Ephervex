@@ -30,6 +30,47 @@ export component IsolationFilePanel inherits Rectangle {
     }
 }
 
+// What a round turns off. A tested mod can be enabled for this round only or
+// pinned for the session, for a round that cannot start without it.
+export component IsolationDisabledPanel inherits Rectangle {
+    in property <[IsolationCandidateRow]> candidates;
+    // Disabled files that are not tested, such as mods that were off before.
+    in property <[string]> items;
+    in property <bool> enabled;
+    in property <string> hint;
+    callback enable-this-round(string);
+    callback pin(string);
+    border-radius: Theme.card-radius;
+    border-width: Theme.strong-border-width;
+    border-color: Theme.border;
+    background: Theme.surface;
+    VerticalLayout {
+        padding: 10px;
+        spacing: 6px;
+        Heading { text: GuiI18n.count("gui-isolation-disabled", root.candidates.length + root.items.length); font-size: Theme.row-heading-size; }
+        if root.candidates.length > 0 : BodyText { text: GuiI18n.text("gui-isolation-disabled-detail"); color: Theme.text-secondary; font-size: Theme.caption-size; wrap: word-wrap; }
+        ScrollView {
+            content-width: self.width;
+            VerticalLayout {
+                alignment: start;
+                spacing: 4px;
+                for candidate in root.candidates : HorizontalLayout {
+                    spacing: 6px;
+                    VerticalLayout {
+                        alignment: center;
+                        horizontal-stretch: 1;
+                        BodyText { text: candidate.name; font-size: Theme.caption-size; overflow: elide; }
+                        if candidate.display-path != candidate.name : BodyText { text: candidate.display-path; color: Theme.text-muted; font-size: Theme.caption-size; overflow: elide; }
+                    }
+                    AppButton { text: GuiI18n.text("gui-isolation-enable-this-round"); compact: true; enabled: root.enabled; hint: root.hint; accessible-name: GuiI18n.value("gui-isolation-enable-this-round-for", candidate.name); clicked => { root.enable-this-round(candidate.path); } }
+                    AppButton { text: GuiI18n.text("gui-isolation-keep-every-round"); compact: true; enabled: root.enabled; hint: root.hint; accessible-name: GuiI18n.value("gui-isolation-keep-every-round-for", candidate.name); clicked => { root.pin(candidate.path); } }
+                }
+                for item in root.items : BodyText { text: item; color: Theme.text-muted; font-size: Theme.caption-size; }
+            }
+        }
+    }
+}
+
 export component IsolationHistory inherits Rectangle {
     in property <[string]> items;
     visible: root.items.length > 0;
@@ -116,11 +157,16 @@ export component IsolationSurface inherits Rectangle {
     in property <[string]> enabled-items;
     in property <[string]> disabled-items;
     in property <[string]> unrecorded;
-    in property <[string]> unidentifiable;
+    // Mods whose requirements cannot be known, each with the reason.
+    in property <[string]> unknown;
     in property <[string]> missing;
+    // The tested mods the current round turns off, and those kept on for it.
+    in property <[IsolationCandidateRow]> disabled-candidates;
+    in property <[string]> kept;
     in property <[string]> linked-servers;
     in property <[string]> linked-unrecorded;
     in property <[string]> linked-missing;
+    in property <[string]> linked-unknown;
     in property <[string]> followed-servers;
     in property <[string]> untested-server-mods;
     // The client whose session owns this server, or empty.
@@ -140,6 +186,7 @@ export component IsolationSurface inherits Rectangle {
     in property <string> query;
     in property <bool> accept-unrecorded;
     in property <bool> accept-missing;
+    in property <bool> accept-unknown;
     // Whether linked servers follow each round, chosen before Start.
     in property <bool> sync-linked-servers;
     in property <string> error;
@@ -150,18 +197,25 @@ export component IsolationSurface inherits Rectangle {
     // that need an acknowledgement.
     property <bool> needs-missing: root.missing.length > 0 || (root.sync-linked-servers && root.linked-missing.length > 0);
     property <bool> needs-unrecorded: root.unrecorded.length > 0 || (root.sync-linked-servers && root.linked-unrecorded.length > 0);
+    property <bool> needs-unknown: root.unknown.length > 0 || (root.sync-linked-servers && root.linked-unknown.length > 0);
+    // One acknowledgement covers every gap the setup lists.
+    property <bool> has-gaps: root.needs-missing || root.needs-unrecorded || root.needs-unknown;
+    property <bool> gaps-accepted: (!root.needs-missing || root.accept-missing) && (!root.needs-unrecorded || root.accept-unrecorded) && (!root.needs-unknown || root.accept-unknown);
     property <string> start-requirement: root.busy ? ""
         : root.host-running ? "running"
-        : root.needs-missing && !root.accept-missing ? "missing"
-        : root.needs-unrecorded && !root.accept-unrecorded ? "unrecorded"
+        : root.has-gaps && !root.gaps-accepted ? "gaps"
         : "";
-    property <string> start-blocked-text: GuiI18n.text(root.start-requirement == "running" ? "gui-isolation-start-blocked-running" : root.start-requirement == "missing" ? "gui-isolation-start-blocked-missing" : "gui-isolation-start-blocked-unrecorded");
+    property <string> start-blocked-text: GuiI18n.text(root.start-requirement == "running" ? "gui-isolation-start-blocked-running" : "gui-isolation-start-blocked-gaps");
+    property <string> round-hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery");
     callback filter(string);
     callback toggle-pin(string, bool);
-    // ("missing" | "unrecorded" | "linked", accepted)
+    // ("gaps" | "linked", accepted). "gaps" accepts every gap the setup lists.
     callback acknowledge(string, bool);
     callback begin();
-    callback start-session(bool, bool, bool);
+    // (accept-unrecorded, accept-missing, accept-unknown, sync-linked)
+    callback start-session(bool, bool, bool, bool);
+    // (path, pin): enable a tested mod for this round, or pin it for the session.
+    callback adjust-round(string, bool);
     callback answer(string);
     callback undo();
     callback finish();
@@ -255,8 +309,9 @@ export component IsolationSurface inherits Rectangle {
                         if root.unrecorded.length > 0 : BodyText { text: GuiI18n.count("gui-isolation-unrecorded", root.unrecorded.length); color: Theme.warning; wrap: word-wrap; }
                         for item in root.unrecorded : BodyText { text: item; color: Theme.text-secondary; font-size: Theme.caption-size; wrap: word-wrap; }
                         if root.unrecorded.length > 0 : BodyText { text: GuiI18n.text("gui-isolation-unrecorded-detail"); color: Theme.text-secondary; wrap: word-wrap; }
-                        if root.unidentifiable.length > 0 : BodyText { text: GuiI18n.count("gui-isolation-unidentifiable", root.unidentifiable.length); color: Theme.warning; wrap: word-wrap; }
-                        for item in root.unidentifiable : BodyText { text: item; color: Theme.text-secondary; font-size: Theme.caption-size; wrap: word-wrap; }
+                        if root.unknown.length > 0 : BodyText { text: GuiI18n.count("gui-isolation-unknown", root.unknown.length); color: Theme.warning; wrap: word-wrap; }
+                        for item in root.unknown : BodyText { text: item; color: Theme.text-secondary; font-size: Theme.caption-size; wrap: word-wrap; }
+                        if root.unknown.length > 0 : BodyText { text: GuiI18n.text("gui-isolation-unknown-detail"); color: Theme.text-secondary; wrap: word-wrap; }
                         if root.linked-servers.length > 0 : BodyText { text: GuiI18n.count("gui-isolation-linked-servers", root.linked-servers.length); color: Theme.text-secondary; wrap: word-wrap; }
                         if root.linked-servers.length > 0 : BodyText { text: GuiI18n.text("gui-isolation-sync-linked-detail"); color: Theme.text-secondary; wrap: word-wrap; }
                         if root.sync-linked-servers && root.linked-missing.length > 0 : VerticalLayout {
@@ -269,15 +324,24 @@ export component IsolationSurface inherits Rectangle {
                             BodyText { text: GuiI18n.count("gui-isolation-linked-unrecorded", root.linked-unrecorded.length); color: Theme.warning; wrap: word-wrap; }
                             for item in root.linked-unrecorded : BodyText { text: item; color: Theme.text-secondary; font-size: Theme.caption-size; wrap: word-wrap; }
                         }
+                        if root.sync-linked-servers && root.linked-unknown.length > 0 : VerticalLayout {
+                            spacing: 4px;
+                            BodyText { text: GuiI18n.count("gui-isolation-linked-unknown", root.linked-unknown.length); color: Theme.warning; wrap: word-wrap; }
+                            for item in root.linked-unknown : BodyText { text: item; color: Theme.text-secondary; font-size: Theme.caption-size; wrap: word-wrap; }
+                        }
                     }
                 }
-                // Outside the scrolling warnings, so no list is long enough
-                // to hide the choices Start waits for.
-                if root.linked-servers.length > 0 : AcknowledgementToggle { label: GuiI18n.text("gui-isolation-sync-linked"); enabled: !root.busy; checked: root.sync-linked-servers; toggled(value) => { root.acknowledge("linked", value); } }
-                if root.needs-missing : AcknowledgementToggle { label: GuiI18n.text("gui-isolation-accept-missing"); enabled: !root.busy; checked: root.accept-missing; toggled(value) => { root.acknowledge("missing", value); } }
-                if root.needs-unrecorded : AcknowledgementToggle { label: GuiI18n.text("gui-isolation-accept-unrecorded"); enabled: !root.busy; checked: root.accept-unrecorded; toggled(value) => { root.acknowledge("unrecorded", value); } }
+                // Above the choices, so a note that appears or goes away never
+                // moves a switch out from under the pointer.
                 if root.error != "" : BodyText { text: root.error; color: Theme.danger; wrap: word-wrap; }
                 if root.start-requirement != "" : BodyText { text: root.start-blocked-text; color: Theme.warning; wrap: word-wrap; }
+                // Outside the scrolling warnings, so no list is long enough
+                // to hide the choices Start waits for. The linked-servers
+                // switch is last: turning it on can add the gaps
+                // acknowledgement, which then appears above it instead of
+                // pushing it away.
+                if root.has-gaps : AcknowledgementToggle { label: GuiI18n.text("gui-isolation-accept-gaps"); enabled: !root.busy; checked: root.gaps-accepted; toggled(value) => { root.acknowledge("gaps", value); } }
+                if root.linked-servers.length > 0 : AcknowledgementToggle { label: GuiI18n.text("gui-isolation-sync-linked"); enabled: !root.busy; checked: root.sync-linked-servers; toggled(value) => { root.acknowledge("linked", value); } }
                 ActionRow {
                     AppButton { text: GuiI18n.text("gui-cancel"); enabled: !root.busy; hint: GuiI18n.text("gui-hint-busy"); clicked => { root.discard-setup(); } }
                     Rectangle { horizontal-stretch: 1; }
@@ -285,7 +349,7 @@ export component IsolationSurface inherits Rectangle {
                         text: GuiI18n.text("gui-isolation-start");
                         tone: "primary";
                         enabled: !root.busy && root.start-requirement == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : root.start-blocked-text;
-                        clicked => { root.start-session(root.accept-unrecorded, root.accept-missing, root.sync-linked-servers); }
+                        clicked => { root.start-session(root.accept-unrecorded, root.accept-missing, root.accept-unknown, root.sync-linked-servers); }
                     }
                 }
             }
@@ -298,15 +362,27 @@ export component IsolationSurface inherits Rectangle {
         if root.recovery == "" : BodyText { text: GuiI18n.text("gui-isolation-test-instruction"); color: Theme.warning; wrap: word-wrap; }
         HorizontalLayout {
             spacing: 10px;
-            IsolationFilePanel { horizontal-stretch: 1; title: GuiI18n.count("gui-isolation-enabled", root.enabled-items.length); items: root.enabled-items; tone: Theme.success; }
-            IsolationFilePanel { horizontal-stretch: 1; title: GuiI18n.count("gui-isolation-disabled", root.disabled-items.length); items: root.disabled-items; tone: Theme.border; }
+            // Equal halves, whatever either side's text would prefer.
+            IsolationFilePanel { horizontal-stretch: 1; preferred-width: 0px; title: GuiI18n.count("gui-isolation-enabled", root.enabled-items.length); items: root.enabled-items; tone: Theme.success; }
+            IsolationDisabledPanel {
+                horizontal-stretch: 1;
+                preferred-width: 0px;
+                candidates: root.disabled-candidates;
+                items: root.disabled-items;
+                enabled: !root.busy && root.recovery == "";
+                hint: root.round-hint;
+                enable-this-round(path) => { root.adjust-round(path, false); }
+                pin(path) => { root.adjust-round(path, true); }
+            }
         }
+        if root.kept.length > 0 : BodyText { text: GuiI18n.count("gui-isolation-kept-this-round", root.kept.length); color: Theme.text-secondary; wrap: word-wrap; }
+        for item in root.kept : BodyText { text: item; color: Theme.text-secondary; font-size: Theme.caption-size; }
         IsolationHistory { items: root.history; }
         if root.reduced-confidence : BodyText { text: GuiI18n.text("gui-isolation-reduced-confidence"); color: Theme.warning; wrap: word-wrap; }
         IsolationFollowedServers { items: root.followed-servers; untested: root.untested-server-mods; }
         if root.linked-servers.length > 0 : BodyText { text: GuiI18n.text("gui-isolation-linked-unchanged"); color: Theme.text-secondary; wrap: word-wrap; }
         if root.error != "" : BodyText { text: root.error; color: Theme.danger; wrap: word-wrap; }
-        ActionRow { AppButton { text: GuiI18n.text("gui-isolation-undo"); enabled: !root.busy && root.recovery == "" && root.history.length > 0; hint: root.busy ? GuiI18n.text("gui-hint-busy") : root.recovery != "" ? GuiI18n.text("gui-hint-isolation-recovery") : GuiI18n.text("gui-hint-nothing-to-undo"); clicked => { root.undo(); } } AppButton { text: GuiI18n.text("gui-isolation-cancel"); tone: "danger"; enabled: !root.busy; hint: GuiI18n.text("gui-hint-busy"); clicked => { root.cancel(); } } Rectangle { horizontal-stretch: 1; } AppButton { text: GuiI18n.text("gui-isolation-issue-gone"); enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery"); clicked => { root.answer("gone"); } } AppButton { text: GuiI18n.text("gui-isolation-issue-present"); tone: "primary"; enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery"); clicked => { root.answer("present"); } } }
+        ActionRow { AppButton { text: GuiI18n.text("gui-isolation-undo"); enabled: !root.busy && root.recovery == "" && root.history.length > 0; hint: root.busy ? GuiI18n.text("gui-hint-busy") : root.recovery != "" ? GuiI18n.text("gui-hint-isolation-recovery") : GuiI18n.text("gui-hint-nothing-to-undo"); clicked => { root.undo(); } } AppButton { text: GuiI18n.text("gui-isolation-cancel"); tone: "danger"; enabled: !root.busy; hint: GuiI18n.text("gui-hint-busy"); clicked => { root.cancel(); } } Rectangle { horizontal-stretch: 1; } AppButton { text: GuiI18n.text("gui-isolation-could-not-test"); enabled: !root.busy && root.recovery == ""; hint: root.round-hint; clicked => { root.answer("untested"); } } AppButton { text: GuiI18n.text("gui-isolation-issue-gone"); enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery"); clicked => { root.answer("gone"); } } AppButton { text: GuiI18n.text("gui-isolation-issue-present"); tone: "primary"; enabled: !root.busy && root.recovery == ""; hint: root.busy ? GuiI18n.text("gui-hint-busy") : GuiI18n.text("gui-hint-isolation-recovery"); clicked => { root.answer("present"); } } }
     }
     if root.phase == "contradiction" : VerticalLayout {
         spacing: 12px;
