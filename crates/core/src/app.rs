@@ -189,8 +189,24 @@ pub fn global_java_settings(config: &JavaConfig) -> GlobalJavaSettings {
     }
 }
 
+/// The processor advisories are judged against.
+///
+/// A test build starts from one with none of the features an advisory needs,
+/// so a test does not depend on the machine it runs on; a test of an advisory
+/// sets the processor it needs.
+fn host_cpu() -> ephervex_java::HostCpu {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        ephervex_java::HostCpu::new(std::env::consts::ARCH, [])
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        ephervex_java::HostCpu::current()
+    }
+}
+
 /// Probes one executable and reports it as a runtime from a known source.
-async fn probe_runtime(
+pub(crate) async fn probe_runtime(
     executable: &Path,
     kind: JavaSourceKind,
 ) -> Result<JavaRuntime, ephervex_java::JavaError> {
@@ -283,6 +299,9 @@ pub struct App {
     /// deliberately not persisted: a Java installed or removed between runs
     /// would make a disk cache lie, and the launcher has no way to notice.
     java: RwLock<Option<Arc<RuntimeInventory>>>,
+    /// The processor runtimes run on, which decides whether an advisory that
+    /// needs particular processor features applies here.
+    pub(crate) host_cpu: ephervex_java::HostCpu,
     /// What each jar declares it requires, kept while the jar is unchanged so
     /// planning an isolation again does not reread every jar.
     jar_requirements: crate::jar_requirements::JarRequirementCache,
@@ -375,6 +394,7 @@ impl App {
             curseforge: OnceLock::new(),
             curseforge_mods: OnceLock::new(),
             java: RwLock::new(None),
+            host_cpu: host_cpu(),
             jar_requirements: crate::jar_requirements::JarRequirementCache::default(),
             session: None,
             session_only: crate::account::SessionOnlyLogin::default(),
@@ -406,6 +426,7 @@ impl App {
             curseforge: OnceLock::new(),
             curseforge_mods: OnceLock::new(),
             java: RwLock::new(None),
+            host_cpu: host_cpu(),
             jar_requirements: crate::jar_requirements::JarRequirementCache::default(),
             session: None,
             session_only: crate::account::SessionOnlyLogin::default(),
@@ -1721,7 +1742,7 @@ impl App {
     }
 
     /// Whether an executable lives under the managed Java directory.
-    async fn is_managed_java(&self, executable: &Path) -> bool {
+    pub(crate) async fn is_managed_java(&self, executable: &Path) -> bool {
         let Ok(root) = tokio::fs::canonicalize(self.paths().java_dir()).await else {
             return false;
         };

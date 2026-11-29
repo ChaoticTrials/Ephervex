@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 
 use ephervex_download::OperationReporter;
 use ephervex_java::{
-    ExpectedJava, JavaError, JavaPathChoice, JavaRuntime, JavaSourceKind, PinSource,
+    AdvisoryMatch, ExpectedJava, JavaError, JavaPathChoice, JavaRuntime, JavaSourceKind, PinSource,
     RejectionReason,
 };
 use ephervex_mod_platform::SideSupport;
@@ -233,6 +233,15 @@ pub enum FindingKind {
         required_major: u32,
         reason: JavaUnavailable,
     },
+    /// The runtime the host would run with is a build a known security
+    /// advisory affects on this machine.
+    JavaVulnerable {
+        runtime: JavaRuntimeSummary,
+        advisory: AdvisoryMatch,
+        /// Ephervex manages the runtime and its release has a fixed build, so
+        /// the next launch replaces it with the current build first.
+        replaced_at_launch: bool,
+    },
     /// A required mod is turned off.
     DependencyDisabled(UnmetRequirement),
     /// A required mod is not installed.
@@ -287,6 +296,7 @@ impl FindingKind {
             | Self::JavaIncompatible { .. }
             | Self::JavaUnusable { .. }
             | Self::JavaUnavailable { .. }
+            | Self::JavaVulnerable { .. }
             | Self::DependencyDisabled(_)
             | Self::DependencyMissing(_)
             | Self::DependentProbablyClientOnly(_)
@@ -1081,7 +1091,7 @@ impl App {
                 .is_ok_and(|state| state.resolved.is_usable()))
         .then_some(DiagnosticFix::UseAutomaticJava);
         let (check, findings) = match planned {
-            Ok(plan) => selected_java(&plan, use_automatic),
+            Ok(plan) => selected_java(self, &plan, use_automatic),
             Err(refusal) => java_refusal(
                 refusal.error,
                 refusal.attempted.as_ref(),
@@ -1418,28 +1428,33 @@ impl App {
     }
 }
 
-/// What a Java plan that chose a runtime says about the host.
+/// What a Java plan that chose a runtime says about the host. A problem with
+/// the runtime itself comes before a customization.
 fn selected_java(
+    app: &App,
     plan: &JavaPlan,
     use_automatic: Option<DiagnosticFix>,
 ) -> (JavaCheck, Vec<Finding>) {
+    let mut problems = crate::java_advisory::vulnerable_java_findings(
+        &plan.runtime,
+        &app.host_cpu,
+        app.launcher_names_java(&plan.runtime),
+    );
     let runtime = JavaRuntimeSummary::of(plan);
     let required_major = plan.required.major;
     let layer = match plan.choice {
         JavaPathChoice::Pinned { source, .. } => Some(JavaLayer::of(source)),
         JavaPathChoice::Automatic => None,
     };
-    let findings = layer
-        .map(|layer| Finding {
-            kind: FindingKind::JavaCustomized {
-                layer,
-                runtime: runtime.clone(),
-                required_major,
-            },
-            fix: use_automatic,
-        })
-        .into_iter()
-        .collect();
+    problems.extend(layer.map(|layer| Finding {
+        kind: FindingKind::JavaCustomized {
+            layer,
+            runtime: runtime.clone(),
+            required_major,
+        },
+        fix: use_automatic,
+    }));
+    let findings = problems;
     (
         JavaCheck::Selected {
             required_major,
@@ -1641,7 +1656,7 @@ fn same_file(left: &Path, right: &Path) -> bool {
     )
 }
 
-const fn java_target(host: InstalledHost) -> JavaTarget {
+pub(crate) const fn java_target(host: InstalledHost) -> JavaTarget {
     match host {
         InstalledHost::Instance(id) => JavaTarget::Client(id),
         InstalledHost::Server(id) => JavaTarget::Server(id),
@@ -1885,6 +1900,33 @@ fn shared_files_line(files: &[DamagedSharedFile], path: &dyn Fn(&Path) -> String
     )
 }
 
+/// The report line for a runtime a known advisory affects, with what happens
+/// to it or what to do.
+fn vulnerable_java_line(
+    runtime: &JavaRuntimeSummary,
+    advisory: &AdvisoryMatch,
+    replaced_at_launch: bool,
+    path: &dyn Fn(&Path) -> String,
+) -> String {
+    let vendor = if runtime.vendor.trim().is_empty() {
+        "vendor unknown"
+    } else {
+        runtime.vendor.as_str()
+    };
+    let mut line = format!(
+        "Java {} ({vendor}) at {} is affected by {advisory}",
+        runtime.version,
+        path(&runtime.path)
+    );
+    if replaced_at_launch {
+        line.push_str("; the next launch replaces it with the current build");
+    } else if !advisory.advisory.mitigation.is_empty() {
+        line.push_str("; mitigation: ");
+        line.push_str(&advisory.advisory.mitigation.join(" "));
+    }
+    line
+}
+
 fn report_line(kind: &FindingKind, path: &dyn Fn(&Path) -> String) -> String {
     use std::fmt::Write as _;
 
@@ -1930,6 +1972,11 @@ fn report_line(kind: &FindingKind, path: &dyn Fn(&Path) -> String) -> String {
         FindingKind::JavaIncompatible { .. }
         | FindingKind::JavaUnusable { .. }
         | FindingKind::JavaUnavailable { .. } => java_problem_line(kind, path),
+        FindingKind::JavaVulnerable {
+            runtime,
+            advisory,
+            replaced_at_launch,
+        } => vulnerable_java_line(runtime, advisory, *replaced_at_launch, path),
         FindingKind::DependencyDisabled(requirement) => {
             let UnmetDependency::Disabled(disabled) = &requirement.dependency else {
                 return String::new();

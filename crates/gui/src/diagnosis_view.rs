@@ -273,6 +273,7 @@ pub fn finding_view(finding: &Finding, mc: &str, on_server: bool) -> FindingView
         FindingKind::JavaIncompatible { .. }
         | FindingKind::JavaUnusable { .. }
         | FindingKind::JavaUnavailable { .. }
+        | FindingKind::JavaVulnerable { .. }
         | FindingKind::JavaCustomized { .. } => java_card(&finding.kind, mc),
         FindingKind::DependencyDisabled(_)
         | FindingKind::DependencyMissing(_)
@@ -392,6 +393,19 @@ fn java_card(kind: &FindingKind, mc: &str) -> Card {
                     JavaUnavailable::DetectionDisabled => "gui-diagnosis-java-detection-off-detail",
                     JavaUnavailable::NothingCompatible => "gui-diagnosis-java-download-off-detail",
                 }),
+            ],
+            Some(FindingRoute::JavaSettings),
+        ),
+        FindingKind::JavaVulnerable {
+            runtime,
+            advisory,
+            replaced_at_launch,
+        } => Card::new(
+            crate::java_view::advisory_title(advisory),
+            vec![
+                crate::java_view::runtime_line(runtime),
+                runtime.path.display().to_string(),
+                crate::java_view::advisory_remedy(advisory, *replaced_at_launch),
             ],
             Some(FindingRoute::JavaSettings),
         ),

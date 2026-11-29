@@ -941,6 +941,9 @@ pub enum Command {
     CheckJavaPath(PathBuf),
     /// The canonical executable of the runtime to remove.
     RemoveManagedJavaRuntime(String),
+    /// The canonical executable of the managed runtime to replace with the
+    /// current build of its release.
+    ReplaceManagedJavaRuntime(String),
     SaveJavaSettings {
         auto_detect: bool,
         auto_download: bool,
@@ -1989,6 +1992,12 @@ pub struct JavaData {
     /// The hosts and launcher setting that name this runtime, empty when
     /// none does, or `None` when they could not be read.
     pub pinned_by: Option<String>,
+    /// The known advisories that affect it, with what to do, empty when none
+    /// does.
+    pub advisory: String,
+    /// Whether Ephervex manages it and a newer build of its release fixes an
+    /// advisory that affects it.
+    pub replaceable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7254,6 +7263,41 @@ fn run_worker(
                     },
                 );
             }
+            Command::ReplaceManagedJavaRuntime(path) => {
+                let inventory = Arc::clone(&java_inventory);
+                let reports = events.clone();
+                spawn_async_operation(
+                    app.paths().clone(),
+                    &events,
+                    Arc::clone(&cancellations),
+                    AsyncOperationRequest {
+                        title: "operation-replacing-java",
+                        entity: path.clone(),
+                        allow_cancel: true,
+                        dialogs: ModalScope::NONE,
+                        stop_and_retry: None,
+                        finished: None,
+                    },
+                    move |mut app, reporter, cancel| async move {
+                        adopt_known_inventory(&app, &inventory);
+                        // A launch may have replaced it since the list was
+                        // shown; the list is then read again instead.
+                        if !Path::new(&path).exists() {
+                            let scanned = app.java_runtimes().await;
+                            send_java_inventory(&app, scanned, &inventory, &reports);
+                            return Ok(OperationReport::Toast(lookup("gui-java-replace-gone")));
+                        }
+                        let replacement = app
+                            .replace_managed_java_runtime(Path::new(&path), &reporter, &cancel)
+                            .await?;
+                        let scanned = app.java_runtimes().await;
+                        send_java_inventory(&app, scanned, &inventory, &reports);
+                        Ok(OperationReport::Toast(java_replacement_message(
+                            &replacement,
+                        )))
+                    },
+                );
+            }
             Command::RemoveManagedJavaRuntime(path) => {
                 let inventory = Arc::clone(&java_inventory);
                 spawn_in_lane(
@@ -7466,13 +7510,33 @@ fn warm_language_catalog(paths: Paths, minecraft: &str) {
 
 /// One row per runtime an inventory holds, in the order it reports them.
 fn describe_runtimes(
+    app: &App,
     inventory: &ephervex_core::RuntimeInventory,
     pins: Option<&ephervex_core::JavaPinIndex>,
 ) -> Vec<JavaData> {
     inventory
         .runtimes
         .iter()
-        .map(|java| JavaData {
+        .map(|java| {
+            let advisories = app.java_advisories(java);
+            let managed = java.is_managed();
+            // A launch leaves a build the launcher preference names alone.
+            let launcher = pins.is_some_and(|pins| pins.pins_for(java).launcher);
+            (java, advisories, managed, managed && !launcher)
+        })
+        .map(|(java, advisories, managed, replaced_at_launch)| JavaData {
+            replaceable: managed && advisories.iter().any(|found| found.fixed_in.is_some()),
+            advisory: advisories
+                .iter()
+                .map(|found| {
+                    format!(
+                        "{}. {}",
+                        crate::java_view::advisory_title(found),
+                        crate::java_view::advisory_remedy(found, replaced_at_launch)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
             path: java.executable.display().to_string(),
             version: java.version_string.clone(),
             vendor: java.vendor.clone(),
@@ -7489,6 +7553,51 @@ fn describe_runtimes(
             compatible: format!("Java {}", java.version.major),
         })
         .collect()
+}
+
+/// What replacing a managed runtime did, in one line.
+fn java_replacement_message(replacement: &ephervex_core::ManagedJavaReplacement) -> String {
+    let previous = Arg::from(replacement.previous.version_string.as_str());
+    let version = Arg::from(replacement.installation.runtime.version_string.as_str());
+    let done = match &replacement.kept {
+        Some(ephervex_core::PreviousBuildKept::NoNewerBuild) => {
+            return lookup_args("gui-java-replace-no-newer", [("version", previous)]);
+        }
+        Some(ephervex_core::PreviousBuildKept::InUse) => lookup_args(
+            "gui-java-replaced-in-use",
+            [("version", version.clone()), ("previous", previous)],
+        ),
+        Some(ephervex_core::PreviousBuildKept::StillNamed { hosts, launcher }) => {
+            let hosts = crate::java_view::pinning_settings(&ephervex_core::JavaRuntimePins {
+                hosts: hosts.clone(),
+                launcher: *launcher,
+            });
+            lookup_args(
+                "gui-java-replaced-kept",
+                [
+                    ("version", version.clone()),
+                    ("previous", previous),
+                    ("hosts", Arg::from(hosts)),
+                ],
+            )
+        }
+        None => lookup_args(
+            "gui-java-replaced",
+            [("previous", previous), ("version", version.clone())],
+        ),
+    };
+    replacement.advisories.iter().fold(done, |line, advisory| {
+        format!(
+            "{line} {}",
+            lookup_args(
+                "gui-java-replaced-still-affected",
+                [
+                    ("version", version.clone()),
+                    ("advisory", Arg::from(advisory.advisory.title())),
+                ],
+            )
+        )
+    })
 }
 
 fn finish_settings_save(events: &Sender<Event>, save: SettingsSave, succeeded: bool) {
@@ -13698,6 +13807,7 @@ fn send_java_inventory(
         .inspect_err(|error| send_error(events, error))
         .ok();
     let _ = events.send(Event::JavaRuntimes(describe_runtimes(
+        app,
         &inventory,
         pins.as_ref(),
     )));
@@ -15502,6 +15612,25 @@ fn server_warning_message(warning: &ephervex_core::ServerWarning) -> String {
         ephervex_core::ServerWarning::OfflineModeExposed => lookup("gui-warning-offline-exposed"),
         ephervex_core::ServerWarning::PortUnavailable { address, port, .. } => {
             localized_values("gui-warning-port-unavailable", address, &port.to_string())
+        }
+        ephervex_core::ServerWarning::VulnerableJava {
+            advisory,
+            version,
+            fixed_in,
+            mitigation,
+        } => {
+            let mut args = vec![
+                ("advisory", Arg::from(advisory.as_str())),
+                ("version", Arg::from(version.as_str())),
+                ("mitigation", Arg::from(mitigation.join(" "))),
+            ];
+            match fixed_in {
+                Some(fixed) => {
+                    args.push(("fixed", Arg::from(fixed.as_str())));
+                    lookup_args("gui-warning-vulnerable-java", args)
+                }
+                None => lookup_args("gui-warning-vulnerable-java-unfixed", args),
+            }
         }
         _ => lookup("gui-warning-server-generic"),
     }

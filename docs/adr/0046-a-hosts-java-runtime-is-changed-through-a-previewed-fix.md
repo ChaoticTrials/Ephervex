@@ -1,6 +1,6 @@
 # ADR 0046 - A host's Java runtime is changed through a previewed fix
 
-**Status:** Accepted (builds on ADR 0043)
+**Status:** Accepted (builds on ADR 0043, amended by ADR 0061)
 
 ## Context
 

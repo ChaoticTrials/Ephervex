@@ -153,6 +153,31 @@ are defaults for every instance and server; each can override them
 ([instances](./instances.mdx#set-java-and-memory-for-one-instance),
 [servers](./servers.mdx#set-the-servers-java-and-memory)).
 
+### Runtimes with a known security flaw
+
+Ephervex checks each runtime against the security advisories it knows about,
+such as CVE-2026-114938 (Java4Shell). A runtime is flagged only when its
+version is affected, it is built for the architecture the flaw needs, and this
+computer's processor has the features the flaw needs. The runtime list,
+Diagnostics, and the instance or server's Java status name the advisory and
+the build that fixes it, and a server start shows a warning before the server
+runs.
+
+A runtime Ephervex downloaded is replaced with the current Temurin build of
+the same Java version, never another version. A launch or server start does
+this on its own first; if it cannot (for example when offline), the start goes
+ahead with the warning. Instances and servers that use the old build switch to
+the new one, and the old build is removed once nothing uses it and no running
+game or server runs from it. A host that is running keeps the old build until
+you replace it again. A launch leaves a runtime the **Preferred Java
+executable** names alone; select **Update** on it in **Settings > Java**,
+which also points the preference at the new build.
+
+A runtime found on the system is only reported, because it belongs to whoever
+installed it. Update it with your package manager or vendor, or add the
+mitigation the warning names (for Java4Shell, `-XX:-UseBASE64Intrinsics`) to
+the JVM arguments.
+
 <Tabs groupId="interface" queryString="interface">
 <TabItem value="gui" label="Desktop" default>
 
@@ -165,6 +190,9 @@ runtime's version, vendor, architecture, path, and origin, and which instances,
 servers, or the launcher preference pin it. Only runtimes Ephervex downloaded
 offer a remove action. Removing one that is still pinned lists those settings
 first; afterwards Diagnostics reports a Java problem for each host that pins it.
+A flagged runtime shows the advisory under its path, and one Ephervex
+downloaded offers **Update**, which replaces it with the current build of its
+Java version.
 
 <ThemeScreenshot state="settings-java" alt="Java settings with detection, memory defaults, and discovered runtimes with the settings that pin them" />
 
@@ -182,9 +210,12 @@ ephervex java refresh
 ephervex java select 1.21.1
 ephervex java select --instance INSTANCE_ID
 ephervex java install 21
+ephervex java replace /path/to/managed/bin/java
 ```
 
-`java list` also names the settings that pin each runtime.
+`java list` also names the settings that pin each runtime and any advisory
+that affects it. `java replace` replaces a runtime Ephervex downloaded with the
+current build of its Java version.
 `java select --instance INSTANCE_ID` shows the runtime that instance would
 launch with, for its own Minecraft version, loader, and Java override; use
 `--server SERVER_ID` for a server. A version given with a host must be that

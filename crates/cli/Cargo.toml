@@ -45,6 +45,9 @@ ephervex-loaders.workspace = true
 ephervex-minecraft.workspace = true
 ephervex-mod-platform.workspace = true
 ephervex-storage.workspace = true
+# Test builds judge Java advisories against a processor without the features
+# they need, so a test's output does not depend on the machine running it.
+ephervex-core = { workspace = true, features = ["test-support"] }
 chrono.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

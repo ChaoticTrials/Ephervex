@@ -131,7 +131,8 @@ pub enum JavaStatusTone {
     /// A pin that satisfies every rule, even if automatic selection would
     /// choose another runtime.
     Customized,
-    /// No usable runtime would be chosen.
+    /// No usable runtime would be chosen, or the one chosen is a build a known
+    /// security advisory affects on this machine.
     Problem,
     /// The check itself could not run.
     Unchecked,

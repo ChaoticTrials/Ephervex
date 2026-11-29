@@ -112,6 +112,8 @@ impl Runtime {
             .into(),
             pins_known: true,
             pinning: pinning.into(),
+            advisory: "".into(),
+            replaceable: false,
         }
     }
 

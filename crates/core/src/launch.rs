@@ -269,6 +269,49 @@ impl App {
         outcome
     }
 
+    /// Replaces an affected managed runtime before this launch plans its Java.
+    /// A dry run changes nothing, and a runtime given for this launch is the
+    /// user's to choose.
+    async fn replace_vulnerable_java_for_launch(
+        &self,
+        instance: InstanceId,
+        options: &LaunchOptions,
+        reporter: &OperationReporter,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        if options.dry_run || options.java_path.is_some() {
+            return Ok(());
+        }
+        let services = self.registry_for_services();
+        let mut own_pin = |java: &ephervex_model::JavaOverride| -> CoreResult<()> {
+            // This launch holds the instance, so its own setting is written
+            // without claiming it again.
+            services.modify_client(instance, |current| {
+                current.java_override = Some(java.clone());
+            })?;
+            Ok(())
+        };
+        self.replace_vulnerable_java_before_launch(
+            InstalledHost::Instance(instance),
+            &mut own_pin,
+            reporter,
+            cancel,
+        )
+        .await
+    }
+
+    /// Logs each known advisory that affects the runtime a launch runs on.
+    fn log_vulnerable_java(&self, runtime: &ephervex_java::JavaRuntime) {
+        for advisory in self.java_advisories(runtime) {
+            tracing::warn!(
+                %advisory,
+                version = %runtime.version_string,
+                path = %runtime.executable.display(),
+                "launching on a java runtime a security advisory affects"
+            );
+        }
+    }
+
     /// Everything a launch does once it holds the instance, ending when the game
     /// has exited or the launch has failed. The caller releases the lock after
     /// this returns, so it is released on every way out.
@@ -290,6 +333,8 @@ impl App {
             .await?;
 
         let metadata = self.minecraft_version(&record.minecraft_version).await?;
+        self.replace_vulnerable_java_for_launch(instance, options, reporter, cancel)
+            .await?;
         let java = self
             .plan_java_for_host(
                 InstalledHost::Instance(instance),
@@ -302,6 +347,7 @@ impl App {
                 },
             )
             .await?;
+        self.log_vulnerable_java(&java.runtime);
 
         let installed = self
             .install_version(

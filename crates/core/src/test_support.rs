@@ -7,8 +7,9 @@
 //!
 //! It also builds client fixtures that need no provider metadata, so a
 //! frontend test can exercise a client reader without a network, fixes the
-//! Java inventory, so no test probes a runtime installed on the machine, and
-//! builds images for the theme folders a frontend test writes.
+//! Java inventory, so no test probes a runtime installed on the machine,
+//! builds images for the theme folders a frontend test writes, and names the
+//! advisory that affects a runtime version on a processor where it applies.
 
 use std::sync::{Arc, OnceLock};
 
@@ -188,4 +189,17 @@ pub fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
         )
         .expect("a solid image encodes as PNG");
     bytes
+}
+
+/// The first known advisory that affects an x86-64 runtime of `version` on a
+/// processor with every feature any advisory needs.
+#[must_use]
+pub fn advisory_on_an_affected_processor(version: &str) -> Option<ephervex_java::AdvisoryMatch> {
+    let features = ephervex_java::KNOWN_ADVISORIES
+        .iter()
+        .flat_map(|advisory| advisory.cpu_features.iter().copied());
+    let cpu = ephervex_java::HostCpu::new("x86_64", features);
+    ephervex_java::advisories_affecting(ephervex_java::JavaVersion::parse(version)?, "amd64", &cpu)
+        .into_iter()
+        .next()
 }

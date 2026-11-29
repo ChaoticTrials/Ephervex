@@ -1263,6 +1263,21 @@ and the launcher preference that name them. Removing a managed runtime lists
 them before the user confirms, and a pin left naming a removed runtime shows
 as an unusable pin with a fix.
 
+`ephervex_java::advisory` holds the known security advisories against runtime
+builds as data: affected ranges per release line with their fixed builds, the
+architecture and processor features each flaw needs, and its mitigation
+arguments. `App::java_advisories` matches a runtime against them with the
+processor features detected when the `App` opens. The host's status and
+Diagnostics report an affected runtime as a `JavaVulnerable` problem, and a
+server start emits `ServerWarning::VulnerableJava` before the process starts.
+`App::replace_managed_java_runtime` installs the current build of a managed
+runtime's major, moves the overrides and the launcher preference that named
+the old build, and removes it once nothing names it and no process runs from
+it, judged from `/proc/<pid>/exe`. A client launch or server start whose
+selected managed runtime is affected and has a fixed build does the same
+first, while it holds the host, unless the launcher preference names the
+build, and continues on the old build when that fails (ADR 0061).
+
 A launch or start refused before the JVM runs carries a `JavaRefusal`: the
 runtime tried, how it was chosen, what the host expects, and the mismatch or
 probe failure. A run that ends because a class needs a newer Java carries a

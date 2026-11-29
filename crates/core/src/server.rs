@@ -1268,6 +1268,10 @@ impl App {
         materialize_operator_setup(&server_dir, &record.network, record.operator_setup.as_ref())?;
         materialize_eula_file(&server_dir.join(EULA_FILE), &eula)?;
         emit_network_advisories(&record.network, observer)?;
+        if explicit_java.is_none() {
+            self.replace_vulnerable_java_for_start(id, &mut record, &claim, reporter, cancel)
+                .await?;
+        }
         let java = self
             .plan_java_for_host(
                 crate::InstalledHost::Server(id),
@@ -1280,6 +1284,21 @@ impl App {
                 },
             )
             .await?;
+        for advisory in self.java_advisories(&java.runtime) {
+            observer.emit(ephervex_server::ServerEvent::Warning(
+                ServerWarning::VulnerableJava {
+                    advisory: advisory.advisory.title(),
+                    version: java.runtime.version_string.clone(),
+                    fixed_in: advisory.fixed_in.map(|fixed| fixed.to_string()),
+                    mitigation: advisory
+                        .advisory
+                        .mitigation
+                        .iter()
+                        .map(|argument| (*argument).to_owned())
+                        .collect(),
+                },
+            ));
+        }
         let command = build_server_command(&server_dir, &launch, &java);
         record.last_started_at = Some(Utc::now());
         let _commit = self
@@ -1297,6 +1316,36 @@ impl App {
                 address: format!("localhost:{}", record.network.port),
             }),
         })
+    }
+
+    /// Replaces an affected managed runtime before a start plans its Java. The
+    /// start holds the server's claim, so the server's own setting is written
+    /// under it into the record the start keeps.
+    async fn replace_vulnerable_java_for_start(
+        &self,
+        id: ServerId,
+        record: &mut ServerRecord,
+        claim: &ephervex_storage::HostClaim,
+        reporter: &OperationReporter,
+        cancel: &CancellationToken,
+    ) -> CoreResult<()> {
+        let services = self.registry_for_services();
+        let mut own_pin = |java: &JavaOverride| -> CoreResult<()> {
+            let previous = record.java_override.replace(java.clone());
+            if let Err(error) = services.update_server_committed_claimed(record, claim) {
+                // Not saved, so a later write of this record must not save it.
+                record.java_override = previous;
+                return Err(error.into());
+            }
+            Ok(())
+        };
+        self.replace_vulnerable_java_before_launch(
+            crate::InstalledHost::Server(id),
+            &mut own_pin,
+            reporter,
+            cancel,
+        )
+        .await
     }
 
     pub(super) async fn run_prepared_server(

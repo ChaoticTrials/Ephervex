@@ -66,6 +66,9 @@ pub const RELEASE_TTL: std::time::Duration = std::time::Duration::from_hours(24)
 pub struct AdoptiumArchitecture(&'static str);
 
 impl AdoptiumArchitecture {
+    /// 64-bit x86, which every x86-64 JVM reports as `amd64`.
+    pub const X64: Self = Self("x64");
+
     /// Translates a `java.arch`/Rust `target_arch` value.
     ///
     /// Returns `None` for an architecture Adoptium does not publish, which is a

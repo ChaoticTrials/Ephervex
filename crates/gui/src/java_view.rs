@@ -3,9 +3,10 @@
 //! runtime section, the picker, the change preview and failure messages.
 
 use ephervex_core::{
-    AutomaticJava, ExpectedRuntime, FindingClass, FindingKind, HostJavaStatus, InstalledHost,
-    JavaCheck, JavaChoice, JavaChoices, JavaMismatch, JavaRefusal, JavaRuntimeFailure,
-    JavaRuntimePins, JavaRuntimeSummary, JavaSelectionMode, JavaUnavailable, ResolvedJava,
+    AdvisoryMatch, AutomaticJava, ExpectedRuntime, FindingClass, FindingKind, HostJavaStatus,
+    InstalledHost, JavaCheck, JavaChoice, JavaChoices, JavaMismatch, JavaRefusal,
+    JavaRuntimeFailure, JavaRuntimePins, JavaRuntimeSummary, JavaSelectionMode, JavaUnavailable,
+    ResolvedJava,
 };
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use ephervex_model::LoaderKind;
@@ -49,6 +50,37 @@ pub fn reported_runtime_line(version: &str, vendor: &str, arch: &str) -> String 
             ("arch", Arg::from(reported(arch, "gui-java-arch-unknown"))),
         ],
     )
+}
+
+/// "Affected by CVE-2026-114938 (Java4Shell)": the advisory that affects a
+/// runtime.
+#[must_use]
+pub fn advisory_title(advisory: &AdvisoryMatch) -> String {
+    lookup_args(
+        "gui-java-vulnerable-title",
+        [("advisory", Arg::from(advisory.advisory.title()))],
+    )
+}
+
+/// The fixed build and what to do about an advisory, or what to do when the
+/// runtime's release gets no fix. `replaced_at_launch` says Ephervex replaces
+/// the runtime itself before the next launch.
+#[must_use]
+pub fn advisory_remedy(advisory: &AdvisoryMatch, replaced_at_launch: bool) -> String {
+    let mitigation = Arg::from(advisory.advisory.mitigation.join(" "));
+    let Some(fixed) = advisory.fixed_in else {
+        return lookup_args("gui-java-vulnerable-unfixed", [("mitigation", mitigation)]);
+    };
+    let fixed = lookup_args(
+        "gui-java-vulnerable-fixed",
+        [("fixed", Arg::from(fixed.to_string()))],
+    );
+    let action = if replaced_at_launch {
+        lookup("gui-java-vulnerable-replaced")
+    } else {
+        lookup_args("gui-java-vulnerable-update", [("mitigation", mitigation)])
+    };
+    format!("{fixed} {action}")
 }
 
 /// Every setting that names a runtime, as one list: "instance Survival,
@@ -349,6 +381,15 @@ fn problem_text(kind: &FindingKind) -> String {
         FindingKind::JavaIncompatible { mismatch, .. } => mismatch_text(mismatch),
         FindingKind::JavaUnusable { .. } => lookup("gui-diagnosis-java-unusable"),
         FindingKind::JavaUnavailable { reason, .. } => unavailable_text(*reason),
+        FindingKind::JavaVulnerable {
+            advisory,
+            replaced_at_launch,
+            ..
+        } => format!(
+            "{}. {}",
+            advisory_title(advisory),
+            advisory_remedy(advisory, *replaced_at_launch)
+        ),
         _ => String::new(),
     }
 }
@@ -523,6 +564,7 @@ pub fn runtime_failure_text(failure: &JavaRuntimeFailure) -> String {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::expect_used)]
     use std::path::PathBuf;
 
     use ephervex_core::{
@@ -618,6 +660,43 @@ mod tests {
             &ResolvedJava::Unavailable(JavaUnavailable::DetectionDisabled),
         );
         assert_eq!(name, lookup("gui-java-resolved-detection-off"));
+    }
+
+    #[test]
+    fn an_advisory_names_the_fix_and_what_to_do() {
+        let fixed = ephervex_core::test_support::advisory_on_an_affected_processor("21.0.8")
+            .expect("21.0.8 is affected");
+        assert_eq!(
+            advisory_title(&fixed),
+            lookup_args(
+                "gui-java-vulnerable-title",
+                [("advisory", Arg::from("CVE-2026-114938 (Java4Shell)"))]
+            )
+        );
+        let fix = lookup_args(
+            "gui-java-vulnerable-fixed",
+            [("fixed", Arg::from("21.0.13.1"))],
+        );
+        assert_eq!(
+            advisory_remedy(&fixed, true),
+            format!("{fix} {}", lookup("gui-java-vulnerable-replaced"))
+        );
+        let mitigation = [("mitigation", Arg::from("-XX:-UseBASE64Intrinsics"))];
+        assert_eq!(
+            advisory_remedy(&fixed, false),
+            format!(
+                "{fix} {}",
+                lookup_args("gui-java-vulnerable-update", mitigation.clone())
+            )
+        );
+
+        let unfixed = ephervex_core::test_support::advisory_on_an_affected_processor("26.0.1")
+            .expect("26.0.1 is affected");
+        assert_eq!(
+            advisory_remedy(&unfixed, true),
+            lookup_args("gui-java-vulnerable-unfixed", mitigation),
+            "a release with no fix is never said to be replaced"
+        );
     }
 
     fn summary(version: &str, path: &str) -> JavaRuntimeSummary {

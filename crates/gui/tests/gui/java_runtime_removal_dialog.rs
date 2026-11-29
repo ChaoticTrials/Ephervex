@@ -74,6 +74,49 @@ fn removing_a_runtime_whose_pins_are_unknown_says_so() {
     assert_eq!(removals.borrow().as_slice(), [PATH.to_owned()]);
 }
 
+/// An affected managed runtime says what affects it and offers the update.
+#[test]
+fn an_affected_managed_runtime_offers_the_update() {
+    let ui = window();
+    let replacements: Rc<RefCell<Vec<String>>> = Rc::default();
+    let sink = Rc::clone(&replacements);
+    ui.on_replace_java_runtime(move |path| sink.borrow_mut().push(path.to_string()));
+    let advisory = "Affected by CVE-2026-114938 (Java4Shell). Fixed in Java 17.0.21.1.";
+    show_row(
+        &ui,
+        JavaRow {
+            advisory: advisory.into(),
+            replaceable: true,
+            ..managed_row()
+        },
+    );
+
+    assert!(widest(&ui, advisory).is_some());
+    widest(
+        &ui,
+        &lookup_args("gui-java-replace-runtime", [("value", Arg::from(PATH))]),
+    )
+    .expect("an affected managed runtime offers the update")
+    .invoke_accessible_default_action();
+
+    assert_eq!(replacements.borrow().as_slice(), [PATH.to_owned()]);
+}
+
+/// A runtime nothing affects offers no update.
+#[test]
+fn an_unaffected_runtime_offers_no_update() {
+    let ui = window();
+    show_row(&ui, managed_row());
+
+    assert!(
+        widest(
+            &ui,
+            &lookup_args("gui-java-replace-runtime", [("value", Arg::from(PATH))]),
+        )
+        .is_none()
+    );
+}
+
 fn java_page(ui: &AppWindow, pinning: &str) {
     let pinned_by = if pinning.is_empty() {
         String::new()
@@ -84,17 +127,35 @@ fn java_page(ui: &AppWindow, pinning: &str) {
 }
 
 fn runtime_row(ui: &AppWindow, pinned_by: String, pinning: &str, pins_known: bool) {
-    ui.set_java_runtimes(ModelRc::new(VecModel::from(vec![JavaRow {
+    show_row(
+        ui,
+        JavaRow {
+            pinned_by: pinned_by.into(),
+            pins_known,
+            pinning: pinning.into(),
+            ..managed_row()
+        },
+    );
+}
+
+fn managed_row() -> JavaRow {
+    JavaRow {
         path: PATH.into(),
         version: "17.0.12".into(),
         vendor: "Eclipse Adoptium".into(),
         title: "Java 17.0.12, Eclipse Adoptium, amd64".into(),
         origin: "managed".into(),
         compatible: "Java 17".into(),
-        pinned_by: pinned_by.into(),
-        pins_known,
-        pinning: pinning.into(),
-    }])));
+        pinned_by: "".into(),
+        pins_known: true,
+        pinning: "".into(),
+        advisory: "".into(),
+        replaceable: false,
+    }
+}
+
+fn show_row(ui: &AppWindow, row: JavaRow) {
+    ui.set_java_runtimes(ModelRc::new(VecModel::from(vec![row])));
     ui.invoke_open_settings("Java".into());
     settle(ui);
 }

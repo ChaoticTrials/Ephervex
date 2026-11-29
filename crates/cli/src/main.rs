@@ -22,43 +22,43 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use clap::{Args, CommandFactory as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 use ephervex_core::{
-    AccountRemoval, AccountStatus, AccountSummary, ApiSettings, App, ArgumentForm, Artifact,
-    ArtifactCacheHealth, AssetIndexRef, AuthEvent, AuthObserver, AuxiliaryKind, BundleContents,
-    BundleSelection, BundledDocumentHealth, CancellationToken, CaptureHealth, CapturedLine,
-    ClientCommit, ClientCommitWarning, ClientFolder, ClientRecord, CloneMethod, Compatibility,
-    Config, ConfigurationHealth, ControlResponse, CoreError, CrashReview, CreatedClient,
-    CredentialBackendHealth, CredentialOutcome, CredentialPresence, CredentialStorage,
-    DEFAULT_DIAGNOSTIC_BYTES, DEFAULT_SEARCH_LIMIT, DataPackOwner, DependencyKnowledge,
-    DependencyRefreshReport, DependentMods, DiagnosticEntry, DiagnosticFix, DiagnosticKind,
-    DiagnosticRequest, DiagnosticScope, DiagnosticSearch, DirectoryState, DuplicateClient,
-    EULA_CONFIRMATION_PHRASE, EntitlementLookup, Entitlements, EulaStatus, ExpectedRuntime,
-    FileDisposition, FindingClass, FindingKind, Freshness, GameExit, GroupFilter, HostJavaInstall,
-    HostJavaStatus, HostedStop, HostedStopOutcome, Hosting, ImpactedMod, ImportRequest,
-    ImportedPack, IncompatibilityReason, InstallationHealth, InstalledHost, InstalledMods,
-    InstanceFilter, InstanceGroup, InstanceSort, Integrity, IsolationRequest, IsolationRound,
-    IsolationSession, IsolationStep, JavaCheck, JavaHealth, JavaMismatch, JavaPathChoice,
-    JavaPinIndex, JavaPlan, JavaPlanRequest, JavaRefusal, JavaRuntime, JavaRuntimeFailure,
-    JavaRuntimePins, JavaRuntimeSummary, JavaSelectionMode, JavaTarget, JavaUnavailable,
-    LaunchAndConnectEvent, LaunchAndConnectObserver, LaunchAndConnectOptions,
+    AccountRemoval, AccountStatus, AccountSummary, AdvisoryMatch, ApiSettings, App, ArgumentForm,
+    Artifact, ArtifactCacheHealth, AssetIndexRef, AuthEvent, AuthObserver, AuxiliaryKind,
+    BundleContents, BundleSelection, BundledDocumentHealth, CancellationToken, CaptureHealth,
+    CapturedLine, ClientCommit, ClientCommitWarning, ClientFolder, ClientRecord, CloneMethod,
+    Compatibility, Config, ConfigurationHealth, ControlResponse, CoreError, CrashReview,
+    CreatedClient, CredentialBackendHealth, CredentialOutcome, CredentialPresence,
+    CredentialStorage, DEFAULT_DIAGNOSTIC_BYTES, DEFAULT_SEARCH_LIMIT, DataPackOwner,
+    DependencyKnowledge, DependencyRefreshReport, DependentMods, DiagnosticEntry, DiagnosticFix,
+    DiagnosticKind, DiagnosticRequest, DiagnosticScope, DiagnosticSearch, DirectoryState,
+    DuplicateClient, EULA_CONFIRMATION_PHRASE, EntitlementLookup, Entitlements, EulaStatus,
+    ExpectedRuntime, FileDisposition, FindingClass, FindingKind, Freshness, GameExit, GroupFilter,
+    HostJavaInstall, HostJavaStatus, HostedStop, HostedStopOutcome, Hosting, ImpactedMod,
+    ImportRequest, ImportedPack, IncompatibilityReason, InstallationHealth, InstalledHost,
+    InstalledMods, InstanceFilter, InstanceGroup, InstanceSort, Integrity, IsolationRequest,
+    IsolationRound, IsolationSession, IsolationStep, JavaCheck, JavaHealth, JavaMismatch,
+    JavaPathChoice, JavaPinIndex, JavaPlan, JavaPlanRequest, JavaRefusal, JavaRuntime,
+    JavaRuntimeFailure, JavaRuntimePins, JavaRuntimeSummary, JavaSelectionMode, JavaTarget,
+    JavaUnavailable, LaunchAndConnectEvent, LaunchAndConnectObserver, LaunchAndConnectOptions,
     LaunchAndConnectOutcome, LaunchEvent, LaunchFeatures, LaunchObserver, LaunchOptions,
     LaunchOutcome, LaunchSelector, LaunchState, LinkingState, LoginFlow, LoginOptions,
-    LoginRequest, MAX_SEARCH_MATCHES, MINECRAFT_EULA_REFERENCE, ManagedInstallation, ManagedMod,
-    ManagedModInstallation, ManagedModSnapshot, ModInstallPlan, ModInstallRequest, ModMutation,
-    ModMutationPlan, ModPresence, ModProjectDetails, ModRelations, ModSearchQuery,
-    ModSearchResults, ModVersionChoice, NetworkAccess, NewClient, NewServer, OperationReporter,
-    OptionalCandidate, OptionalSelection, OptionalStatus, OrganizationView, OutputLine,
-    PackAnalysis, PackContentOrigin, PackContentPresence, PackContentSnapshot, PackRecipe,
-    PackSide, Paths, PlanWarning, PlannedFile, PlannedMod, PlannedOutcome, PreferenceApplication,
-    PreferenceId, PreferenceKey, ProcessMonitor, PromotionRequest, PromotionWarning,
-    ReconciliationReport, RefusedJavaChoice, RelatedMod, ReleaseListing, RequiredMods,
-    RequirementBasis, RoundAnswer, RunFilter, RuntimeClassification, RuntimeInventory,
-    SearchOptions, SecretString, ServerCommitWarning, ServerContentSource, ServerCreateOptions,
-    ServerEvent, ServerExit, ServerFolder, ServerNetworkChange, ServerObserver,
-    ServerPersistenceHealth, ServerRecord, ServerWarning, Session, SharedArtifactReport,
-    SideSupport, SkipReason, SnapshotOrigin, SnapshotRecord, SnapshotRestoreOptions,
-    StartedServerLifetime, SuspectConfidence, SuspectReason, TerminationRequests, TextAnchor,
-    TextView, UnknownServerFiles, UnverifiedOptional, VerificationReport, VersionMetadata,
-    VersionOrder, VersionRecord, format_binary_bytes,
+    LoginRequest, MAX_SEARCH_MATCHES, MINECRAFT_EULA_REFERENCE, ManagedInstallation,
+    ManagedJavaReplacement, ManagedMod, ManagedModInstallation, ManagedModSnapshot, ModInstallPlan,
+    ModInstallRequest, ModMutation, ModMutationPlan, ModPresence, ModProjectDetails, ModRelations,
+    ModSearchQuery, ModSearchResults, ModVersionChoice, NetworkAccess, NewClient, NewServer,
+    OperationReporter, OptionalCandidate, OptionalSelection, OptionalStatus, OrganizationView,
+    OutputLine, PackAnalysis, PackContentOrigin, PackContentPresence, PackContentSnapshot,
+    PackRecipe, PackSide, Paths, PlanWarning, PlannedFile, PlannedMod, PlannedOutcome,
+    PreferenceApplication, PreferenceId, PreferenceKey, PreviousBuildKept, ProcessMonitor,
+    PromotionRequest, PromotionWarning, ReconciliationReport, RefusedJavaChoice, RelatedMod,
+    ReleaseListing, RequiredMods, RequirementBasis, RoundAnswer, RunFilter, RuntimeClassification,
+    RuntimeInventory, SearchOptions, SecretString, ServerCommitWarning, ServerContentSource,
+    ServerCreateOptions, ServerEvent, ServerExit, ServerFolder, ServerNetworkChange,
+    ServerObserver, ServerPersistenceHealth, ServerRecord, ServerWarning, Session,
+    SharedArtifactReport, SideSupport, SkipReason, SnapshotOrigin, SnapshotRecord,
+    SnapshotRestoreOptions, StartedServerLifetime, SuspectConfidence, SuspectReason,
+    TerminationRequests, TextAnchor, TextView, UnknownServerFiles, UnverifiedOptional,
+    VerificationReport, VersionMetadata, VersionOrder, VersionRecord, format_binary_bytes,
 };
 use ephervex_i18n::Arg as MessageArg;
 use ephervex_model::{
@@ -1144,6 +1144,17 @@ enum JavaCommand {
         /// Download a managed runtime if nothing installed is compatible.
         #[arg(long)]
         install: bool,
+    },
+    /// Replace a managed runtime with the newest Temurin build of the same Java
+    /// version.
+    ///
+    /// The new build is installed and checked first. Instances, servers and the
+    /// launcher preference that use the old build are switched to the new one,
+    /// and the old build is removed once nothing uses it. A running host keeps
+    /// its setting, and the old build is kept for it.
+    Replace {
+        /// The `bin/java` of the managed runtime to replace.
+        path: PathBuf,
     },
     /// Download and install a managed Temurin runtime.
     ///
@@ -2455,12 +2466,12 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
             runtime.block_on(run_minecraft_command(&app, command, cli.json))
         }
         Command::Java { command } => {
-            let app = open_app()?;
+            let mut app = open_app()?;
             // Probing forks a JVM per candidate and the managed provider
             // downloads; both need an executor, for the same reason the
             // Minecraft commands do.
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(run_java_command(&app, command, cli.json))
+            runtime.block_on(run_java_command(&mut app, command, cli.json))
         }
         Command::Account { command } => {
             let mut app = open_app()?;
@@ -7816,19 +7827,31 @@ async fn run_minecraft_command(
     Ok(())
 }
 
-async fn run_java_command(app: &App, command: &JavaCommand, json: bool) -> anyhow::Result<()> {
+async fn run_java_command(app: &mut App, command: &JavaCommand, json: bool) -> anyhow::Result<()> {
     match command {
         JavaCommand::List => show_runtimes(
+            app,
             app.java_runtimes().await?.as_ref(),
             readable_pin_index(app).as_ref(),
             json,
         ),
         JavaCommand::Refresh => {
             show_runtimes(
+                app,
                 app.refresh_java_runtimes().await?.as_ref(),
                 readable_pin_index(app).as_ref(),
                 json,
             );
+        }
+        JavaCommand::Replace { path } => {
+            let replacement = app
+                .replace_managed_java_runtime(
+                    path,
+                    &OperationReporter::silent("replacing-java"),
+                    &CancellationToken::new(),
+                )
+                .await?;
+            show_java_replacement(&replacement, json);
         }
         JavaCommand::Test { path } => {
             let runtime = app.test_java_runtime(path).await?;
@@ -7887,6 +7910,102 @@ async fn run_java_command(app: &App, command: &JavaCommand, json: bool) -> anyho
         }
     }
     Ok(())
+}
+
+/// A known advisory that affects a runtime, for `--json`.
+fn advisory_json(advisory: &AdvisoryMatch) -> serde_json::Value {
+    serde_json::json!({
+        "id": advisory.advisory.id,
+        "name": advisory.advisory.name,
+        "fixed_in": advisory.fixed_in.map(|fixed| fixed.to_string()),
+        "mitigation": advisory.advisory.mitigation,
+    })
+}
+
+/// What replacing a managed runtime did.
+fn show_java_replacement(replacement: &ManagedJavaReplacement, json: bool) {
+    let kept = match &replacement.kept {
+        None => serde_json::Value::Null,
+        Some(PreviousBuildKept::NoNewerBuild) => serde_json::json!({"reason": "no_newer_build"}),
+        Some(PreviousBuildKept::InUse) => serde_json::json!({"reason": "in_use"}),
+        Some(PreviousBuildKept::StillNamed { hosts, launcher }) => serde_json::json!({
+            "reason": "still_named",
+            "hosts": hosts
+                .iter()
+                .map(|pin| serde_json::json!({
+                    "kind": pin.host.kind(),
+                    "id": pin.host.id(),
+                    "name": pin.name,
+                }))
+                .collect::<Vec<_>>(),
+            "launcher": launcher,
+        }),
+    };
+    if json {
+        print_json(&serde_json::json!({
+            "previous": runtime_json(&replacement.previous),
+            "runtime": runtime_json(&replacement.installation.runtime),
+            "moved": replacement
+                .moved
+                .iter()
+                .map(|pin| serde_json::json!({
+                    "kind": pin.host.kind(),
+                    "id": pin.host.id(),
+                    "name": pin.name,
+                }))
+                .collect::<Vec<_>>(),
+            "moved_launcher": replacement.moved_launcher,
+            "kept": kept,
+            "advisories": replacement
+                .advisories
+                .iter()
+                .map(advisory_json)
+                .collect::<Vec<_>>(),
+        }));
+        return;
+    }
+    outln!("previous:  {}", replacement.previous.version_string);
+    if replacement.kept == Some(PreviousBuildKept::NoNewerBuild) {
+        outln!(
+            "status:    no newer build of Java {} is available",
+            replacement.previous.version.major
+        );
+    } else {
+        outln!(
+            "java:      {} ({})",
+            replacement.installation.runtime.version_string,
+            replacement.installation.runtime.executable.display()
+        );
+        for pin in &replacement.moved {
+            outln!("moved:     {} {}", pin.host.kind(), pin.name);
+        }
+        if replacement.moved_launcher {
+            outln!("moved:     the launcher preference");
+        }
+        match &replacement.kept {
+            None => outln!("status:    replaced; the previous build was removed"),
+            Some(PreviousBuildKept::StillNamed { hosts, launcher }) => {
+                let mut named: Vec<String> = hosts
+                    .iter()
+                    .map(|pin| format!("{} {}", pin.host.kind(), pin.name))
+                    .collect();
+                if *launcher {
+                    named.push("the launcher preference".to_owned());
+                }
+                outln!(
+                    "status:    installed; the previous build was kept because {} still names it",
+                    named.join(", ")
+                );
+            }
+            Some(PreviousBuildKept::InUse) => outln!(
+                "status:    installed; the previous build was kept because a running process uses it"
+            ),
+            Some(PreviousBuildKept::NoNewerBuild) => {}
+        }
+    }
+    for advisory in &replacement.advisories {
+        outln!("warning:   still affected by {advisory}");
+    }
 }
 
 // ----------------------------------------------------------------- accounts
@@ -8467,7 +8586,7 @@ fn runtime_pinned_by_json(runtime: &JavaRuntime, pins: Option<&JavaPinIndex>) ->
     })
 }
 
-fn show_runtimes(inventory: &RuntimeInventory, pins: Option<&JavaPinIndex>, json: bool) {
+fn show_runtimes(app: &App, inventory: &RuntimeInventory, pins: Option<&JavaPinIndex>, json: bool) {
     if json {
         print_json(&serde_json::json!({
                     "runtimes": inventory
@@ -8476,6 +8595,11 @@ fn show_runtimes(inventory: &RuntimeInventory, pins: Option<&JavaPinIndex>, json
                         .map(|runtime| {
                             let mut value = runtime_json(runtime);
                             value["pinned_by"] = runtime_pinned_by_json(runtime, pins);
+                            value["advisories"] = app
+                                .java_advisories(runtime)
+                                .iter()
+                                .map(advisory_json)
+                                .collect();
                             value
                         })
                         .collect::<Vec<_>>(),
@@ -8508,6 +8632,9 @@ fn show_runtimes(inventory: &RuntimeInventory, pins: Option<&JavaPinIndex>, json
                 runtime.executable.display()
             );
             outln!("     {}", runtime.vendor);
+            for advisory in app.java_advisories(runtime) {
+                outln!("     affected by {advisory}");
+            }
             let Some(pinned) = pins.map(|pins| pins.pins_for(runtime)) else {
                 continue;
             };
@@ -10346,6 +10473,24 @@ fn java_problem_text(kind: &FindingKind) -> String {
             reason: JavaUnavailable::NothingCompatible,
             ..
         } => "no compatible runtime is installed and automatic download is off".to_owned(),
+        FindingKind::JavaVulnerable {
+            advisory,
+            replaced_at_launch,
+            ..
+        } => {
+            if *replaced_at_launch {
+                format!(
+                    "affected by {advisory}; the next launch replaces it with the current build"
+                )
+            } else if advisory.advisory.mitigation.is_empty() {
+                format!("affected by {advisory}")
+            } else {
+                format!(
+                    "affected by {advisory}; mitigation: {}",
+                    advisory.advisory.mitigation.join(" ")
+                )
+            }
+        }
         _ => String::new(),
     }
 }
@@ -10506,6 +10651,17 @@ fn java_finding_json(kind: &FindingKind) -> serde_json::Value {
         FindingKind::JavaUnavailable { reason, .. } => serde_json::json!({
             "kind": "unavailable",
             "reason": reason.as_str(),
+        }),
+        FindingKind::JavaVulnerable {
+            runtime,
+            advisory,
+            replaced_at_launch,
+        } => serde_json::json!({
+            "kind": "vulnerable",
+            "path": json_path(&runtime.path),
+            "version": runtime.version,
+            "advisory": advisory_json(advisory),
+            "replaced_at_launch": replaced_at_launch,
         }),
         _ => serde_json::Value::Null,
     }
@@ -10962,6 +11118,32 @@ fn print_server_warning(warning: &ServerWarning, json: bool) {
             } else {
                 eprintln!(
                     "warning: {address}:{port} was unavailable during the advisory check: {detail}"
+                );
+            }
+        }
+        ServerWarning::VulnerableJava {
+            advisory,
+            version,
+            fixed_in,
+            mitigation,
+        } => {
+            if json {
+                print_json(&serde_json::json!({
+                    "event": "warning",
+                    "kind": "vulnerable_java",
+                    "advisory": advisory,
+                    "version": version,
+                    "fixed_in": fixed_in,
+                    "mitigation": mitigation,
+                }));
+            } else {
+                let fix = fixed_in.as_ref().map_or_else(
+                    || "no fixed build of this release exists".to_owned(),
+                    |fixed| format!("fixed in {fixed}"),
+                );
+                eprintln!(
+                    "warning: Java {version} is affected by {advisory}, {fix}; mitigation: {}",
+                    mitigation.join(" ")
                 );
             }
         }

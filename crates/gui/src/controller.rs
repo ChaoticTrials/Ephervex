@@ -7740,6 +7740,19 @@ fn register_java_actions(ui: &AppWindow, commands: &Sender<Command>) {
             Command::CheckJavaPath(PathBuf::from(path.as_str())),
         );
     });
+
+    let sender = commands.clone();
+    ui.on_remove_java_runtime(move |path| {
+        send(&sender, Command::RemoveManagedJavaRuntime(path.to_string()));
+    });
+
+    let sender = commands.clone();
+    ui.on_replace_java_runtime(move |path| {
+        send(
+            &sender,
+            Command::ReplaceManagedJavaRuntime(path.to_string()),
+        );
+    });
 }
 
 fn register_settings(
@@ -7804,11 +7817,6 @@ fn register_settings(
     register_watched_folders(ui, commands);
 
     register_java_actions(ui, commands);
-
-    let sender = commands.clone();
-    ui.on_remove_java_runtime(move |path| {
-        send(&sender, Command::RemoveManagedJavaRuntime(path.to_string()));
-    });
 
     let sender = commands.clone();
     let weak = ui.as_weak();
@@ -13085,6 +13093,8 @@ fn java_rows(rows: Vec<JavaData>) -> Vec<JavaRow> {
             },
             pins_known: row.pinned_by.is_some(),
             pinning: row.pinned_by.unwrap_or_default().into(),
+            advisory: row.advisory.into(),
+            replaceable: row.replaceable,
         })
         .collect()
 }

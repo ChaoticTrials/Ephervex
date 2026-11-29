@@ -1229,6 +1229,9 @@ export component AppWindow inherits Window {
     // Offered only for a runtime Ephervex installed: the rest were found,
     // not placed, and are not the launcher's to delete.
     callback remove-java-runtime(string);
+    // Installs the current build of a managed runtime's release, moves what
+    // used the old build to it, and removes the old build.
+    callback replace-java-runtime(string);
     callback save-java-settings(bool, bool, string, string, string);
     callback minecraft-select-category(int);
     callback minecraft-set-query(string);
@@ -2066,7 +2069,9 @@ export component AppWindow inherits Window {
                                                     }
                                                     BodyText { text: java.path; font-family: Theme.mono-family; font-size: Theme.label-size; overflow: elide; }
                                                     if java.pinned-by != "" : BodyText { text: java.pinned-by; color: Theme.text-muted; font-size: Theme.label-size; wrap: word-wrap; }
+                                                    if java.advisory != "" : BodyText { text: java.advisory; color: Theme.warning; font-size: Theme.label-size; wrap: word-wrap; }
                                                 }
+                                                if java.replaceable : VerticalLayout { alignment: center; AppButton { text: GuiI18n.text("gui-java-replace"); icon: @image-url("../../../assets/icons/refresh.svg"); compact: true; accessible-name: GuiI18n.value("gui-java-replace-runtime", java.path); clicked => { root.replace-java-runtime(java.path); } } }
                                                 // Only what the launcher installed itself offers the
                                                 // bin: a runtime found on the system belongs to
                                                 // whoever put it there.

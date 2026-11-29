@@ -52,7 +52,7 @@ trail survives. Number 0056 is unused.
 | [0043](0043-diagnostics-explains-and-changes-nothing-until-a-previewed-fix-is-applied.md) | Diagnostics explains, and changes nothing until a previewed fix is applied | Accepted |
 | [0044](0044-rpm-packages-are-published-to-the-signed-package-repository.md) | RPM packages are published to the signed package repository | Accepted (amends ADR 0026) |
 | [0045](0045-a-server-installs-catalog-mods-into-its-own-recipe.md) | A server installs catalog mods into its own recipe | Accepted |
-| [0046](0046-a-hosts-java-runtime-is-changed-through-a-previewed-fix.md) | A host's Java runtime is changed through a previewed fix | Accepted |
+| [0046](0046-a-hosts-java-runtime-is-changed-through-a-previewed-fix.md) | A host's Java runtime is changed through a previewed fix | Accepted (amended by ADR 0061) |
 | [0047](0047-a-theme-folder-carries-branding-confined-to-its-own-branding-folder.md) | A theme folder carries branding confined to its own branding folder | Accepted (amends ADR 0042) |
 | [0048](0048-instance-organization-is-presentation-state-outside-host-metadata.md) | Instance organization is presentation state outside host metadata | Accepted |
 | [0049](0049-a-seasonal-theme-stands-in-for-a-built-in-theme-during-its-season.md) | A seasonal theme stands in for a built-in theme during its season | Accepted (amended by ADR 0057) |
@@ -66,3 +66,4 @@ trail survives. Number 0056 is unused.
 | [0058](0058-a-host-keeps-a-bounded-history-under-the-state-root.md) | A host keeps a bounded history under the state root | Accepted |
 | [0059](0059-a-hashed-mod-list-is-an-import-source.md) | A hashed mod list is an import source | Accepted |
 | [0060](0060-an-additional-launch-runs-in-a-linked-game-directory-with-its-own-logs.md) | An additional launch runs in a linked game directory with its own logs | Accepted |
+| [0061](0061-a-managed-runtime-a-security-advisory-affects-is-replaced-before-launch.md) | A managed runtime a security advisory affects is replaced before launch | Accepted (amends ADR 0046) |

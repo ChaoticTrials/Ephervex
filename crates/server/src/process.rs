@@ -119,6 +119,19 @@ pub enum ServerWarning {
         port: u16,
         detail: String,
     },
+    /// The Java runtime the server starts on is a build a known security
+    /// advisory affects on this machine.
+    VulnerableJava {
+        /// The advisory identifier and name, such as
+        /// `CVE-2026-114938 (Java4Shell)`.
+        advisory: String,
+        /// The runtime's version, exactly as it reported it.
+        version: String,
+        /// The first fixed build of the runtime's release, when it has one.
+        fixed_in: Option<String>,
+        /// JVM arguments that turn the flaw off on an affected build.
+        mitigation: Vec<String>,
+    },
 }
 
 /// How many output lines may wait for a consumer before further ones are dropped.

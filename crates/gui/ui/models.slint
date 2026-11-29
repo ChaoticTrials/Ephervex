@@ -714,6 +714,11 @@ export struct JavaRow {
     pins-known: bool,
     // The same settings as a bare list, for the removal confirmation.
     pinning: string,
+    // The known advisories that affect the runtime and what to do, empty when
+    // none does.
+    advisory: string,
+    // Ephervex manages it and a newer build of its release fixes an advisory.
+    replaceable: bool,
 }
 
 // One server.properties key in a server's Properties form. Every string

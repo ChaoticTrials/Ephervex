@@ -20,6 +20,7 @@
 //! | [`rules`] | the hook a loader uses to constrain the choice further |
 //! | [`expected`] | the requirement a host states, as a major plus loader bounds |
 //! | [`selection`] | choosing, including instance and launch overrides |
+//! | [`advisory`] | known security advisories against runtime builds |
 //! | [`adoptium`] | the Temurin release index |
 //! | [`managed`] | downloading and installing a runtime, without root |
 //! | [`archive`] | unpacking a tarball under the security rules |
@@ -64,6 +65,7 @@
 //! two sets of rules to keep in step.
 
 pub mod adoptium;
+pub mod advisory;
 pub mod archive;
 pub mod discovery;
 pub mod error;
@@ -77,6 +79,10 @@ pub mod selection;
 pub mod version;
 
 pub use adoptium::{ADOPTIUM_API_BASE, AdoptiumArchitecture, AdoptiumClient, ManagedRelease};
+pub use advisory::{
+    AdvisoryMatch, AffectedRelease, HostCpu, KNOWN_ADVISORIES, RuntimeAdvisory,
+    advisories_affecting,
+};
 pub use archive::{ArchiveError, ExtractionLimits, ExtractionReport, extract_tar_gz};
 pub use discovery::{
     JavaDiscovery, JavaOrigin, JavaRuntime, JavaSourceKind, ProbeFailure, RuntimeInventory,

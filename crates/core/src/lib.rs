@@ -54,6 +54,7 @@ mod isolation_servers;
 pub mod issue_link;
 pub mod issue_summary;
 mod jar_requirements;
+pub mod java_advisory;
 pub mod java_choices;
 pub mod java_failure;
 pub mod java_install;
@@ -170,6 +171,7 @@ pub use issue_link::{
     IssueLinkRefusal, MAX_ISSUE_LINK_BYTES, open_issue_link, validated_issue_link,
 };
 pub use issue_summary::{IssueSummaryFacts, issue_summary};
+pub use java_advisory::{ManagedJavaReplacement, PreviousBuildKept};
 pub use java_choices::{
     AutomaticJava, JavaChoice, JavaChoices, JavaPinIndex, JavaRuntimePins, LauncherJavaChoice,
     PinningHost,
@@ -343,10 +345,10 @@ pub use ephervex_download::{
 /// `ephervex-download` to its manifest to show a progress bar.
 pub use ephervex_download::{Freshness, OperationReporter, ProgressSink};
 pub use ephervex_java::{
-    EffectiveJvmSettings, ExpectedJava, GlobalJavaSettings, JavaError, JavaOrigin, JavaPathChoice,
-    JavaRuntime, JavaSourceKind, JavaVersion, JvmField, ManagedInstallation, ManagedRelease,
-    PinSource, ProbeFailure, RejectedRuntime, RejectionReason, RequiredJava, RequirementBasis,
-    RuleRejection, RuntimeInventory, VersionBound,
+    AdvisoryMatch, EffectiveJvmSettings, ExpectedJava, GlobalJavaSettings, JavaError, JavaOrigin,
+    JavaPathChoice, JavaRuntime, JavaSourceKind, JavaVersion, JvmField, ManagedInstallation,
+    ManagedRelease, PinSource, ProbeFailure, RejectedRuntime, RejectionReason, RequiredJava,
+    RequirementBasis, RuleRejection, RuntimeAdvisory, RuntimeInventory, VersionBound,
 };
 pub use ephervex_loaders::{InstalledServer, LoaderBuild, LoaderVersionListing, ServerLaunch};
 pub use ephervex_minecraft::{
