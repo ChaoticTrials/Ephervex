@@ -40,7 +40,8 @@ ran last, and recent activity. See [Running and activity](#running-and-activity)
 Each card shows the host's name, a colored square and strip for its state, a
 favorite star, its group, chips for the Minecraft version and loader, and one
 state line: **Ready**, **Not yet**, **Last run** with how long ago, or **Needs
-fix**. A badge counts the problems recorded for the host. Press a card to open
+fix**. A badge counts the problems recorded for the host, the reasons that
+keep it from starting; warnings are not counted. Press a card to open
 that host. Search, filters, and groups narrow a long list; see
 [Instances](./instances.mdx#search-filter-and-sort-instances).
 
@@ -167,8 +168,10 @@ that host's folder, and the other buttons add a pane below or close the pane.
 
 The **Running now** card on Home lists the client instances and servers
 Ephervex currently supervises. You can open their logs, stop a game, or open a
-server console from it. **Needs your attention** lists hosts with a recorded
-problem and opens the host that explains it, and **Continue where you left
+server console from it. **Needs your attention** lists each recorded problem
+and warning and counts them separately: a problem keeps the host from starting,
+a warning does not. A recorded reason opens the host's **Overview**, and a
+failed run of an instance opens its **Diagnostics**. **Continue where you left
 off** lists the hosts you ran last.
 
 <ThemeScreenshot state="running-page" alt="Home with a running client instance and server and their process controls" />
