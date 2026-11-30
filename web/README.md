@@ -136,18 +136,14 @@ and point the domain's DNS at GitHub Pages. `.github/workflows/pages.yml` builds
 and uploads `web/build/`, then deploys it with `actions/deploy-pages`; deployment
 does not create a commit.
 
-Pages deploys after a successful GitHub Release workflow or a manually published
-release. A push to `main` that changes `web/`, `tools/auto-screenshot-tool/`,
-`assets/`, `crates/options/data/minecraft-options.json`, or the Pages workflow
-also deploys when a published full release exists. The latest published full
-release supplies the application source and Cargo lockfile. On `main` pushes and
-manual dispatches, the workflow applies the current website, screenshot tool,
-and artwork to that released source. The options dataset always comes from
-`main`. If a capture needs an unreleased application change, the build fails and
-the prior Pages deployment stays in place. A manual run with
-`from_current_commit` builds from the chosen commit instead of the latest
-release, and deploys even before any release exists. Each build regenerates the
-1920x1080 screenshots and their WebP assets without committing generated files. GitHub release downloads are the installation page's source;
+Pages builds the site, its screenshots, and the options feed from the tip of
+`main`. It deploys after a successful GitHub Release workflow, a manually
+published release, a manual dispatch, or a push to `main` that changes `web/`,
+`tools/auto-screenshot-tool/`, `assets/`,
+`crates/options/data/minecraft-options.json`, or the Pages workflow. An
+application change alone does not rebuild the site, so screenshots do not run
+ahead of the text that describes them. Each build regenerates the 1920x1080
+screenshots and their WebP assets without committing generated files. GitHub release downloads are the installation page's source;
 see `.github/workflows/release.yml` for artifact names and architectures.
 
 The site publishes the Minecraft options dataset at
