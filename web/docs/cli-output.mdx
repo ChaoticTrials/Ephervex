@@ -120,7 +120,8 @@ Specific cases:
 - `doctor` prints its health report and returns `1` if it finds a fault.
 - `mod verify` fails when it finds a recorded-file fault.
 - `mod refresh` fails if a catalog could not be reached, even if it prints
-  results for other mods.
+  results for other mods. A release a catalog refused to describe is counted in
+  `refused` and does not fail the command.
 - `instance persist` fails if a requested linked server remains temporary,
   even if the client was moved successfully.
 - `launch` fails when Minecraft exits unsuccessfully without a requested stop.

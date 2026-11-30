@@ -1530,7 +1530,11 @@ addresses, which is provider data rather than an inference from a file name; an
 address that proves no catalog release leaves the release unknown instead of
 recording a version number as an identifier. Provider titles, compatibility, and
 artwork are enrichment over that state: they are served through the metadata
-cache, and failing to fetch them costs a label rather than a mod. A recorded mod
+cache, and failing to fetch them costs a label rather than a mod. When a
+catalog describes the projects but not every installed release, the listing
+reports `MetadataAvailability::Partial`: those rows keep the release an earlier
+answer remembered, or none, and one unanswered file never drops the versions of
+the other mods. A remembered release is never erased. A recorded mod
 whose jar is absent from `mods/` is marked absent rather than forgotten: the
 recipe still wants it, so a repair still fetches it and a server built from the
 recipe still contains it, but the mod list leaves it out, except a row for a jar the list itself
@@ -1672,7 +1676,10 @@ that does not answer for a release, costs only those mods' answers; they keep
 what they had, and a mod nothing had asked about stays unasked rather than being
 recorded as needing nothing, which is the one outcome that would turn a missing
 answer into a confident wrong one. The explicit refresh names such a catalog in
-its report.
+its report. A release a catalog refuses to describe (no longer served, no
+digest, or an address outside its delivery hosts) is counted in the report's
+`refused`, and that mod keeps what it had, usually nothing; it does not make
+the refresh incomplete, since asking again would not change the answer.
 
 Two questions are asked of that state, both offline and both pure. What else
 stops loading if this mod does, which is the same answer for turning a mod off

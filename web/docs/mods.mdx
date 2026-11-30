@@ -395,7 +395,11 @@ button above the mods list to update names, artwork, and dependencies.
 
 While a refresh runs, the list keeps the names, artwork, and versions it
 already shows, and the button is unavailable. If the refresh fails, the list
-stays as it was and a message under the toolbar says so.
+stays as it was and a message under the toolbar says so. If a catalog
+answered for the mods but not for every installed release, the list says
+"Ephervex could not look up every installed release. Those mods show the
+version recorded earlier, if any." The other mods keep their versions, and a
+version Ephervex already knew is never erased.
 
 </TabItem>
 <TabItem value="cli" label="CLI">
@@ -409,6 +413,10 @@ ephervex mod refresh --instance INSTANCE_ID
 catalogs for current relation information and stores the answers it gets. If a
 catalog cannot be reached, `refresh` still records the answers from the
 catalogs that responded, then exits with an error naming the ones that did not.
+A release a catalog refuses to describe, such as a file it no longer serves, is
+counted as `refused by catalog` (`refused` in `--json`). That mod keeps the
+relations recorded earlier, if any, and asking again would not change the
+answer, so it does not make the refresh fail.
 
 </TabItem>
 </Tabs>
