@@ -83,7 +83,9 @@ ephervex instance create "Mod Test" --minecraft VERSION --loader neoforge --load
 You need an [account](./accounts.mdx) before launching. The first launch
 downloads missing game files. Ephervex picks a compatible Java runtime unless
 one is [pinned](#set-java-and-memory-for-one-instance). The workspace header
-shows that runtime and its status. A launch Ephervex refuses names the runtime
+shows that runtime and its status, including a
+[known security flaw](./settings.mdx#runtimes-with-a-known-security-flaw) that
+affects it. A launch Ephervex refuses names the runtime
 it tried, how it was chosen, and the Java the instance expects.
 
 <Tabs groupId="interface" queryString="interface">

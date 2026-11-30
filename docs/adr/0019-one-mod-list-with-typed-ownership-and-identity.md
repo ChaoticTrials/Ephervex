@@ -72,7 +72,9 @@ Artwork has a cache store of its own rather than sharing the content-addressed
 downloads store. A provider publishes no hash for an icon, so there is nothing
 to verify, and an unverifiable file does not belong among files whose identity
 is a checked digest. It is still held to the transport and host policy an
-untrusted pack's downloads are held to, plus a size ceiling.
+untrusted pack's downloads are held to, plus a size ceiling. Each stored entry
+is decoded once and re-encoded as PNG at most 128 pixels on a side, the size it
+is drawn at.
 
 ## Amendment: a jar the user supplies over a recorded file
 

@@ -332,7 +332,9 @@ while none is. Only the groups that are on are removed.
 
 Nothing is removed until you confirm. The cleanup then checks every file again
 and skips any that a launch, an installation, or a change to an instance has
-claimed since the review. Files kept for a stated reason, and instances,
+claimed since the review. If the saved entry of an instance or server cannot be
+read, the review names it and judges nothing unused until that entry can be
+read or the host is deleted. Files kept for a stated reason, and instances,
 servers, mods, worlds, configuration, snapshots, and recovery files, are never
 part of the cleanup. Removed shared files are downloaded or unpacked again the
 next time something needs them.
