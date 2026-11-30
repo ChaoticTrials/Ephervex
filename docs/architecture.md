@@ -46,7 +46,7 @@ prevents UI code from acquiring storage or provider policy accidentally.
 | `ephervex-auth` | Microsoft, Xbox, and Minecraft Services authentication; offline identities; account sessions; keyring and memory-only credentials |
 | `ephervex-loaders` | Vanilla, Forge, and NeoForge metadata resolution and client/server installation |
 | `ephervex-options` | Line-preserving `options.txt` parsing, the generated per-release compatibility dataset and its remote feed, and version-aware application of global preferences |
-| `ephervex-pack` | Format detection, hardened archive handling, provider-neutral recipes, Modrinth and CurseForge manifest parsing, optional selection, materialization, and managed-mod installation |
+| `ephervex-pack` | Format detection, hardened archive handling, provider-neutral recipes, Modrinth and CurseForge manifest parsing, Prism/MultiMC instance export reading, optional selection, materialization, and managed-mod installation |
 | `ephervex-mod-platform` | Modrinth and CurseForge project/version catalogs behind one provider trait, the CurseForge third-party API transport (a user-supplied key, with nothing persisted), compatibility verdicts, and provider-neutral dependency resolution |
 | `ephervex-server` | Dedicated-server properties, EULA enforcement, process identity, foreground supervision, control channel, and bounded capture |
 | `ephervex-core` | Application services and error classification shared by frontends |
@@ -2136,7 +2136,8 @@ is a review question rather than something already released.
 ## Supported scope and known boundaries
 
 The supported scope includes Linux, Minecraft release versions from 1.12.2
-onward, Vanilla, Forge, NeoForge, Modrinth and CurseForge pack import, Modrinth
+onward, Vanilla, Forge, NeoForge, Modrinth and CurseForge pack import, Prism
+and MultiMC instance export import, Modrinth
 and CurseForge mod browsing with dependency resolution, direct mod installation
 onto a server, and linked-server reconstruction from retained recipes, plus launching a linked client directly
 into a local managed server. Logs, crash reports, and launcher diagnostics are
@@ -2144,7 +2145,13 @@ inspectable through `ephervex-core`, the CLI, and the GUI. CurseForge pack
 import and CurseForge browsing use the key saved in Settings (official release
 builds fall back to a built-in key, and a build without one needs the user's
 own; ADR 0022, ADR 0030) and cannot obtain a
-file whose author has turned off third-party distribution. CurseForge browsing
+file whose author has turned off third-party distribution. A Prism or MultiMC
+export carries no provider: its mods are the jars in its game directory, and
+only the instance's name and its Minecraft and Forge or NeoForge versions are
+read. An export built on Fabric or Quilt, on a component other than the game
+and a supported loader (a library override, a custom patch, or a jar mod), or
+on a game or loader component customized with its own version file is
+refused. CurseForge browsing
 offers Minecraft's Mods class only, and its version lists are scoped to the
 instance's exact Minecraft release and loader family because the provider pages
 its file listings. Mods are updated and removed one at a time; automatic update management is
