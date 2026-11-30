@@ -254,6 +254,20 @@ pub(crate) fn mod_impact(ui: &AppWindow) {
     ui.set_modal("mod-impact".into());
 }
 
+/// The confirmation before deleting every disabled mod, with a mod that needs
+/// one of them and a mod that only uses one.
+pub(crate) fn delete_disabled_mods(ui: &AppWindow) {
+    mods_surface(ui);
+    let row = |title: &str| impact(title, &format!("mods/{}", jar(title)), 1);
+    ui.set_delete_disabled_kind("client".into());
+    ui.set_delete_disabled_host("cavestone".into());
+    ui.set_delete_disabled_rows(rows(vec![row("AppleSkin"), row("Jade 🔍")]));
+    ui.set_delete_disabled_needed_by(rows(vec![row("Spice of Life: Apple Pie Edition")]));
+    ui.set_delete_disabled_degrades(rows(vec![row("Farmer's Delight")]));
+    ui.set_modal_error(SharedString::default());
+    ui.set_modal("delete-disabled-mods".into());
+}
+
 fn linked_target(
     id: &str,
     name: &str,
@@ -476,6 +490,26 @@ pub(crate) fn mod_isolation_round(ui: &AppWindow) {
             workflow_action("undo", "gui-isolation-undo", "secondary", true),
         ]);
     });
+}
+
+/// The dialog an isolation answer raises while the client is still running,
+/// offering to stop it and answer again.
+pub(crate) fn mod_isolation_host_running(ui: &AppWindow) {
+    mod_isolation_round(ui);
+    let instances = ui.get_instances();
+    if let Some(card) = instances.row_data(0) {
+        instances.set_row_data(0, super::running_instance(card));
+    }
+    let views = ui.get_host_views();
+    if let Some(mut view) = views.row_data(0) {
+        view.client = super::running_instance(view.client);
+        views.set_row_data(0, view);
+    }
+    ui.set_host_running_kind("client".into());
+    ui.set_host_running_name("CaveStone".into());
+    ui.set_host_running_stopping(false);
+    ui.set_modal_error(SharedString::default());
+    ui.set_modal("host-running".into());
 }
 
 /// The isolation result waiting to be finished or canceled.

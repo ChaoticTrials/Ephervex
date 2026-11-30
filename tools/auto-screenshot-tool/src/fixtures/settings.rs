@@ -4,7 +4,7 @@
 use ephervex_gui::minecraft_defaults::{CATEGORIES, WINDOW_ASPECTS, category_label};
 use ephervex_gui::presentation::{cache_limit_choices, cache_limit_units};
 use ephervex_gui::ui::{
-    AppWindow, BuiltInPalettes, DiskUsageRow, MinecraftPreferenceRow, ThemeSwatch,
+    AppWindow, BuiltInPalettes, DiskUsageRow, MinecraftPreferenceRow, StorageGroupRow, ThemeSwatch,
 };
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use slint::{Color, ComponentHandle, ModelRc, SharedString, VecModel};
@@ -280,6 +280,48 @@ pub(crate) fn java(ui: &AppWindow) {
     ));
 }
 
+/// The runtime list when Java4Shell affects the runtimes: the managed one is
+/// replaced before CaveStone's next launch and offers Update, the ones found on
+/// the system are only reported. Java 8 is not affected.
+pub(crate) fn java_advisory(ui: &AppWindow) {
+    java(ui);
+    let advisory = |fixed: &str, action: String| -> SharedString {
+        let title = lookup_args(
+            "gui-java-vulnerable-title",
+            [("advisory", Arg::from("CVE-2026-114938 (Java4Shell)"))],
+        );
+        let fixed = lookup_args("gui-java-vulnerable-fixed", [("fixed", Arg::from(fixed))]);
+        format!("{title}. {fixed} {action}").into()
+    };
+    let flagged = super::java::INVENTORY
+        .iter()
+        .map(|runtime| {
+            let mut row = runtime.row();
+            if std::ptr::eq(*runtime, &super::java::JAVA_17) {
+                row.advisory = advisory("17.0.21.1", lookup("gui-java-vulnerable-replaced"));
+                row.replaceable = true;
+            } else if let Some(fixed) = [
+                (&super::java::JAVA_21, "21.0.13.1"),
+                (&super::java::JAVA_25, "25.0.5.1"),
+            ]
+            .iter()
+            .find(|(affected, _)| std::ptr::eq(*runtime, *affected))
+            .map(|(_, fixed)| *fixed)
+            {
+                row.advisory = advisory(
+                    fixed,
+                    lookup_args(
+                        "gui-java-vulnerable-update",
+                        [("mitigation", Arg::from("-XX:-UseBASE64Intrinsics"))],
+                    ),
+                );
+            }
+            row
+        })
+        .collect();
+    ui.set_java_runtimes(rows(flagged));
+}
+
 /// Removing the managed runtime an instance still pins.
 pub(crate) fn java_remove_pinned(ui: &AppWindow) {
     java(ui);
@@ -353,6 +395,118 @@ pub(crate) fn storage(ui: &AppWindow) {
 
 const MIB: u64 = 1024 * 1024;
 const GIB: u64 = 1024 * MIB;
+
+/// One group of the cleanup review: kind, item count, size, its largest
+/// entries, and whether the review selects it.
+type CleanupGroup = (&'static str, i64, u64, &'static [&'static str], bool);
+
+const CLEANUP_GROUPS: [CleanupGroup; 4] = [
+    (
+        "downloaded-files",
+        38,
+        1_372 * MIB,
+        &[
+            "/demo/home/.cache/ephervex/downloads/sha1/86/86f7e437faa5a7fce15d1ddcb9eaeaea377667b8.jar",
+            "/demo/home/.cache/ephervex/downloads/sha1/e9/e9d71f5ee7c92d6dc9e92ffdad17b8bd49418f98.jar",
+        ],
+        true,
+    ),
+    (
+        "asset-objects",
+        2_104,
+        418 * MIB,
+        &["/demo/home/.cache/ephervex/assets/objects/84/84a516841ba77a5b4648de2cd0dfcb30ea46dbb4"],
+        true,
+    ),
+    (
+        "unpacked-natives",
+        3,
+        12 * MIB,
+        &["/demo/home/.cache/ephervex/natives/1.12.2"],
+        true,
+    ),
+    (
+        "hand-supplied",
+        2,
+        96 * MIB,
+        &[
+            "/demo/home/.cache/ephervex/downloads/sha1/3c/3c363836cf4e16666669a25da280a1865c2d2874.jar",
+        ],
+        false,
+    ),
+];
+
+/// The cleanup review with the Downloaded by hand group off, as it starts.
+pub(crate) fn storage_cleanup(ui: &AppWindow) {
+    storage(ui);
+    let groups = CLEANUP_GROUPS
+        .iter()
+        .map(|(kind, entries, bytes, largest, selected)| {
+            let item = lookup_args(
+                "gui-storage-cleanup-item",
+                [
+                    ("count", Arg::from(*entries)),
+                    ("value", Arg::from(size(*bytes))),
+                ],
+            );
+            StorageGroupRow {
+                id: (*kind).into(),
+                label: lookup(&format!("gui-storage-kind-{kind}")).into(),
+                detail: lookup(&format!("gui-storage-why-{kind}")).into(),
+                size: size(*bytes).into(),
+                lines: rows(vec![SharedString::from(item)]),
+                examples: rows(
+                    largest
+                        .iter()
+                        .map(|path| {
+                            SharedString::from(lookup_args(
+                                "gui-storage-cleanup-largest",
+                                [("value", Arg::from(*path))],
+                            ))
+                        })
+                        .collect(),
+                ),
+                selected: *selected,
+            }
+        })
+        .collect::<Vec<_>>();
+    let (entries, bytes) = CLEANUP_GROUPS
+        .iter()
+        .filter(|group| group.4)
+        .fold((0, 0), |(entries, bytes), group| {
+            (entries + group.1, bytes + group.2)
+        });
+    ui.set_storage_plan_id(1);
+    ui.set_storage_plan_empty(false);
+    ui.set_storage_plan_items(rows(groups));
+    ui.set_storage_plan_kept(rows(vec![SharedString::from(lookup_args(
+        "gui-storage-kept-required",
+        [
+            ("kind", Arg::from(lookup("gui-storage-kind-libraries"))),
+            ("value", Arg::from(size(824 * MIB))),
+        ],
+    ))]));
+    ui.set_storage_plan_incomplete(false);
+    ui.set_storage_plan_summary(
+        lookup_args(
+            "gui-storage-cleanup-summary",
+            [
+                ("count", Arg::from(entries)),
+                ("value", Arg::from(size(bytes))),
+            ],
+        )
+        .into(),
+    );
+    ui.set_storage_plan_nothing_selected(false);
+    ui.set_storage_plan_confirm(
+        lookup_args(
+            "gui-storage-cleanup-confirm",
+            [("value", Arg::from(size(bytes)))],
+        )
+        .into(),
+    );
+    ui.set_modal("storage-cleanup".into());
+}
 
 /// Mirrors the launcher's binary size reading: whole units bare, others to one decimal.
 fn size(bytes: u64) -> String {

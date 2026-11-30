@@ -252,8 +252,11 @@ you click its switch or its delete action, or right-click the mod and choose
 JAR...**. The mods that need it, or that it needs, stay as they are, and a
 message says how many. Use this to test a dependent against a replacement
 library, such as a locally built one. **Diagnostics** then lists each mod
-whose requirement is turned off. Use
-the card's delete action to put a recorded JAR aside; its row then offers
+whose requirement is turned off.
+
+<ThemeScreenshot state="mod-row-menu" alt="A mod's right-click menu in the Mods list with Turn Off Only This Mod and Delete Only This JAR..." />
+
+Use the card's delete action to put a recorded JAR aside; its row then offers
 **Restore**. This applies while **Independent mod changes** is off, as it is
 for an imported pack or a server built from a pack or server files. When it is
 on, as it is for an instance or server created in Ephervex, the card action
@@ -271,6 +274,8 @@ deletes the whole set as one change that either happens completely or not at
 all, and each JAR is treated as a single deletion would treat it: recorded
 mods are put aside and can be restored, and hand-placed JARs are removed from
 disk. The action is unavailable while a mod isolation session is active.
+
+<ThemeScreenshot state="mod-delete-disabled" alt="Delete Disabled Mods dialog listing two disabled mods, an enabled mod that requires one of them, and a mod that uses one as optional" />
 
 <ThemeScreenshot state="mod-missing-file" alt="Mods list where a deleted pack mod shows Deleted and a Restore button" />
 

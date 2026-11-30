@@ -15,6 +15,30 @@ fn client(ui: &AppWindow) -> InstanceRow {
     ui.get_instances().row_data(0).unwrap_or_default()
 }
 
+/// The host list naming an instance it leaves out because a newer Ephervex
+/// saved a value this version does not know. The list is shortened so the note
+/// below the cards is in view.
+pub(crate) fn instances_unreadable_entry(ui: &AppWindow) {
+    instances_page(ui);
+    let shown = super::instance_rows()
+        .into_iter()
+        .take(3)
+        .collect::<Vec<_>>();
+    ui.set_instance_total(i32::try_from(shown.len()).unwrap_or(i32::MAX));
+    ui.set_instances(rows(shown));
+    let name = [("name", ephervex_i18n::Arg::from("Quilt Sandbox"))];
+    let mut note =
+        ephervex_i18n::lookup_args("error-registry-index-row-written-by-newer", name.clone());
+    if let Some(action) = ephervex_i18n::lookup_attribute_args(
+        "error-registry-index-row-written-by-newer",
+        "action",
+        name,
+    ) {
+        note = format!("{note} {action}");
+    }
+    ui.set_unreadable_instances(rows(vec![SharedString::from(note)]));
+}
+
 /// Moving a temporary instance to persistent storage, with its linked server offered.
 pub(crate) fn instance_make_persistent_dialog(ui: &AppWindow) {
     instances_page(ui);
@@ -49,6 +73,16 @@ pub(crate) fn instance_delete_confirmation(ui: &AppWindow) {
     ui.set_modal("delete-instance".into());
 }
 
+/// Copying a persistent instance that records two mods with no jar in its mods folder.
+pub(crate) fn instance_duplicate_dialog(ui: &AppWindow) {
+    instances_page(ui);
+    ui.set_pending_action_id(client(ui).id);
+    ui.set_duplicate_source_persistent(true);
+    ui.set_duplicate_persistent(false);
+    ui.set_absent_mods(rows(["Corpse", "Lootr"].map(SharedString::from).to_vec()));
+    ui.set_modal("duplicate-instance".into());
+}
+
 /// Choosing another build of the same loader for a pack instance.
 pub(crate) fn instance_change_loader_dialog(ui: &AppWindow) {
     instances_page(ui);
@@ -63,6 +97,30 @@ pub(crate) fn instance_change_loader_dialog(ui: &AppWindow) {
     ui.set_loader_change_loading(false);
     ui.set_loader_change_unverifiable(2);
     ui.set_modal("loader-change".into());
+}
+
+/// The same dialog after the selected build was refused over mods whose catalog
+/// does not list them for the instance's loader, offering Install Anyway.
+pub(crate) fn instance_change_loader_refused(ui: &AppWindow) {
+    instance_change_loader_dialog(ui);
+    ui.set_loader_change_unverifiable(0);
+    let refused = |name: &str| -> SharedString {
+        ephervex_i18n::lookup_args(
+            "gui-loader-change-blocked-mod",
+            [
+                ("name", ephervex_i18n::Arg::from(name)),
+                (
+                    "reasons",
+                    ephervex_i18n::Arg::from(ephervex_i18n::lookup_args(
+                        "mod-incompatible-loader",
+                        [("required", ephervex_i18n::Arg::from("Forge"))],
+                    )),
+                ),
+            ],
+        )
+        .into()
+    };
+    ui.set_loader_change_blocked(rows(vec![refused("AIOT Botania"), refused("Extra Disks")]));
 }
 
 /// The approval asked for before a link downloads from a host not yet trusted.

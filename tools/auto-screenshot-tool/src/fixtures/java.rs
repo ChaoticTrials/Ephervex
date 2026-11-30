@@ -343,7 +343,8 @@ pub(crate) fn fill_shown_hosts(ui: &AppWindow) {
         let Some(mut view) = views.row_data(index) else {
             continue;
         };
-        if view.java_tone.is_empty() {
+        // An instance that is still importing has no Java check until it is published.
+        if view.java_tone.is_empty() && !view.importing {
             fill_host(&mut view);
             views.set_row_data(index, view);
         }
