@@ -188,6 +188,18 @@ reporting its contents; it does not create an instance.
 </TabItem>
 </Tabs>
 
+## Prepare the instance while it imports
+
+In the desktop app, select an importing card to open the instance before the
+import finishes. Its page says **This pack is still importing**. You can
+already install mods from the catalogs, set memory and JVM arguments, add the
+issue link, and write reproduction steps and notes. These changes are saved and
+applied in order when the import finishes. Choosing Java and anything else that
+needs the instance's files waits until then.
+
+If the import fails or is canceled, the held changes are discarded and
+Ephervex says how many there were.
+
 ## Rebuild a pack from a crash report or log
 
 LibX can add a SHA1 and a Murmur2 hash for each mod to the `Mod List` of a crash
