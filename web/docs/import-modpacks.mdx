@@ -16,7 +16,8 @@ Prism or MultiMC instance exports, and can rebuild a pack from a crash report or
 Minecraft release and loader selection rather than choosing newer versions for
 you. The archive is identified by its contents, so changing its file extension
 does not change its format. Release builds include the
-CurseForge API access needed for imports; no key setup is required.
+CurseForge API access needed for imports and rebuilds; no key setup is
+required.
 
 A pack that pins a Forge build for Minecraft 1.12.2 older than 14.23.5.2851 is
 refused before anything is downloaded, because those builds use an older
@@ -214,7 +215,7 @@ only for what the first did not have. Set the preferred catalog under
 by its name or version. A mod neither catalog can provide is left out and listed
 as a warning on the new instance's Overview. The instance still launches, without
 that mod. CurseForge is searched only when an
-API key is available. The report itself is copied into the instance, so the
+API key is available, which release builds include. The report itself is copied into the instance, so the
 logs view and crash review show it.
 
 A report written by a dedicated server still creates a client instance. Mods

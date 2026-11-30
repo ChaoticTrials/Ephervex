@@ -87,6 +87,8 @@ interface backed by the same GUI-independent application core.
   with a per-host trust prompt, with optional-file selection, layered
   overrides, secure extraction, verified downloads, and retained source
   recipes;
+* rebuilding a pack from a crash report or `latest.log` whose mod list records
+  each mod's hashes, matching every mod by its exact file in the catalogs;
 * a Packs view and `ephervex packs` listing the resource packs, shader packs,
   and data packs an imported modpack placed, with the world that owns each data
   pack;
@@ -158,7 +160,10 @@ Ephervex imports Modrinth `.mrpack` files, CurseForge modpack exports, and
 Prism or MultiMC instance exports into one provider-neutral recipe. An instance
 export ships its mods in its game directory, so importing one needs no
 provider; only its name and its Minecraft and Forge or NeoForge versions are
-read from the launcher's own files.
+read from the launcher's own files. A crash report or `latest.log` whose mod
+list records each mod's hashes can also be rebuilt into an instance: each mod
+is matched by its exact file in the catalogs, and one neither catalog has is
+left out and listed.
 
 Ephervex retains that recipe after import so later workflows, including
 linked-server reconstruction, do not depend on the original archive still being
@@ -241,6 +246,8 @@ shell configuration files or install completion scripts automatically.
   one, and a build without it needs your own. Some CurseForge files cannot be
   downloaded by Ephervex because their authors turned off third-party
   distribution; the import pauses on them until you download them manually.
+* Rebuilding a pack from a crash report or log searches CurseForge only when a
+  CurseForge API key is available.
 * Complete pack version-management workflows are still in development.
 * Ephervex writes a Minecraft preference only for releases whose storage it
   knows. The Minecraft options coverage page lists them.
