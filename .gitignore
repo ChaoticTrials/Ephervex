@@ -26,3 +26,4 @@ __pycache__/
 tools/auto-screenshot-tool/screenshots
 tools/auto-screenshot-tool/artwork
 /web/static/img/ephervex/
+/web/src/components/screenshot-manifest.json

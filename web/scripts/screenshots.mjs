@@ -41,6 +41,23 @@ async function readManifest() {
   }
 }
 
+async function writeManifest(manifest) {
+  await mkdir(path.dirname(manifestFile), {recursive: true});
+  const temporary = `${manifestFile}.tmp`;
+  try {
+    await writeFile(temporary, JSON.stringify(manifest) + '\n');
+    await rename(temporary, manifestFile);
+  } finally {
+    await rm(temporary, {force: true});
+  }
+}
+
+// The manifest is generated and ignored; an empty one lets type-checking and the dev server load without images.
+async function prepare() {
+  if (await readManifest()) return;
+  await writeManifest({version: 1, encoder, captures: {}});
+}
+
 async function pngFiles() {
   const result = [];
   const states = await readdir(source, {withFileTypes: true});
@@ -182,15 +199,7 @@ async function sync(args) {
   for (const capture of Object.values(captures)) {
     for (const theme of themes) capture[theme].sort((a, b) => a.width - b.width);
   }
-  const manifest = {version: 1, encoder, captures};
-  await mkdir(path.dirname(manifestFile), {recursive: true});
-  const temporary = `${manifestFile}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify(manifest) + '\n');
-    await rename(temporary, manifestFile);
-  } finally {
-    await rm(temporary, {force: true});
-  }
+  await writeManifest({version: 1, encoder, captures});
   await removeStaleAssets(new Set(files.map(assetPath)));
   console.log(`${files.length} WebP files (${encoded} encoded, ${files.length - encoded} unchanged)`);
   console.log(`PNG ${formatBytes(sourceBytes)} -> WebP ${formatBytes(outputBytes)} (${Math.round(100 * outputBytes / sourceBytes)}%)`);
@@ -307,9 +316,10 @@ async function contactSheet() {
 const [command, ...args] = process.argv.slice(2);
 try {
   if (command === 'sync') await sync(args);
+  else if (command === 'prepare' && !args.length) await prepare();
   else if (command === 'check' && !args.length) await check();
   else if (command === 'contact-sheet' && !args.length) await contactSheet();
-  else fail('Use sync [--size WIDTHxHEIGHT], check, or contact-sheet.');
+  else fail('Use sync [--size WIDTHxHEIGHT], prepare, check, or contact-sheet.');
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;
