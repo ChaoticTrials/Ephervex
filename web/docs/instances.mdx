@@ -111,6 +111,24 @@ game process and reports its exit status when it ends.
 </TabItem>
 </Tabs>
 
+### Run a second client alongside
+
+`ephervex launch --alongside HANDLE` starts another client of an instance that
+is already running, usually under a second account. It shares the instance's
+saves, options, configs, and mods, and keeps its own game logs. Two clients
+opening the same singleplayer world is decided by Minecraft's world lock.
+
+```bash
+ephervex launch INSTANCE_ID --alongside alt --account SECOND_ACCOUNT
+ephervex running
+ephervex instance stop INSTANCE_ID --launch alt
+```
+
+The handle is a name you pick for the new launch, made of letters, digits,
+`-`, and `_`. It cannot be digits alone or `first`, which names the instance's
+first launch. `ephervex running` lists each launch's handle. A number given to
+`--launch` is a process id, not a handle.
+
 ## Search, filter, and sort instances
 
 Searching, filtering, and sorting change only what the list shows.

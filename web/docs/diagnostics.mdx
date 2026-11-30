@@ -70,6 +70,12 @@ add `--crash-reports` for the crash-report folder. Change the scope to
 `--server SERVER_ID` to inspect a server's files, or `--launcher` to inspect
 Ephervex's own logs.
 
+A client [launched alongside](./instances.mdx#run-a-second-client-alongside)
+another keeps its logs under `launch-HANDLE/`, so `logs list` names them
+`launch-HANDLE/latest.log`. The live log, crash analysis, and history each
+follow the launch they belong to; in the desktop app, the live log offers
+**First launch** and each other launch by its handle.
+
 </TabItem>
 </Tabs>
 
