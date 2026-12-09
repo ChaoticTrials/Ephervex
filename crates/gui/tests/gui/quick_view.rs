@@ -9,8 +9,8 @@ use std::rc::Rc;
 use ephervex_gui::ui::{InstanceRow, WorkspacePaneRow};
 use ephervex_i18n::lookup;
 use i_slint_backend_testing::ElementHandle;
-use slint::platform::{Key, WindowEvent};
-use slint::{ComponentHandle, ModelRc, PhysicalSize, VecModel};
+use slint::platform::{Key, PointerEventButton, WindowEvent};
+use slint::{ComponentHandle, LogicalPosition, ModelRc, PhysicalSize, VecModel};
 
 fn page_with_quick_view() -> ephervex_gui::ui::AppWindow {
     let ui = support::test_window();
@@ -152,4 +152,68 @@ fn escape_leaves_the_quick_view_alone_while_a_dialog_is_open() {
 
     press_escape(&ui);
     assert_eq!(closed.get(), 0);
+}
+
+fn click(ui: &ephervex_gui::ui::AppWindow, x: f32, y: f32) {
+    let position = LogicalPosition::new(x, y);
+    ui.window()
+        .dispatch_event(WindowEvent::PointerMoved { position });
+    ui.window().dispatch_event(WindowEvent::PointerPressed {
+        position,
+        button: PointerEventButton::Left,
+    });
+    ui.window().dispatch_event(WindowEvent::PointerReleased {
+        position,
+        button: PointerEventButton::Left,
+    });
+    slint::platform::update_timers_and_animations();
+}
+
+#[test]
+fn a_press_on_empty_space_inside_the_quick_view_leaves_it_open_beside_and_in_fullscreen() {
+    let ui = page_with_quick_view();
+    let closed = Rc::new(Cell::new(0));
+    let count = Rc::clone(&closed);
+    ui.on_close_quick_view(move || count.set(count.get() + 1));
+
+    for fullscreen in [false, true] {
+        ui.set_quick_view_fullscreen(fullscreen);
+        slint::platform::update_timers_and_animations();
+        let quick = ElementHandle::find_by_accessible_label(&ui, "quick")
+            .next()
+            .expect("the quick view");
+        let origin = quick.absolute_position();
+        let size = quick.size();
+
+        // Below the last control of the Overview, and in the margins beside the header.
+        click(
+            &ui,
+            origin.x + size.width / 2.0,
+            origin.y + size.height - 12.0,
+        );
+        click(&ui, origin.x + 4.0, origin.y + size.height / 2.0);
+        click(&ui, origin.x + size.width - 4.0, origin.y + 4.0);
+
+        assert_eq!(
+            closed.get(),
+            0,
+            "a press inside the panel is not a dismissal (fullscreen: {fullscreen})"
+        );
+    }
+}
+
+#[test]
+fn a_press_on_the_dimmed_area_outside_the_quick_view_closes_it() {
+    let ui = page_with_quick_view();
+    let closed = Rc::new(Cell::new(0));
+    let count = Rc::clone(&closed);
+    ui.on_close_quick_view(move || count.set(count.get() + 1));
+    let quick = ElementHandle::find_by_accessible_label(&ui, "quick")
+        .next()
+        .expect("the quick view");
+    let origin = quick.absolute_position();
+
+    click(&ui, origin.x - 40.0, origin.y + 100.0);
+
+    assert_eq!(closed.get(), 1);
 }

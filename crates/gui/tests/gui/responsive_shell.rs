@@ -194,19 +194,6 @@ fn key(ui: &AppWindow, key: Key) {
 }
 
 #[test]
-fn a_press_on_empty_space_inside_a_drawer_leaves_it_open() {
-    let ui = window(1000);
-    press_rail_button(&ui, "gui-shell-show-list");
-    let theme = ui.global::<Theme>();
-    let inside = theme.get_shell_padding() + theme.get_list_column_width() + 8.0;
-    click(&ui, inside, 400.0);
-    assert!(drawn(&ui, "HostList"), "the drawer stayed open");
-
-    click(&ui, 900.0, 400.0);
-    assert!(!drawn(&ui, "HostList"), "a press on the page closes it");
-}
-
-#[test]
 fn escape_closes_an_open_drawer() {
     let ui = window(1000);
     press_rail_button(&ui, "gui-shell-show-list");
@@ -233,4 +220,34 @@ fn opening_a_page_from_the_list_closes_its_drawer() {
     support::open_settings(&ui, "Accounts");
     settle(&ui);
     assert!(!drawn(&ui, "HostList"));
+}
+
+#[test]
+fn a_press_inside_an_open_drawer_leaves_it_open_and_one_outside_closes_it() {
+    for (rail, column) in [
+        ("gui-shell-show-list", "HostList"),
+        ("gui-shell-show-side", "RightColumn"),
+    ] {
+        let ui = window(1000);
+        press_rail_button(&ui, rail);
+        let element = ElementHandle::find_by_element_type_name(&ui, column)
+            .next()
+            .expect("the drawer's column");
+        let origin = element.absolute_position();
+        let inset = ui.global::<Theme>().get_shell_drawer_padding();
+        assert!(inset > 2.0, "the drawer has a margin around its column");
+
+        click(
+            &ui,
+            origin.x - inset / 2.0,
+            origin.y + element.size().height / 2.0,
+        );
+        assert!(
+            drawn(&ui, column),
+            "{column}: a press on the drawer's margin keeps it open"
+        );
+
+        click(&ui, window_width(&ui) / 2.0, 450.0);
+        assert!(!drawn(&ui, column), "{column}: a press outside closes it");
+    }
 }

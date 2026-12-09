@@ -458,6 +458,9 @@ export component HostWorkspace inherits Rectangle {
     callback close-pane();
     accessible-role: groupbox;
     accessible-label: root.pane-label;
+    // Takes the presses no control on the panel wants, so they do not fall
+    // through to the scrim under the quick view and close it.
+    TouchArea { }
     Panel {
         radius: root.compact ? Theme.card-radius : Theme.dialog-radius;
         // The drawer casts its shadow toward the page it covers, and the
