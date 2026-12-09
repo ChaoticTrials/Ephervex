@@ -369,6 +369,14 @@ error-move-failed = The files could not be moved to the new storage location.
 error-registry-root-missing = That instance's files are no longer on disk.
 .action = Ephervex expected them at { $path } and has kept the record. Restore the directory, or delete the instance to remove the record too.
 
+# The destination filesystem caps a file name's length in bytes, so a tree with
+# longer names cannot be moved there. $limit and $count are numbers, $examples
+# is a few paths, one per line, and $path is the destination.
+error-registry-name-limit-exceeded =
+    Nothing was moved. The destination allows file names of at most { $limit } bytes, and { $count } of its files or folders have longer names, for example:
+    { $examples }
+.action = Nothing was changed. Shorten or remove those files, or store { app-name } data on a filesystem that allows longer names. The destination is { $path }.
+
 ## Instance duplication, storage, and folders 
 
 instance-duplicated = Duplicated as { $name }.

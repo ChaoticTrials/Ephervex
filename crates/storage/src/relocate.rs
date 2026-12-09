@@ -38,6 +38,13 @@
 //! round trip per entry. A filesystem-wide flush would also wait for every
 //! unrelated dirty page on the data root's filesystem, and its error reporting
 //! varies with the filesystem, so it is not used.
+//!
+//! # Why names are checked before a copy
+//!
+//! Filesystems differ in how long a name may be, and a copy only meets the
+//! limit after writing everything before it. The tree's names are checked
+//! against the destination's own limit first, and a tree that does not fit is
+//! refused untouched rather than renamed or shortened.
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -89,6 +96,33 @@ fn at(path: &Path) -> impl FnOnce(std::io::Error) -> RelocationError + use<'_> {
     }
 }
 
+/// Names a refused move reports, enough to recognize the cause without listing
+/// a tree's every entry.
+const NAME_LIMIT_EXAMPLES: usize = 3;
+
+/// Entries whose names are longer than the destination filesystem allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NameLimitExceeded {
+    /// The longest name, in bytes, the destination filesystem accepts.
+    pub limit: usize,
+    /// How many entries of the tree have a longer name.
+    pub count: usize,
+    /// The first few such entries, relative to the root being moved.
+    pub examples: Vec<PathBuf>,
+}
+
+/// Why a relocation did not happen.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum RelocationFailure {
+    /// The tree has names the destination filesystem cannot hold. Nothing was
+    /// copied, and the source is untouched.
+    #[error("{} names are longer than the {} bytes the destination allows", .0.count, .0.limit)]
+    NamesTooLong(NameLimitExceeded),
+    /// A step on one entry, or on the move itself, failed.
+    #[error(transparent)]
+    Entry(#[from] RelocationError),
+}
+
 /// What a staging directory's name ends with.
 const STAGE_SUFFIX: &str = ".moving";
 
@@ -111,7 +145,7 @@ pub(crate) fn relocate_tree(
     source: &Path,
     destination: &Path,
     progress: &mut dyn FnMut(usize),
-) -> Result<RelocationReport, RelocationError> {
+) -> Result<RelocationReport, RelocationFailure> {
     if let Some(parent) = destination.parent() {
         std::fs::create_dir_all(parent).map_err(at(parent))?;
     }
@@ -129,11 +163,73 @@ pub(crate) fn relocate_tree(
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
-            Err(error) => return Err(at(destination)(error)),
+            Err(error) => return Err(at(destination)(error).into()),
         }
     }
 
-    copy_through_stage(source, destination, progress)
+    // A rename keeps every name as it is, so only a copy can meet a limit the
+    // source filesystem did not have.
+    if let Some(parent) = destination.parent() {
+        let limit = name_limit_of(parent).map_err(at(parent))?;
+        if let Some(exceeded) = names_beyond_limit(source, limit).map_err(at(source))? {
+            return Err(RelocationFailure::NamesTooLong(exceeded));
+        }
+    }
+    Ok(copy_through_stage(source, destination, progress)?)
+}
+
+/// The longest file name, in bytes, that the filesystem holding `directory`
+/// accepts. Asked of the filesystem rather than assumed, because it differs
+/// between filesystems and an encrypted home directory is far below the usual.
+fn name_limit_of(directory: &Path) -> std::io::Result<usize> {
+    #[cfg(test)]
+    if let Some(limit) = NAME_LIMIT.get() {
+        return Ok(limit);
+    }
+    let limit = rustix::fs::statvfs(directory)?.f_namemax;
+    Ok(usize::try_from(limit).unwrap_or(usize::MAX))
+}
+
+/// The entries under `source` whose names are longer than `limit` bytes, or
+/// `None` when every name fits. Entries a copy skips are not counted, and a
+/// symlink's target is text rather than a name in the tree.
+fn names_beyond_limit(source: &Path, limit: usize) -> std::io::Result<Option<NameLimitExceeded>> {
+    let mut exceeded = NameLimitExceeded {
+        limit,
+        count: 0,
+        examples: Vec::new(),
+    };
+    collect_long_names(source, Path::new(""), &mut exceeded)?;
+    Ok((exceeded.count > 0).then_some(exceeded))
+}
+
+fn collect_long_names(
+    directory: &Path,
+    relative: &Path,
+    exceeded: &mut NameLimitExceeded,
+) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    for entry in std::fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let kind = std::fs::symlink_metadata(&path)?.file_type();
+        if !(kind.is_symlink() || kind.is_dir() || kind.is_file()) {
+            continue;
+        }
+        let name = entry.file_name();
+        let shown = relative.join(&name);
+        if name.as_bytes().len() > exceeded.limit {
+            exceeded.count += 1;
+            if exceeded.examples.len() < NAME_LIMIT_EXAMPLES {
+                exceeded.examples.push(shown.clone());
+            }
+        }
+        if kind.is_dir() {
+            collect_long_names(&path, &shown, exceeded)?;
+        }
+    }
+    Ok(())
 }
 
 /// The fallback for a destination on another filesystem.
@@ -447,6 +543,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 thread_local! {
     static FORCE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NAME_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     static FAIL_DISCARD_OF: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -465,6 +562,14 @@ pub(crate) fn fail_discarding(path: Option<PathBuf>) {
 #[cfg(test)]
 pub(crate) fn force_copy(on: bool) {
     FORCE_COPY.set(on);
+}
+
+/// Makes this thread's destination accept names of at most `limit` bytes, so a
+/// refusal is reachable without a filesystem that has a small limit. `None`
+/// asks the filesystem again.
+#[cfg(test)]
+pub(crate) fn limit_names_to(limit: Option<usize>) {
+    NAME_LIMIT.set(limit);
 }
 
 fn rename_is_allowed() -> bool {
@@ -641,6 +746,17 @@ mod tests {
         assert!(source.join("minecraft/options.txt").is_file(), "{error}");
     }
 
+    /// The failure of a step on one entry, which is what every refusal other
+    /// than the names a destination cannot hold is.
+    fn entry_failure(failure: RelocationFailure) -> RelocationError {
+        match failure {
+            RelocationFailure::Entry(error) => error,
+            other @ RelocationFailure::NamesTooLong(_) => {
+                panic!("expected a failure on one entry, got {other:?}")
+            }
+        }
+    }
+
     #[test]
     fn a_failure_creating_the_destination_names_where_the_files_were_going() {
         let base = tempfile::tempdir().expect("temp dir");
@@ -648,12 +764,14 @@ mod tests {
         write(&source.join("minecraft/options.txt"), "guiScale:2\n");
         write(&base.path().join("occupied"), "not a directory");
 
-        let error = relocate_tree(
-            &source,
-            &base.path().join("occupied/destination"),
-            &mut ignore_progress(),
-        )
-        .expect_err("a destination under a file cannot be created");
+        let error = entry_failure(
+            relocate_tree(
+                &source,
+                &base.path().join("occupied/destination"),
+                &mut ignore_progress(),
+            )
+            .expect_err("a destination under a file cannot be created"),
+        );
 
         assert_eq!(
             error.path.as_deref(),
@@ -678,8 +796,10 @@ mod tests {
         chmod(&unreadable, 0o000);
 
         force_copy(true);
-        let error = relocate_tree(&source, &destination, &mut ignore_progress())
-            .expect_err("an unreadable file cannot be copied");
+        let error = entry_failure(
+            relocate_tree(&source, &destination, &mut ignore_progress())
+                .expect_err("an unreadable file cannot be copied"),
+        );
         force_copy(false);
 
         assert_eq!(error.path.as_deref(), Some(unreadable.as_path()));
@@ -985,5 +1105,126 @@ mod tests {
             vec![1, 2, 3],
             "a multi-gigabyte move has to be able to say how far along it is"
         );
+    }
+
+    #[test]
+    fn names_longer_than_the_limit_are_counted_with_their_paths_relative_to_the_tree() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let source = base.path().join("source");
+        write(&source.join("short/a.txt"), "fits");
+        for index in 0..5 {
+            write(
+                &source.join(format!("data/{index}-{}", "n".repeat(20))),
+                "long",
+            );
+        }
+        std::fs::create_dir_all(source.join(format!("{}/inner", "d".repeat(30)))).expect("mkdir");
+        // A link's target is text, not a name in the tree.
+        std::os::unix::fs::symlink("t".repeat(40), source.join("link")).expect("link");
+
+        let exceeded = names_beyond_limit(&source, 15)
+            .expect("scan")
+            .expect("names do not fit");
+
+        assert_eq!(exceeded.limit, 15);
+        assert_eq!(exceeded.count, 6, "five files and one directory");
+        assert_eq!(exceeded.examples.len(), NAME_LIMIT_EXAMPLES);
+        for example in &exceeded.examples {
+            assert!(example.is_relative(), "{example:?}");
+            assert!(source.join(example).exists(), "{example:?} is in the tree");
+        }
+    }
+
+    #[test]
+    fn a_tree_whose_names_all_fit_has_nothing_beyond_the_limit() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let source = base.path().join("source");
+        write(
+            &source.join(format!("dir/{}", "n".repeat(20))),
+            "exactly at limit",
+        );
+
+        assert_eq!(names_beyond_limit(&source, 20).expect("scan"), None);
+    }
+
+    #[test]
+    fn names_are_measured_in_bytes_because_the_filesystem_limit_is() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let source = base.path().join("source");
+        // Ten characters, twenty bytes.
+        write(&source.join("\u{e9}".repeat(10)), "accents");
+
+        assert_eq!(names_beyond_limit(&source, 20).expect("scan"), None);
+        assert_eq!(
+            names_beyond_limit(&source, 19)
+                .expect("scan")
+                .expect("over")
+                .count,
+            1
+        );
+    }
+
+    #[test]
+    fn a_copy_whose_names_exceed_the_destination_limit_is_refused_before_anything_is_written() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let source = base.path().join("source");
+        let destination = base.path().join("destination");
+        write(&source.join("minecraft/options.txt"), "guiScale:2\n");
+        let long = format!("minecraft/recipes/{}.json", "r".repeat(60));
+        write(&source.join(&long), "{}");
+
+        force_copy(true);
+        limit_names_to(Some(40));
+        let outcome = relocate_tree(&source, &destination, &mut ignore_progress());
+        limit_names_to(None);
+        force_copy(false);
+
+        let Err(RelocationFailure::NamesTooLong(exceeded)) = outcome else {
+            panic!("the move has to be refused for its names, got {outcome:?}");
+        };
+        assert_eq!(exceeded.limit, 40);
+        assert_eq!(exceeded.count, 1);
+        assert_eq!(exceeded.examples, vec![PathBuf::from(&long)]);
+        assert!(source.join(&long).is_file(), "the source is untouched");
+        assert!(source.join("minecraft/options.txt").is_file());
+        assert!(!destination.exists(), "nothing reached the destination");
+        assert!(
+            !stage_for(&destination).expect("stage").exists(),
+            "no staging directory is left behind"
+        );
+    }
+
+    #[test]
+    fn a_copy_whose_names_fit_the_destination_limit_still_moves() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let source = base.path().join("source");
+        let destination = base.path().join("destination");
+        write(
+            &source.join(format!("minecraft/{}.json", "r".repeat(30))),
+            "{}",
+        );
+
+        force_copy(true);
+        limit_names_to(Some(40));
+        let report = relocate_tree(&source, &destination, &mut ignore_progress()).expect("move");
+        limit_names_to(None);
+        force_copy(false);
+
+        assert!(!report.renamed);
+        assert_eq!(report.files, 1);
+        assert!(
+            destination
+                .join(format!("minecraft/{}.json", "r".repeat(30)))
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn the_destination_filesystems_own_limit_is_what_a_move_is_checked_against() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let limit = name_limit_of(base.path()).expect("limit");
+        let reported = rustix::fs::statvfs(base.path()).expect("statvfs").f_namemax;
+        assert_eq!(limit as u64, reported);
+        assert!(limit > 0);
     }
 }

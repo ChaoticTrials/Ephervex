@@ -337,6 +337,12 @@ Persistent instead when you want to keep the same temporary instance without
 leaving a copy behind. Stop the game before either action. A copy keeps the
 original's group and icon, but is not a favorite.
 
+Make Persistent is refused, and nothing is moved, when the file names in the
+instance are longer than the destination filesystem allows. An encrypted home
+directory can limit names to 143 bytes, for example, where temporary storage
+accepts 255. The message gives the limit, how many entries are over it, and a
+few example paths. Ephervex never shortens or renames files to make them fit.
+
 <Tabs groupId="interface" queryString="interface">
 <TabItem value="gui" label="Desktop" default>
 

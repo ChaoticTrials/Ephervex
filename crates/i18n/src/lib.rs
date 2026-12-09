@@ -486,7 +486,12 @@ mod tests {
         let mut seen = std::collections::BTreeSet::new();
         let mut repeated = Vec::new();
         for line in source.lines() {
-            let Some((head, _)) = line.split_once(" = ") else {
+            // A value that starts on the next line has nothing after its `=`.
+            let Some(head) = line
+                .split_once(" = ")
+                .map(|(head, _)| head)
+                .or_else(|| line.strip_suffix(" ="))
+            else {
                 continue;
             };
             if !head.is_empty()
@@ -583,6 +588,7 @@ mod tests {
             "error-move-permission-denied",
             "error-move-read-only",
             "error-move-failed",
+            "error-registry-name-limit-exceeded",
             "storage-class-temporary",
             "storage-class-persistent",
             "attention-missing-root",

@@ -177,6 +177,18 @@ pub enum RegistryError {
     /// state reconciliation deliberately preserves rather than deletes
     #[error("the instance directory {path} no longer exists")]
     RootMissing { path: PathBuf },
+    /// The tree being moved has names the destination filesystem cannot hold.
+    /// Nothing was copied.
+    #[error("{count} names under {path} are longer than the {limit} bytes the destination allows")]
+    NameLimitExceeded {
+        /// Where the tree would have gone.
+        path: PathBuf,
+        /// The longest name, in bytes, the destination accepts.
+        limit: usize,
+        count: usize,
+        /// The first few entries that do not fit, relative to the moved root.
+        examples: Vec<PathBuf>,
+    },
     /// A filesystem operation failed.
     #[error("filesystem error at {path}")]
     Io {
@@ -227,6 +239,7 @@ impl RegistryError {
             Self::HostGuardUnusable { .. } => "error-registry-host-guard-unusable",
             Self::RootMissing { .. } => "error-registry-root-missing",
             Self::HostNotClaimed { .. } => "error-registry-host-not-claimed",
+            Self::NameLimitExceeded { .. } => "error-registry-name-limit-exceeded",
             Self::Io { .. } => "error-paths-directory-creation",
             Self::MoveFailed { source, .. } => move_failure_message_id(source.kind()),
             Self::Index(error) => error.message_id(),
@@ -250,6 +263,37 @@ const fn move_failure_message_id(kind: std::io::ErrorKind) -> &'static str {
         ErrorKind::PermissionDenied => "error-move-permission-denied",
         ErrorKind::ReadOnlyFilesystem => "error-move-read-only",
         _ => "error-move-failed",
+    }
+}
+
+impl RegistryError {
+    /// Values the localized message takes beyond the failing path.
+    #[must_use]
+    pub fn message_args(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::NameLimitExceeded {
+                limit,
+                count,
+                examples,
+                ..
+            } => vec![
+                ("limit", limit.to_string()),
+                ("count", count.to_string()),
+                (
+                    "examples",
+                    examples
+                        .iter()
+                        .map(|example| example.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+            ],
+            // The operating system's own words, exact, because the sentence
+            // for a cause Ephervex has no wording of its own for is only as
+            // useful as this.
+            Self::MoveFailed { source, .. } => vec![("reason", source.to_string())],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -2426,10 +2470,20 @@ fn move_host<T>(
     ensure_free_root(destination)?;
     quiesce(source)?;
     let report =
-        crate::relocate::relocate_tree(source, destination, progress).map_err(|error| {
-            RegistryError::MoveFailed {
-                path: error.path.unwrap_or_else(|| destination.to_path_buf()),
-                source: error.source,
+        crate::relocate::relocate_tree(source, destination, progress).map_err(|failure| {
+            match failure {
+                crate::relocate::RelocationFailure::NamesTooLong(exceeded) => {
+                    RegistryError::NameLimitExceeded {
+                        path: destination.to_path_buf(),
+                        limit: exceeded.limit,
+                        count: exceeded.count,
+                        examples: exceeded.examples,
+                    }
+                }
+                crate::relocate::RelocationFailure::Entry(error) => RegistryError::MoveFailed {
+                    path: error.path.unwrap_or_else(|| destination.to_path_buf()),
+                    source: error.source,
+                },
             }
         })?;
 
@@ -3785,6 +3839,62 @@ mod tests {
         assert_eq!(promoted.root, destination);
         assert_payload(&metadata::server_game_dir(&destination));
         assert!(!server.root.exists());
+    }
+
+    #[test]
+    fn a_move_whose_names_exceed_the_destination_limit_is_refused_and_changes_nothing() {
+        let environment = TestEnvironment::new();
+        let registry = environment.registry();
+        let client = registry
+            .create_published_client(NewClient::new("x", "1.20.1", LoaderSelection::vanilla()))
+            .expect("create");
+        write_payload(&metadata::client_game_dir(&client.root));
+        let long = "n".repeat(60);
+        std::fs::write(metadata::client_game_dir(&client.root).join(&long), "long")
+            .expect("a long name");
+        let destination = registry
+            .paths()
+            .instance_root(StorageClass::Persistent, client.id);
+
+        crate::relocate::force_copy(true);
+        crate::relocate::limit_names_to(Some(50));
+        let refused = move_client(&registry, client.id, &mut |_| {});
+        crate::relocate::limit_names_to(None);
+        crate::relocate::force_copy(false);
+
+        let error = refused.expect_err("the names do not fit the destination");
+        let RegistryError::NameLimitExceeded {
+            path,
+            limit,
+            count,
+            examples,
+        } = &error
+        else {
+            panic!("expected a name limit refusal, got {error:?}");
+        };
+        assert_eq!(path, &destination);
+        assert_eq!((*limit, *count), (50, 1));
+        assert_eq!(examples.len(), 1);
+        assert!(examples[0].ends_with(&long));
+        assert_eq!(error.message_id(), "error-registry-name-limit-exceeded");
+
+        let indexed = registry.client(client.id).expect("indexed");
+        assert_eq!(indexed.storage, StorageClass::Temporary);
+        assert_eq!(indexed.root, client.root);
+        assert_payload(&metadata::client_game_dir(&client.root));
+        assert!(
+            metadata::client_game_dir(&client.root)
+                .join(&long)
+                .is_file()
+        );
+        assert!(!destination.exists());
+        let parent = destination.parent().expect("parent");
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .expect("read the persistent root")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy().ends_with(".moving"))
+            .collect();
+        assert!(leftovers.is_empty(), "no staging directory: {leftovers:?}");
     }
 
     #[test]

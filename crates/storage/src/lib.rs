@@ -140,6 +140,15 @@ impl StorageError {
             Self::Organization(error) => error.message_id(),
         }
     }
+
+    /// Values the localized message takes beyond the failing path.
+    #[must_use]
+    pub fn message_args(&self) -> Vec<(&'static str, String)> {
+        match self {
+            Self::Registry(error) => error.message_args(),
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// The application's storage, opened and ready.

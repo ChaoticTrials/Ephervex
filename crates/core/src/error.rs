@@ -752,18 +752,13 @@ impl CoreError {
         }
 
         match self {
+            Self::Storage(error) => text(error.message_args()),
             Self::Loader(error) => text(error.message_args()),
             Self::Pack(error) => text(error.message_args()),
             Self::Snapshot(error) => text(error.message_args()),
             Self::Isolation(error) => text(error.message_args()),
             Self::ModPlatform(error) => text(error.message_args()),
             Self::Server(error) => text(error.message_args()),
-            // The operating system's own words, exact, because the sentence
-            // for a cause Ephervex has no wording of its own for is only as
-            // useful as this.
-            Self::Storage(StorageError::Registry(
-                ephervex_storage::RegistryError::MoveFailed { source, .. },
-            )) => vec![("reason", Arg::from(source.to_string()))],
             Self::Launch(LaunchError::HostedRun { detail }) => {
                 vec![("detail", Arg::from(detail.clone()))]
             }
@@ -1290,6 +1285,7 @@ fn registry_failing_path(error: &ephervex_storage::RegistryError) -> Option<Path
         | RegistryError::RestoreUnfinished { path }
         | RegistryError::HostGuardUnusable { path, .. }
         | RegistryError::RootMissing { path }
+        | RegistryError::NameLimitExceeded { path, .. }
         | RegistryError::InstanceMetadataForeign { path }
         | RegistryError::ServerMetadataForeign { path }
         | RegistryError::Io { path, .. }
@@ -1419,6 +1415,39 @@ mod tests {
         let expected = inner.message_id();
         let wrapped = CoreError::from(inner);
         assert_eq!(wrapped.message_id(), expected);
+    }
+
+    #[test]
+    fn a_name_limit_refusal_tells_the_user_the_limit_the_count_and_example_paths() {
+        let destination = PathBuf::from("/data/instances/abc");
+        let error = CoreError::from(ephervex_storage::RegistryError::NameLimitExceeded {
+            path: destination.clone(),
+            limit: 143,
+            count: 361,
+            examples: vec![
+                PathBuf::from("minecraft/recipe/first.json"),
+                PathBuf::from("minecraft/recipe/second.json"),
+            ],
+        });
+
+        assert_eq!(error.message_id(), "error-registry-name-limit-exceeded");
+        assert_eq!(error.failing_path(), Some(destination));
+        let mut args = error.message_args();
+        args.push(("path", Arg::from("/data/instances/abc".to_owned())));
+        let message = ephervex_i18n::lookup_args(error.message_id(), args.clone());
+        let action = ephervex_i18n::lookup_attribute_args(error.message_id(), "action", args)
+            .expect("a next step");
+
+        for expected in [
+            "143",
+            "361",
+            "minecraft/recipe/first.json\nminecraft/recipe/second.json",
+        ] {
+            assert!(message.contains(expected), "{expected:?} in {message:?}");
+        }
+        assert!(!message.contains('$') && !action.contains('$'), "{action}");
+        assert!(action.contains("Nothing was changed"), "{action}");
+        assert!(!message.to_lowercase().contains("permission"), "{message}");
     }
 
     #[test]
