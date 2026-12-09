@@ -1265,6 +1265,40 @@ impl ModRequirementPresentation {
     }
 }
 
+/// What to tell the user after a mod is turned on, about the requirements an
+/// enabled jar already provides in place of a turned-off copy.
+///
+/// Names the jar that provides each one, by file name as it is on disk. `None`
+/// when every requirement was met by the jar the relation named.
+#[must_use]
+pub fn provided_requirements_notice(needs: &RequiredMods) -> Option<String> {
+    let first = needs.provided.first()?;
+    let mut providers: Vec<String> = needs
+        .provided
+        .iter()
+        .map(|provided| {
+            provided
+                .provider
+                .logical_path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+        })
+        .collect();
+    providers.sort();
+    providers.dedup();
+    Some(lookup_args(
+        "gui-mod-requirement-provided",
+        [
+            (
+                "count",
+                Arg::from(i64::try_from(needs.provided.len()).unwrap_or(0)),
+            ),
+            ("required", Arg::from(first.required.name.clone())),
+            ("provider", Arg::from(providers.join(", "))),
+        ],
+    ))
+}
+
 /// One recorded relation, as a mod's own page lists it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RelationRowPresentation {
@@ -1562,6 +1596,7 @@ mod tests {
             disabled: vec![impacted("LibX.jar", 1), impacted("SkyblockBuilder.jar", 1)],
             absent: Vec::new(),
             incompatible: Vec::new(),
+            provided: Vec::new(),
         };
         let view = ModRequirementPresentation::new("client", "an-id", &needs);
         let paths = view.cascade_paths();
@@ -1614,6 +1649,7 @@ mod tests {
             disabled: vec![impacted_at(b"mods/lib\xfe.jar")],
             absent: Vec::new(),
             incompatible: Vec::new(),
+            provided: Vec::new(),
         };
         let view = ModRequirementPresentation::new("client", "an-id", &needs);
         let decoded: Vec<_> = view

@@ -62,6 +62,7 @@ use crate::presentation::{
     ActivityPresentation, DisabledModsDeletionPresentation, ImportErrorKind, ImportFailure,
     ImportPresentation, InstancePresentation, ModImpactPresentation, ModRequirementPresentation,
     PairPresentation, ServerPresentation, diagnostic_kind_label, diagnostic_scope_label,
+    provided_requirements_notice,
 };
 use crate::server_statistics_view::ServerStatisticsData;
 use crate::settings_drafts::SettingsSave;
@@ -6671,17 +6672,7 @@ fn run_worker(
                 {
                     continue;
                 }
-                match app.set_mods_enabled(host, &changes) {
-                    // Re-read rather than patched in place: the durable state is
-                    // what the panel shows, and it has just changed.
-                    Ok(_) => send_host_mods(&app, host, &events, &refreshed_mods, false),
-                    // A refused toggle was already flipped in the panel, so the
-                    // durable state is sent back along with the error.
-                    Err(error) => {
-                        send_error(&events, &error);
-                        send_host_mods(&app, host, &events, &refreshed_mods, false);
-                    }
-                }
+                apply_mod_changes(&app, host, &changes, &events, &refreshed_mods);
             }
             Command::QueryDeleteImpact {
                 host,
@@ -15652,28 +15643,62 @@ const fn host_kind(host: InstalledHost) -> &'static str {
     }
 }
 
-/// The mods a cascade would have changed along with `path`, which a change of
-/// only that mod leaves as they are, and the mod's own name.
+/// What a change of only one mod leaves as it is, for the sentence that
+/// reports it.
+struct LeftAlone {
+    /// The mod's own name.
+    name: String,
+    /// The mods a cascade would have changed along with it.
+    count: usize,
+    /// Which jars already provide what a turned-off copy was required for.
+    provided: Option<String>,
+}
+
+/// What a cascade would have changed along with `path`, which a change of only
+/// that mod leaves as it is.
 ///
 /// Asked only to report it, so a relation that cannot be read reports nothing
 /// rather than stopping the change.
-fn left_alone(app: &App, host: InstalledHost, path: &Path, enabled: bool) -> (String, usize) {
+fn left_alone(app: &App, host: InstalledHost, path: &Path, enabled: bool) -> LeftAlone {
+    let nothing = || LeftAlone {
+        name: String::new(),
+        count: 0,
+        provided: None,
+    };
     if enabled {
         app.dependencies_of(host, path).map_or_else(
-            |_| (String::new(), 0),
+            |_| nothing(),
             |needs| {
                 let view = ModRequirementPresentation::new(host_kind(host), &host.id(), &needs);
-                (view.name, view.disabled.len())
+                LeftAlone {
+                    name: view.name,
+                    count: view.disabled.len(),
+                    provided: provided_requirements_notice(&needs),
+                }
             },
         )
     } else {
         app.dependents_of(host, path).map_or_else(
-            |_| (String::new(), 0),
+            |_| nothing(),
             |impact| {
                 let view = ModImpactPresentation::new(host_kind(host), &host.id(), false, &impact);
-                (view.name, view.breaks.len())
+                LeftAlone {
+                    name: view.name,
+                    count: view.breaks.len(),
+                    provided: None,
+                }
             },
         )
+    }
+}
+
+/// Tells the user what a change left as it was, when it left anything.
+fn send_notice(events: &Sender<Event>, message: Option<String>) {
+    if let Some(message) = message {
+        let _ = events.send(Event::Toast {
+            message,
+            error: false,
+        });
     }
 }
 
@@ -15688,9 +15713,14 @@ fn set_only_this_mod_enabled(
     events: &Sender<Event>,
     refreshed: &RefreshedHosts,
 ) {
-    let (name, left) = left_alone(app, host, path, enabled);
+    let LeftAlone {
+        name,
+        count: left,
+        provided,
+    } = left_alone(app, host, path, enabled);
     match app.set_mods_enabled(host, &[(path.to_path_buf(), enabled)]) {
         Ok(_) => {
+            send_notice(events, provided);
             if left > 0 {
                 let _ = events.send(Event::Toast {
                     message: lookup_args(
@@ -15748,10 +15778,12 @@ fn set_mod_enabled(
     let warn = policy.asks();
     // The other mods this change takes along, reported once it has happened,
     // with an Undo that puts back exactly those.
+    let mut provided_notice = None;
     let (changes, taken_along): Cascade = if enabled {
         match app.dependencies_of(host, path) {
             Ok(needs) => {
                 let view = ModRequirementPresentation::new(host_kind(host), &host.id(), &needs);
+                provided_notice = provided_requirements_notice(&needs);
                 if !view.is_silent() && warn {
                     let _ = events.send(Event::ModRequirements(Box::new(view)));
                     return;
@@ -15829,8 +15861,44 @@ fn set_mod_enabled(
             if let Some((message, undo)) = taken_along {
                 let _ = events.send(Event::UndoableToast { message, undo });
             }
+            send_notice(events, provided_notice);
             send_host_mods(app, host, events, refreshed, false);
         }
+        Err(error) => {
+            send_error(events, &error);
+            send_host_mods(app, host, events, refreshed, false);
+        }
+    }
+}
+
+/// Applies a batch of mod changes the user confirmed, then sends the mod list.
+///
+/// A mod turned on here, last in the batch as a cascade orders it, may have had
+/// a turned-off requirement left off because an enabled jar provides it. That
+/// is said after the change, as it is when no dialog was asked.
+fn apply_mod_changes(
+    app: &App,
+    host: InstalledHost,
+    changes: &[(PathBuf, bool)],
+    events: &Sender<Event>,
+    refreshed: &RefreshedHosts,
+) {
+    let provided = match changes.last() {
+        Some((target, true)) => app
+            .dependencies_of(host, target)
+            .ok()
+            .and_then(|needs| provided_requirements_notice(&needs)),
+        _ => None,
+    };
+    match app.set_mods_enabled(host, changes) {
+        // Re-read rather than patched in place: the durable state is what the
+        // panel shows, and it has just changed.
+        Ok(_) => {
+            send_notice(events, provided);
+            send_host_mods(app, host, events, refreshed, false);
+        }
+        // A refused toggle was already flipped in the panel, so the durable
+        // state is sent back along with the error.
         Err(error) => {
             send_error(events, &error);
             send_host_mods(app, host, events, refreshed, false);
@@ -15927,7 +15995,7 @@ fn delete_mod(
 ) {
     let ModDeletion { name, alone } = deletion;
     if alone {
-        let (_, left) = left_alone(app, host, path, false);
+        let left = left_alone(app, host, path, false).count;
         delete_mod_files_reporting(
             app,
             host,
@@ -19025,6 +19093,120 @@ mod tests {
             );
             assert_eq!(toasts(&received), [expected], "{follow} {warn}");
         }
+    }
+
+    /// The library turned off beside an enabled jar added by hand that declares
+    /// the same mod id, and UtilitiX, which requires the library, turned off.
+    fn library_provided_by_a_hand_added_jar(
+        follow: bool,
+        warn: bool,
+    ) -> (tempfile::TempDir, App, InstalledHost, PathBuf) {
+        use std::io::Write as _;
+        let (root, app, host, mods) = library_instance(follow, warn);
+        app.set_mods_enabled(
+            host,
+            &[
+                (PathBuf::from("mods/UtilitiX.jar"), false),
+                (PathBuf::from("mods/LibX.jar"), false),
+            ],
+        )
+        .expect("both off");
+        let declaring = |path: PathBuf| {
+            let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("create"));
+            zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+                .expect("entry");
+            write!(zip, r#"{{"schemaVersion":1,"id":"libx","version":"1"}}"#).expect("write");
+            zip.finish().expect("finish");
+        };
+        declaring(mods.join("LibX.jar.disabled"));
+        declaring(mods.join("LibX-dev.jar"));
+        (root, app, host, mods)
+    }
+
+    fn provided_notice() -> String {
+        lookup_args(
+            "gui-mod-requirement-provided",
+            [
+                ("count", Arg::from(1_i64)),
+                ("required", Arg::from("LibX.jar")),
+                ("provider", Arg::from("LibX-dev.jar")),
+            ],
+        )
+    }
+
+    #[test]
+    fn turning_on_a_mod_whose_dependency_an_enabled_jar_provides_leaves_the_turned_off_copy_off() {
+        for (follow, warn) in [(true, true), (true, false)] {
+            let (_root, app, host, mods) = library_provided_by_a_hand_added_jar(follow, warn);
+            let (events, received) = mpsc::channel();
+            let refreshed: RefreshedHosts = Arc::new(Mutex::new(HashSet::new()));
+
+            set_mod_enabled(
+                &app,
+                host,
+                Path::new("mods/UtilitiX.jar"),
+                true,
+                &events,
+                &refreshed,
+            );
+
+            assert!(mods.join("UtilitiX.jar").exists(), "{follow} {warn}");
+            assert!(mods.join("LibX-dev.jar").exists(), "{follow} {warn}");
+            assert!(
+                !mods.join("LibX.jar").exists(),
+                "{follow} {warn}: no second copy is turned on"
+            );
+            assert_eq!(
+                toasts(&received),
+                [provided_notice()],
+                "{follow} {warn}: the jar that provides it is named, and no undo is offered"
+            );
+        }
+    }
+
+    #[test]
+    fn turning_on_only_this_mod_names_the_jar_that_provides_what_it_needs() {
+        let (_root, app, host, mods) = library_provided_by_a_hand_added_jar(true, true);
+        let (events, received) = mpsc::channel();
+        let refreshed: RefreshedHosts = Arc::new(Mutex::new(HashSet::new()));
+
+        set_only_this_mod_enabled(
+            &app,
+            host,
+            Path::new("mods/UtilitiX.jar"),
+            true,
+            &events,
+            &refreshed,
+        );
+
+        assert!(mods.join("UtilitiX.jar").exists());
+        assert!(!mods.join("LibX.jar").exists());
+        assert_eq!(
+            toasts(&received),
+            [provided_notice()],
+            "nothing it needs is left off, so only the provider is reported"
+        );
+    }
+
+    #[test]
+    fn confirming_a_batch_that_leaves_a_provided_dependency_off_names_its_provider() {
+        // The asking rule: the dialog lists what it takes along, and the batch
+        // it sends on confirmation is applied without having been described.
+        let (_root, app, host, mods) = library_provided_by_a_hand_added_jar(true, true);
+        let (events, received) = mpsc::channel();
+        let refreshed: RefreshedHosts = Arc::new(Mutex::new(HashSet::new()));
+
+        apply_mod_changes(
+            &app,
+            host,
+            &[(PathBuf::from("mods/UtilitiX.jar"), true)],
+            &events,
+            &refreshed,
+        );
+
+        assert!(mods.join("UtilitiX.jar").exists());
+        assert!(!mods.join("LibX.jar").exists());
+        assert_eq!(toasts(&received), [provided_notice()]);
     }
 
     #[test]

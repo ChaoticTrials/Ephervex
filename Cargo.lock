@@ -1659,6 +1659,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "x11rb",
+ "zip",
 ]
 
 [[package]]

@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use ephervex_download::{CacheLayout, OperationReporter, hash_file};
 use ephervex_mod_platform::{ModVersionInfo, SideSupport, curseforge_fingerprint};
 use ephervex_model::{Hash, HashAlgorithm, ModOrigin, ModProvider, ModRelationKind};
-use ephervex_pack::{ModIdentity, PackRecipe, RecipeRelation, RelationTarget, SourceStore};
+use ephervex_pack::{
+    ModIdentity, PackError, PackRecipe, RecipeRelation, RelationTarget, SourceStore, disabled_path,
+};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, instrument, warn};
 
@@ -27,7 +29,7 @@ use crate::host_recipe_gate;
 use crate::identified_jars::IdentifiedJars;
 use crate::jar_requirements::{DeclaredGraph, DeclaredState};
 use crate::mod_display_cache::{self, RememberedDisplay};
-use crate::mods::{InstalledHost, ModPresence, SecondCopies, recipe_relations};
+use crate::mods::{HostLayout, InstalledHost, ModPresence, SecondCopies, recipe_relations};
 
 /// What a dependency refresh learned.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -196,14 +198,38 @@ pub struct RequiredMods {
     /// warning, never a refusal: reproducing exactly that is a reason to run
     /// this launcher.
     pub incompatible: Vec<ImpactedMod>,
+    /// Required mods that are installed and turned off, whose mod id an
+    /// enabled jar already provides. Turning one on would put two copies of
+    /// one mod in front of the loader, so the requirement is met by the jar
+    /// that is loading and the turned-off copy is left as it is.
+    pub provided: Vec<ProvidedRequirement>,
 }
 
 impl RequiredMods {
     /// Whether anything at all is worth putting in front of the user.
+    ///
+    /// A requirement an enabled jar already provides asks nothing of the user,
+    /// so it does not count: it is reported after the change instead.
     #[must_use]
     pub fn is_silent(&self) -> bool {
         self.disabled.is_empty() && self.absent.is_empty() && self.incompatible.is_empty()
     }
+}
+
+/// A requirement met by an enabled jar other than the one the relation names.
+///
+/// The relation names a catalog release that is installed and turned off, and
+/// a jar that is loading declares the same mod id, such as a build added by
+/// hand beside the official release. The loader refuses two copies of one mod,
+/// so the loading jar is what the requirement is met by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProvidedRequirement {
+    /// The turned-off jar the relation names, which stays off.
+    pub required: ImpactedMod,
+    /// The enabled jar that declares every mod id the required jar does.
+    pub provider: ImpactedMod,
+    /// A mod id both declare.
+    pub mod_id: String,
 }
 
 /// One mod named by a recorded relation, and what that relation said.
@@ -487,7 +513,10 @@ impl App {
             .ok_or_else(|| CoreError::ModFileMissing {
                 path: logical_path.to_path_buf(),
             })?;
-        let closure = graph.required_closure(index);
+        let layout = self.host_layout(host)?;
+        let closure = graph.required_closure_with(index, &mut |found| {
+            enabled_provider_of(&graph, &layout, found)
+        });
         Ok(RequiredMods {
             target: graph.entries[index].mod_entry.clone(),
             disabled: closure
@@ -498,6 +527,7 @@ impl App {
                 .collect(),
             absent: closure.absent,
             incompatible: closure.incompatible,
+            provided: closure.provided,
         })
     }
 
@@ -1187,10 +1217,25 @@ pub(crate) struct RequiredClosure {
     pub(crate) present: Vec<ImpactedMod>,
     pub(crate) absent: Vec<ImpactedMod>,
     incompatible: Vec<ImpactedMod>,
+    provided: Vec<ProvidedRequirement>,
 }
 
 impl ModGraph {
     pub(crate) fn required_closure(&self, index: usize) -> RequiredClosure {
+        self.required_closure_with(index, &mut |_| None)
+    }
+
+    /// [`Self::required_closure`], where `provider_of` says whether a
+    /// turned-off required mod, given by its position, is already provided by
+    /// an enabled jar and which one. Such a mod is reported in `provided`
+    /// rather than `present`, and what it needs is not walked: the jar that
+    /// provides it is loading already.
+    pub(crate) fn required_closure_with(
+        &self,
+        index: usize,
+        provider_of: &mut dyn FnMut(usize) -> Option<(usize, String)>,
+    ) -> RequiredClosure {
+        let mut provided = Vec::new();
         let mut present = vec![self.entries[index].mod_entry.clone()];
         let mut absent = Vec::new();
         let mut incompatible = Vec::new();
@@ -1221,6 +1266,22 @@ impl ModGraph {
                                 continue;
                             }
                             let entry = &self.entries[found].mod_entry;
+                            if entry.presence == ModPresence::Disabled
+                                && let Some((provider, mod_id)) = provider_of(found)
+                            {
+                                provided.push(ProvidedRequirement {
+                                    required: ImpactedMod {
+                                        distance,
+                                        ..entry.clone()
+                                    },
+                                    provider: ImpactedMod {
+                                        distance,
+                                        ..self.entries[provider].mod_entry.clone()
+                                    },
+                                    mod_id,
+                                });
+                                continue;
+                            }
                             match entry.presence {
                                 // Already loading, and still walked: something
                                 // it needs may itself be turned off.
@@ -1281,6 +1342,7 @@ impl ModGraph {
             present,
             absent,
             incompatible,
+            provided,
         }
     }
 
@@ -1915,6 +1977,40 @@ const fn presence_rank(presence: ModPresence) -> u8 {
         ModPresence::Disabled => 1,
         ModPresence::Missing => 0,
     }
+}
+
+/// The enabled jar that already provides the mod ids of the turned-off jar at
+/// `found`, and a mod id they share.
+///
+/// Decided by the same check that refuses turning the jar on, so a requirement
+/// is called met exactly when enabling its turned-off copy would be refused as
+/// a second copy. Only a jar declaring every one of its mod ids counts: one
+/// declaring only some leaves the rest unprovided, and the refusal stands.
+fn enabled_provider_of(
+    graph: &ModGraph,
+    layout: &HostLayout,
+    found: usize,
+) -> Option<(usize, String)> {
+    let logical = &graph.entries[found].mod_entry.logical_path;
+    let disabled = disabled_path(&layout.game_dir.join(logical));
+    let refusal = ephervex_pack::require_distinct_mod_id(
+        layout.recipe.as_ref(),
+        &layout.game_dir,
+        &[(logical.as_path(), disabled.as_path())],
+    )
+    .err()?;
+    let PackError::DuplicateModId {
+        mod_id,
+        path,
+        could_stand_in: true,
+        ..
+    } = refusal
+    else {
+        return None;
+    };
+    let provider = graph.index_of(path.strip_prefix(&layout.game_dir).ok()?)?;
+    (graph.entries[provider].mod_entry.presence == ModPresence::Installed)
+        .then_some((provider, mod_id))
 }
 
 /// How much is known about what one mod requires.
@@ -3020,6 +3116,161 @@ mod tests {
         );
         assert!(needs.absent.is_empty());
         assert!(!needs.is_silent());
+    }
+
+    /// Writes a jar at `path` whose Fabric metadata declares mod id `id`.
+    fn jar_declaring(path: &Path, id: &str) {
+        use std::io::Write as _;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).expect("create"));
+        zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())
+            .expect("entry");
+        write!(zip, r#"{{"schemaVersion":1,"id":"{id}","version":"1"}}"#).expect("write");
+        zip.finish().expect("finish");
+    }
+
+    /// The library turned off with an enabled jar added by hand declaring the
+    /// same mod id, and everything else turned off.
+    fn library_provided_by_a_hand_added_jar(base: &Path) -> (App, InstalledHost, PathBuf) {
+        let (app, instance, root) = library_and_its_dependents(base);
+        disable_all(&root);
+        let mods = ephervex_storage::metadata::client_game_dir(&root).join("mods");
+        jar_declaring(&mods.join("LibX.jar.disabled"), "libx");
+        jar_declaring(&mods.join("LibX-dev.jar"), "libx");
+        (app, InstalledHost::Instance(instance), mods)
+    }
+
+    #[test]
+    fn a_required_mod_an_enabled_jar_already_provides_is_not_offered_and_is_named_with_its_provider()
+     {
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, host, _mods) = library_provided_by_a_hand_added_jar(base.path());
+
+        let needs = app
+            .dependencies_of(host, Path::new("mods/UtilitiX.jar"))
+            .expect("requirements");
+
+        assert!(needs.disabled.is_empty(), "{needs:?}");
+        assert!(needs.is_silent(), "nothing is asked of the user");
+        let [provided] = needs.provided.as_slice() else {
+            panic!("one requirement is provided: {needs:?}");
+        };
+        assert_eq!(provided.required.logical_path, Path::new("mods/LibX.jar"));
+        assert_eq!(
+            provided.provider.logical_path,
+            Path::new("mods/LibX-dev.jar")
+        );
+        assert_eq!(provided.provider.presence, ModPresence::Installed);
+        assert_eq!(provided.mod_id, "libx");
+    }
+
+    #[test]
+    fn enabling_a_mod_whose_dependency_is_provided_by_an_enabled_jar_leaves_the_turned_off_copy_off()
+     {
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, host, mods) = library_provided_by_a_hand_added_jar(base.path());
+        let path = PathBuf::from("mods/UtilitiX.jar");
+        let needs = app.dependencies_of(host, &path).expect("requirements");
+        let mut changes: Vec<(PathBuf, bool)> = needs
+            .disabled
+            .iter()
+            .map(|entry| (entry.logical_path.clone(), true))
+            .collect();
+        changes.push((path, true));
+
+        app.set_mods_enabled(host, &changes)
+            .expect("the requirement is met by the jar that loads");
+
+        assert!(mods.join("UtilitiX.jar").is_file());
+        assert!(mods.join("LibX-dev.jar").is_file());
+        assert!(mods.join("LibX.jar.disabled").is_file());
+        assert!(
+            !mods.join("LibX.jar").exists(),
+            "no second copy is turned on"
+        );
+    }
+
+    #[test]
+    fn a_cascade_turns_on_what_no_enabled_jar_provides_and_skips_what_one_does() {
+        // Sky GUIs needs the library, which the hand-added jar provides, and
+        // Skyblock Builder, which nothing provides.
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, host, mods) = library_provided_by_a_hand_added_jar(base.path());
+
+        let needs = app
+            .dependencies_of(host, Path::new("mods/SkyGUIs.jar"))
+            .expect("requirements");
+
+        assert_eq!(names(&needs.disabled), ["SkyblockBuilder.jar"]);
+        assert_eq!(names(&[needs.provided[0].required.clone()]), ["LibX.jar"]);
+        // What the change turns on, and so what an undo turns back off.
+        let changes: Vec<(PathBuf, bool)> = needs
+            .disabled
+            .iter()
+            .map(|entry| (entry.logical_path.clone(), true))
+            .chain([(PathBuf::from("mods/SkyGUIs.jar"), true)])
+            .collect();
+        app.set_mods_enabled(host, &changes).expect("cascade");
+        assert!(mods.join("SkyblockBuilder.jar").is_file());
+        assert!(mods.join("SkyGUIs.jar").is_file());
+        assert!(!mods.join("LibX.jar").exists());
+    }
+
+    #[test]
+    fn a_turned_off_dependency_no_enabled_jar_provides_is_still_offered() {
+        // The enabled jar declares another mod id, so it provides nothing the
+        // turned-off library does.
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, host, mods) = library_provided_by_a_hand_added_jar(base.path());
+        jar_declaring(&mods.join("LibX-dev.jar"), "another-mod");
+
+        let needs = app
+            .dependencies_of(host, Path::new("mods/UtilitiX.jar"))
+            .expect("requirements");
+
+        assert_eq!(names(&needs.disabled), ["LibX.jar"]);
+        assert!(needs.provided.is_empty());
+    }
+
+    #[test]
+    fn two_turned_off_copies_of_one_mod_in_a_cascade_are_still_refused_and_nothing_is_written() {
+        // Neither copy is enabled before the change, so neither provides the
+        // other. Turning both on is the second copy the loader refuses.
+        let base = tempfile::tempdir().expect("temp dir");
+        let (app, instance, root) = library_and_its_dependents(base.path());
+        disable_all(&root);
+        let host = InstalledHost::Instance(instance);
+        let mods = ephervex_storage::metadata::client_game_dir(&root).join("mods");
+        jar_declaring(&mods.join("LibX.jar.disabled"), "libx");
+        jar_declaring(&mods.join("SkyblockBuilder.jar.disabled"), "libx");
+
+        let needs = app
+            .dependencies_of(host, Path::new("mods/SkyGUIs.jar"))
+            .expect("requirements");
+        assert!(needs.provided.is_empty());
+        let mut changes: Vec<(PathBuf, bool)> = needs
+            .disabled
+            .iter()
+            .map(|entry| (entry.logical_path.clone(), true))
+            .collect();
+        changes.push((PathBuf::from("mods/SkyGUIs.jar"), true));
+
+        let error = app
+            .set_mods_enabled(host, &changes)
+            .expect_err("a second copy of one mod is refused");
+
+        assert!(
+            matches!(
+                error,
+                crate::error::CoreError::Pack(ephervex_pack::PackError::DuplicateModId { .. })
+            ),
+            "{error:?}"
+        );
+        for jar in ["LibX.jar", "SkyblockBuilder.jar", "SkyGUIs.jar"] {
+            assert!(
+                !mods.join(jar).exists(),
+                "{jar} was put back off after the refusal"
+            );
+        }
     }
 
     #[test]

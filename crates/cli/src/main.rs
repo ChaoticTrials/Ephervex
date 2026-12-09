@@ -5922,6 +5922,14 @@ fn run_mod_enable(
     changes.push((path.to_path_buf(), true));
     print_mod_states(&app.set_mods_enabled(host, &changes)?, json);
     if cascade || policy.cascades() {
+        for provided in &needs.provided {
+            eprintln!(
+                "{} stays off: {} already provides mod id {}",
+                provided.required.name,
+                provided.provider.logical_path.display(),
+                provided.mod_id
+            );
+        }
         for entry in &needs.absent {
             eprintln!("still missing: {} is not installed here", entry.name);
         }
@@ -6054,11 +6062,24 @@ fn print_required_mods(needs: &RequiredMods, json: bool) {
             "disabled": impacted_json(&needs.disabled),
             "absent": impacted_json(&needs.absent),
             "incompatible": impacted_json(&needs.incompatible),
+            "provided": needs.provided.iter().map(|provided| serde_json::json!({
+                "mod": provided.required.name,
+                "path": json_path(&provided.required.logical_path),
+                "provider": json_path(&provided.provider.logical_path),
+                "mod_id": provided.mod_id,
+            })).collect::<Vec<_>>(),
         }));
         return;
     }
     for entry in &needs.disabled {
         eprintln!("turned off: {}", entry.name);
+    }
+    for provided in &needs.provided {
+        eprintln!(
+            "provided:   {} by {}",
+            provided.required.name,
+            provided.provider.logical_path.display()
+        );
     }
     for entry in &needs.absent {
         eprintln!("missing:    {}", entry.name);

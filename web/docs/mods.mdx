@@ -241,6 +241,11 @@ switches change only their own mod. Both choices are in **Settings**, under
 reports it offers **Undo** for about ten seconds. Undo puts back only those other
 mods; the mod you changed stays as you left it.
 
+A required mod that is turned off is not turned on when another enabled JAR
+already provides the same mod id, such as a build you added by hand beside the
+catalog release. That JAR meets the requirement, so the turned-off copy stays
+off, nothing is refused, and a message names the JAR that provides it.
+
 The list is sorted by name. To see the enabled mods together at the top, turn
 on **Show enabled mods first** in **Settings**, under **Mods list**. It applies
 to every instance's and server's Mods tab, and switching a mod moves it between

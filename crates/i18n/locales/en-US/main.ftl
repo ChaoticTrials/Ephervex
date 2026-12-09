@@ -3415,6 +3415,10 @@ gui-mod-enabled-alone = { $count ->
     [one] Turned on only { $value }. One mod it needs is still off.
    *[other] Turned on only { $value }. { $count } mods it needs are still off.
 }
+gui-mod-requirement-provided = { $count ->
+    [one] { $required } is provided by { $provider }, which is already on, so its turned-off copy stays off.
+   *[other] { $count } mods it needs are already provided by { $provider }, so their turned-off copies stay off.
+}
 gui-mod-turn-off-alone = Turn Off Only This Mod
 gui-mod-turn-on-alone = Turn On Only This Mod
 gui-mod-delete-alone = Delete Only This JAR...

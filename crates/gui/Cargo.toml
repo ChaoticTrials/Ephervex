@@ -57,3 +57,5 @@ tempfile.workspace = true
 ephervex-server.workspace = true
 # Reading back the lines a supervisor's capture wrote, as the capture follower does.
 serde_json.workspace = true
+# Jars declaring mod ids, so turning a mod on is judged against what the loader reads.
+zip.workspace = true
