@@ -184,6 +184,18 @@ pub enum RegistryError {
         #[source]
         source: std::io::Error,
     },
+    /// Moving a host's files to another storage root failed.
+    ///
+    /// `path` is the entry of the host's files the failure is about when the
+    /// move knows one, and otherwise the location the files were moving to.
+    /// The message follows the cause in `source`, so a name the destination
+    /// cannot hold is not reported as a permissions problem.
+    #[error("the files at {path} could not be moved: {source}")]
+    MoveFailed {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
     /// The claim handed to a change names a different host.
     #[error("the claim does not cover {path}")]
     HostNotClaimed { path: PathBuf },
@@ -201,7 +213,7 @@ pub enum RegistryError {
 impl RegistryError {
     /// The `ephervex-i18n` message id describing this failure to a user.
     #[must_use]
-    pub const fn message_id(&self) -> &'static str {
+    pub fn message_id(&self) -> &'static str {
         match self {
             Self::InstanceUnknown { .. } => "error-registry-instance-unknown",
             Self::ServerUnknown { .. } => "error-registry-server-unknown",
@@ -216,11 +228,28 @@ impl RegistryError {
             Self::RootMissing { .. } => "error-registry-root-missing",
             Self::HostNotClaimed { .. } => "error-registry-host-not-claimed",
             Self::Io { .. } => "error-paths-directory-creation",
+            Self::MoveFailed { source, .. } => move_failure_message_id(source.kind()),
             Self::Index(error) => error.message_id(),
             Self::Metadata(error) => error.message_id(),
             Self::Path(error) => error.message_id(),
             Self::Lock(error) => error.message_id(),
         }
+    }
+}
+
+/// The message id for a move that failed with an I/O error of `kind`.
+///
+/// Advice about permissions is reserved for a permission error; every other
+/// cause names its own.
+const fn move_failure_message_id(kind: std::io::ErrorKind) -> &'static str {
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::StorageFull => "error-storage-full",
+        // `ENAMETOOLONG`, a name the destination filesystem cannot hold.
+        ErrorKind::InvalidFilename => "error-move-name-too-long",
+        ErrorKind::PermissionDenied => "error-move-permission-denied",
+        ErrorKind::ReadOnlyFilesystem => "error-move-read-only",
+        _ => "error-move-failed",
     }
 }
 
@@ -2398,9 +2427,9 @@ fn move_host<T>(
     quiesce(source)?;
     let report =
         crate::relocate::relocate_tree(source, destination, progress).map_err(|error| {
-            RegistryError::Io {
-                path: destination.to_path_buf(),
-                source: error,
+            RegistryError::MoveFailed {
+                path: error.path.unwrap_or_else(|| destination.to_path_buf()),
+                source: error.source,
             }
         })?;
 
@@ -4600,6 +4629,67 @@ mod tests {
         let report = crate::reconcile::reconcile(&registry).expect("reconcile");
         assert!(report.reindexed.is_empty());
         assert!(registry.list_clients().expect("list").is_empty());
+    }
+
+    #[test]
+    fn a_move_failure_is_described_by_its_cause_and_never_as_a_permission_problem_unless_it_is_one()
+    {
+        // Linux errno values, so the mapping from a real operating system error
+        // to its kind is exercised rather than assumed.
+        const EIO: i32 = 5;
+        const EACCES: i32 = 13;
+        const ENOSPC: i32 = 28;
+        const EROFS: i32 = 30;
+        const ENAMETOOLONG: i32 = 36;
+        let message_id = |errno: i32| {
+            RegistryError::MoveFailed {
+                path: PathBuf::from("/instance/minecraft/mods/entry"),
+                source: std::io::Error::from_raw_os_error(errno),
+            }
+            .message_id()
+        };
+
+        assert_eq!(message_id(ENAMETOOLONG), "error-move-name-too-long");
+        assert_eq!(message_id(EACCES), "error-move-permission-denied");
+        assert_eq!(message_id(EROFS), "error-move-read-only");
+        assert_eq!(message_id(ENOSPC), "error-storage-full");
+        assert_eq!(message_id(EIO), "error-move-failed");
+    }
+
+    #[test]
+    fn a_move_that_cannot_read_a_file_reports_that_file_and_keeps_the_instance() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // Permission bits do not bind the superuser, so nothing would fail.
+        if std::fs::metadata("/proc/self").expect("stat").uid() == 0 {
+            return;
+        }
+        let environment = TestEnvironment::new();
+        let registry = environment.registry();
+        let client = created_client(&registry);
+        let sealed = client.root.join("minecraft/mods/sealed.jar");
+        std::fs::create_dir_all(sealed.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&sealed, "jar").expect("write");
+        std::fs::set_permissions(&sealed, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+
+        crate::relocate::force_copy(true);
+        let error = move_client(&registry, client.id, &mut |_| {}).expect_err("unreadable");
+        crate::relocate::force_copy(false);
+
+        assert!(
+            matches!(
+                &error,
+                RegistryError::MoveFailed { path, source }
+                    if path == &sealed && source.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.message_id(), "error-move-permission-denied");
+        assert!(client.root.is_dir());
+        assert_eq!(
+            registry.indexed_client(client.id).expect("row").storage,
+            StorageClass::Temporary
+        );
     }
 
     #[test]

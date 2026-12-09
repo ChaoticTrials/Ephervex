@@ -758,6 +758,12 @@ impl CoreError {
             Self::Isolation(error) => text(error.message_args()),
             Self::ModPlatform(error) => text(error.message_args()),
             Self::Server(error) => text(error.message_args()),
+            // The operating system's own words, exact, because the sentence
+            // for a cause Ephervex has no wording of its own for is only as
+            // useful as this.
+            Self::Storage(StorageError::Registry(
+                ephervex_storage::RegistryError::MoveFailed { source, .. },
+            )) => vec![("reason", Arg::from(source.to_string()))],
             Self::Launch(LaunchError::HostedRun { detail }) => {
                 vec![("detail", Arg::from(detail.clone()))]
             }
@@ -1287,6 +1293,7 @@ fn registry_failing_path(error: &ephervex_storage::RegistryError) -> Option<Path
         | RegistryError::InstanceMetadataForeign { path }
         | RegistryError::ServerMetadataForeign { path }
         | RegistryError::Io { path, .. }
+        | RegistryError::MoveFailed { path, .. }
         | RegistryError::Index(IndexError::Unopenable { path, .. }) => Some(path.clone()),
         RegistryError::Metadata(inner) => metadata_failing_path(inner),
         RegistryError::Path(inner) => path_failing_path(inner),
@@ -1427,6 +1434,86 @@ mod tests {
         assert!(matches!(classified, CoreError::StorageFull { .. }));
         assert_eq!(classified.message_id(), "error-storage-full");
         assert_eq!(classified.failing_path(), Some(path));
+    }
+
+    #[test]
+    fn a_failed_move_carries_the_failing_entry_and_the_operating_system_reason() {
+        let path = PathBuf::from("/instance/minecraft/mods/entry");
+        let failed = CoreError::from(ephervex_storage::RegistryError::MoveFailed {
+            path: path.clone(),
+            source: std::io::Error::from_raw_os_error(36),
+        });
+        let denied = CoreError::from(ephervex_storage::RegistryError::MoveFailed {
+            path: path.clone(),
+            source: std::io::Error::from_raw_os_error(13),
+        });
+        let full = CoreError::from(ephervex_storage::RegistryError::MoveFailed {
+            path: path.clone(),
+            source: std::io::Error::from_raw_os_error(28),
+        });
+
+        assert_eq!(failed.message_id(), "error-move-name-too-long");
+        assert_eq!(failed.failing_path(), Some(path.clone()));
+        assert!(
+            failed
+                .message_args()
+                .iter()
+                .any(|(name, _)| *name == "reason")
+        );
+        assert_eq!(denied.message_id(), "error-move-permission-denied");
+        assert!(matches!(full, CoreError::StorageFull { .. }));
+        assert_eq!(full.failing_path(), Some(path));
+    }
+
+    #[test]
+    fn a_failed_move_is_worded_by_its_cause_and_blames_permissions_only_when_they_are_the_cause() {
+        let entry = PathBuf::from("/tmp/ephervex/instances/minecraft/mods/entry.jar");
+        // What a frontend supplies: the failing path plus the error's own arguments.
+        let render = |errno: i32| {
+            let error = CoreError::from(ephervex_storage::RegistryError::MoveFailed {
+                path: entry.clone(),
+                source: std::io::Error::from_raw_os_error(errno),
+            });
+            let mut args = error.message_args();
+            args.push(("path", Arg::from(entry.display().to_string())));
+            let id = error.message_id();
+            format!(
+                "{}\n{}",
+                ephervex_i18n::lookup_args(id, args.clone()),
+                ephervex_i18n::lookup_attribute_args(id, "action", args).unwrap_or_default()
+            )
+        };
+
+        let too_long = render(36);
+        let denied = render(13);
+        let read_only = render(30);
+        let other = render(5);
+
+        for rendered in [&too_long, &denied, &read_only, &other] {
+            assert!(!rendered.contains("{$"), "{rendered}");
+            assert!(!rendered.contains("{ $"), "{rendered}");
+            assert!(
+                rendered.contains(entry.to_str().expect("utf-8")),
+                "{rendered}"
+            );
+        }
+        assert!(too_long.contains("too long"), "{too_long}");
+        assert!(
+            too_long.contains("File name too long (os error 36)"),
+            "{too_long}"
+        );
+        assert!(
+            !too_long.to_lowercase().contains("permission"),
+            "{too_long}"
+        );
+        assert!(denied.contains("permissions"), "{denied}");
+        assert!(read_only.contains("read-only"), "{read_only}");
+        assert!(
+            !read_only.to_lowercase().contains("permission"),
+            "{read_only}"
+        );
+        assert!(other.contains("Input/output error (os error 5)"), "{other}");
+        assert!(!other.to_lowercase().contains("permission"), "{other}");
     }
 
     #[test]

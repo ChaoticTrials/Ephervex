@@ -130,7 +130,7 @@ pub enum StorageError {
 impl StorageError {
     /// The `ephervex-i18n` message id describing this failure to a user.
     #[must_use]
-    pub const fn message_id(&self) -> &'static str {
+    pub fn message_id(&self) -> &'static str {
         match self {
             Self::Config(error) => error.message_id(),
             Self::Registry(error) => error.message_id(),

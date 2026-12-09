@@ -58,6 +58,37 @@ pub(crate) struct RelocationReport {
     pub renamed: bool,
 }
 
+/// A relocation failure and the entry it is about.
+///
+/// The entry is what a user can act on: a name too long for the destination
+/// filesystem or a file that cannot be read is fixed at that entry, which a bare
+/// `std::io::Error` does not name.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub(crate) struct RelocationError {
+    /// For a failure on one entry of the tree being moved, the entry's address
+    /// in that tree, so the user can find it. For a failure on the move itself,
+    /// such as creating the destination, the destination's location. `None`
+    /// when no location is known.
+    pub path: Option<PathBuf>,
+    #[source]
+    pub source: std::io::Error,
+}
+
+impl RelocationError {
+    fn without_path(source: std::io::Error) -> Self {
+        Self { path: None, source }
+    }
+}
+
+/// Names `path` as the location of an I/O failure.
+fn at(path: &Path) -> impl FnOnce(std::io::Error) -> RelocationError + use<'_> {
+    move |source| RelocationError {
+        path: Some(path.to_path_buf()),
+        source,
+    }
+}
+
 /// What a staging directory's name ends with.
 const STAGE_SUFFIX: &str = ".moving";
 
@@ -80,25 +111,25 @@ pub(crate) fn relocate_tree(
     source: &Path,
     destination: &Path,
     progress: &mut dyn FnMut(usize),
-) -> std::io::Result<RelocationReport> {
+) -> Result<RelocationReport, RelocationError> {
     if let Some(parent) = destination.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(at(parent))?;
     }
-    discard_stage(destination)?;
+    discard_stage_of(destination)?;
 
     if rename_is_allowed() {
         match std::fs::rename(source, destination) {
             Ok(()) => {
                 // Durable before the caller records the move, like a copy.
-                crate::atomic::sync_parent(destination)?;
-                crate::atomic::sync_parent(source)?;
+                crate::atomic::sync_parent(destination).map_err(at(destination))?;
+                crate::atomic::sync_parent(source).map_err(at(source))?;
                 return Ok(RelocationReport {
                     renamed: true,
                     ..RelocationReport::default()
                 });
             }
             Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {}
-            Err(error) => return Err(error),
+            Err(error) => return Err(at(destination)(error)),
         }
     }
 
@@ -110,11 +141,11 @@ fn copy_through_stage(
     source: &Path,
     destination: &Path,
     progress: &mut dyn FnMut(usize),
-) -> std::io::Result<RelocationReport> {
-    let stage = stage_for(destination)?;
+) -> Result<RelocationReport, RelocationError> {
+    let stage = stage_for(destination).map_err(at(destination))?;
     let mut report = RelocationReport::default();
     let copied = copy_into(source, &stage, progress, &mut report)
-        .and_then(|()| std::fs::rename(&stage, destination));
+        .and_then(|()| std::fs::rename(&stage, destination).map_err(at(destination)));
     if let Err(error) = copied {
         // Best effort: the next move of this host discards it too.
         let _ = discard_stage(destination);
@@ -124,7 +155,7 @@ fn copy_through_stage(
     // crash could leave a record naming a directory that is not there.
     if let Err(error) = crate::atomic::sync_parent(destination) {
         let _ = discard_tree(destination);
-        return Err(error);
+        return Err(at(destination)(error));
     }
     Ok(report)
 }
@@ -171,6 +202,12 @@ pub(crate) fn staged_name(directory: &Path) -> Option<&str> {
 
 fn discard_stage(destination: &Path) -> std::io::Result<()> {
     remove_tree_if_present(&stage_for(destination)?)
+}
+
+/// [`discard_stage`], naming the staging directory when it cannot be removed.
+fn discard_stage_of(destination: &Path) -> Result<(), RelocationError> {
+    let stage = stage_for(destination).map_err(at(destination))?;
+    remove_tree_if_present(&stage).map_err(at(&stage))
 }
 
 /// Removes a staging directory that holds nothing but directories, which is
@@ -231,43 +268,61 @@ fn copy_into(
     destination: &Path,
     progress: &mut dyn FnMut(usize),
     report: &mut RelocationReport,
-) -> std::io::Result<()> {
-    flush_concurrently(|flusher| copy_entries(source, destination, progress, report, flusher))
+) -> Result<(), RelocationError> {
+    flush_concurrently(|flusher| {
+        create_private_directory(destination).map_err(at(destination))?;
+        copy_entries(source, destination, progress, report, flusher)
+    })
 }
 
+/// Creates `directory`, private while it fills; the source's mode is applied
+/// after its entries.
+fn create_private_directory(directory: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(directory)
+}
+
+/// Copies the directory `source` into `destination`, which exists, naming
+/// `source`'s entries when one fails: they are what the user can rename or
+/// remove, where the copy being made is hidden and discarded.
 fn copy_entries(
     source: &Path,
     destination: &Path,
     progress: &mut dyn FnMut(usize),
     report: &mut RelocationReport,
     flusher: &Flusher<'_>,
-) -> std::io::Result<()> {
+) -> Result<(), RelocationError> {
     use std::os::unix::fs::PermissionsExt;
 
-    let source_permissions =
-        std::fs::Permissions::from_mode(std::fs::metadata(source)?.permissions().mode() & 0o7777);
-    // Private while it fills; the source's mode is applied after its entries.
-    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
-        .create(destination)?;
+    let source_permissions = std::fs::Permissions::from_mode(
+        std::fs::metadata(source)
+            .map_err(at(source))?
+            .permissions()
+            .mode()
+            & 0o7777,
+    );
     report.directories += 1;
 
-    for entry in std::fs::read_dir(source)? {
-        let entry = entry?;
+    for entry in std::fs::read_dir(source).map_err(at(source))? {
+        let entry = entry.map_err(at(source))?;
         let from = entry.path();
         let to = destination.join(entry.file_name());
         // `symlink_metadata` describes the entry itself; a directory entry's
         // own `file_type` can be `Unknown` on some filesystems.
-        let kind = std::fs::symlink_metadata(&from)?.file_type();
+        let kind = std::fs::symlink_metadata(&from)
+            .map_err(at(&from))?
+            .file_type();
 
         if kind.is_symlink() {
             // The target is copied as text, without resolving it. A link whose
             // target is already gone is still the link the instance had.
-            std::os::unix::fs::symlink(std::fs::read_link(&from)?, &to)?;
+            let target = std::fs::read_link(&from).map_err(at(&from))?;
+            std::os::unix::fs::symlink(target, &to).map_err(at(&from))?;
             report.links += 1;
         } else if kind.is_dir() {
+            create_private_directory(&to).map_err(at(&from))?;
             copy_entries(&from, &to, progress, report, flusher)?;
         } else if kind.is_file() {
-            flusher.submit(copy_file(&from, &to)?)?;
+            flusher.submit(copy_file(&from, &to)?, &from)?;
             report.files += 1;
             progress(report.files);
         }
@@ -276,47 +331,56 @@ fn copy_entries(
     }
     // Opened before the mode narrows, so even an unreadable directory flushes.
     // Flushed before the rename that publishes it, like every file in it.
-    let directory = File::open(destination)?;
-    directory.set_permissions(source_permissions)?;
-    flusher.submit(directory)
+    let directory = File::open(destination).map_err(at(source))?;
+    directory
+        .set_permissions(source_permissions)
+        .map_err(at(source))?;
+    flusher.submit(directory, source)
 }
 
 /// Copies one file and returns it, written and with its mode applied but not
-/// yet flushed.
-fn copy_file(from: &Path, to: &Path) -> std::io::Result<File> {
+/// yet flushed. A failure names `from`, whichever of the two files it was on.
+fn copy_file(from: &Path, to: &Path) -> Result<File, RelocationError> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let mut input = File::open(from)?;
-    let permissions = input.metadata()?.permissions();
+    let mut input = File::open(from).map_err(at(from))?;
+    let permissions = input.metadata().map_err(at(from))?.permissions();
     // Created with the source's mode, so a private file is never readable by
     // others while it is copied.
     let mut output = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(permissions.mode())
-        .open(to)?;
-    std::io::copy(&mut input, &mut output)?;
+        .open(to)
+        .map_err(at(from))?;
+    std::io::copy(&mut input, &mut output).map_err(at(from))?;
     // The mode above is narrowed by the umask; the source's is kept exactly.
-    output.set_permissions(permissions)?;
+    output.set_permissions(permissions).map_err(at(from))?;
     Ok(output)
 }
 
+/// A written file or directory waiting to be flushed, and the entry of the
+/// tree being moved that it is a copy of.
+type Pending = (File, PathBuf);
+
 /// Hands written files and directories to the workers that flush them.
 struct Flusher<'a> {
-    queue: SyncSender<File>,
-    failure: &'a Mutex<Option<std::io::Error>>,
+    queue: SyncSender<Pending>,
+    failure: &'a Mutex<Option<RelocationError>>,
 }
 
 impl Flusher<'_> {
-    /// Queues `entry` to be flushed, waiting while the workers are saturated.
-    /// Refuses once any flush has failed, so a copy stops early; the flush's own
-    /// error is what `flush_concurrently` reports.
-    fn submit(&self, entry: File) -> std::io::Result<()> {
-        let refused = || std::io::Error::other("an earlier flush failed");
+    /// Queues `entry`, the copy of `origin`, to be flushed, waiting while the
+    /// workers are saturated. Refuses once any flush has failed, so a copy stops
+    /// early; the flush's own error is what `flush_concurrently` reports.
+    fn submit(&self, entry: File, origin: &Path) -> Result<(), RelocationError> {
+        let refused = || at(origin)(std::io::Error::other("an earlier flush failed"));
         if lock(self.failure).is_some() {
             return Err(refused());
         }
-        self.queue.send(entry).map_err(|_| refused())
+        self.queue
+            .send((entry, origin.to_path_buf()))
+            .map_err(|_| refused())
     }
 }
 
@@ -324,8 +388,8 @@ impl Flusher<'_> {
 /// entry has been flushed. A flush failure is reported ahead of the copy's own
 /// error, because the copy only stopped because of it.
 fn flush_concurrently<T>(
-    copy: impl FnOnce(&Flusher<'_>) -> std::io::Result<T>,
-) -> std::io::Result<T> {
+    copy: impl FnOnce(&Flusher<'_>) -> Result<T, RelocationError>,
+) -> Result<T, RelocationError> {
     let (queue, pending) = std::sync::mpsc::sync_channel(FLUSH_QUEUE);
     let pending = Mutex::new(pending);
     let failure = Mutex::new(None);
@@ -339,7 +403,7 @@ fn flush_concurrently<T>(
             match spawned {
                 Ok(_) => workers += 1,
                 // Fewer workers only slow the flush; none would block the copy.
-                Err(error) if workers == 0 => return Err(error),
+                Err(error) if workers == 0 => return Err(RelocationError::without_path(error)),
                 Err(_) => break,
             }
         }
@@ -359,17 +423,17 @@ fn flush_concurrently<T>(
 
 /// A worker: flushes entries until the queue closes. After a failure it keeps
 /// draining without flushing, so the copy is never left blocked on a full queue.
-fn flush_submitted(pending: &Mutex<Receiver<File>>, failure: &Mutex<Option<std::io::Error>>) {
+fn flush_submitted(pending: &Mutex<Receiver<Pending>>, failure: &Mutex<Option<RelocationError>>) {
     loop {
         let received = lock(pending).recv();
-        let Ok(entry) = received else {
+        let Ok((entry, origin)) = received else {
             return;
         };
         if lock(failure).is_some() {
             continue;
         }
         if let Err(error) = entry.sync_all() {
-            lock(failure).get_or_insert(error);
+            lock(failure).get_or_insert(at(&origin)(error));
         }
     }
 }
@@ -575,6 +639,68 @@ mod tests {
             .expect_err("a destination under a file cannot be created");
 
         assert!(source.join("minecraft/options.txt").is_file(), "{error}");
+    }
+
+    #[test]
+    fn a_failure_creating_the_destination_names_where_the_files_were_going() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let source = base.path().join("source");
+        write(&source.join("minecraft/options.txt"), "guiScale:2\n");
+        write(&base.path().join("occupied"), "not a directory");
+
+        let error = relocate_tree(
+            &source,
+            &base.path().join("occupied/destination"),
+            &mut ignore_progress(),
+        )
+        .expect_err("a destination under a file cannot be created");
+
+        assert_eq!(
+            error.path.as_deref(),
+            Some(base.path().join("occupied").as_path())
+        );
+    }
+
+    #[test]
+    fn a_copy_that_cannot_read_an_entry_names_that_entry() {
+        use std::os::unix::fs::MetadataExt;
+
+        // Permission bits do not bind the superuser, so nothing would fail.
+        if std::fs::metadata("/proc/self").expect("stat").uid() == 0 {
+            return;
+        }
+        let base = tempfile::tempdir().expect("temp dir");
+        let source = base.path().join("source");
+        let destination = base.path().join("destination");
+        let unreadable = source.join("minecraft/mods/sealed.jar");
+        write(&source.join("minecraft/options.txt"), "guiScale:2\n");
+        write(&unreadable, "jar");
+        chmod(&unreadable, 0o000);
+
+        force_copy(true);
+        let error = relocate_tree(&source, &destination, &mut ignore_progress())
+            .expect_err("an unreadable file cannot be copied");
+        force_copy(false);
+
+        assert_eq!(error.path.as_deref(), Some(unreadable.as_path()));
+        assert_eq!(error.source.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!destination.exists());
+    }
+
+    #[test]
+    fn a_failed_flush_names_the_entry_it_was_for() {
+        let result = flush_concurrently(|flusher| {
+            flusher.submit(
+                File::open("/dev/null").expect("open"),
+                Path::new("/instance/minecraft/saves/level.dat"),
+            )
+        });
+
+        let error = result.expect_err("a flush that fails is the copy's failure");
+        assert_eq!(
+            error.path.as_deref(),
+            Some(Path::new("/instance/minecraft/saves/level.dat"))
+        );
     }
 
     #[test]
@@ -807,7 +933,10 @@ mod tests {
         // Flushing a character device is refused, whatever the filesystem.
         let result = flush_concurrently(|flusher| {
             for _ in 0..10 * FLUSH_QUEUE {
-                flusher.submit(File::open("/dev/null")?)?;
+                flusher.submit(
+                    File::open("/dev/null").map_err(at(Path::new("/dev/null")))?,
+                    Path::new("/dev/null"),
+                )?;
             }
             Ok(())
         });
@@ -827,9 +956,13 @@ mod tests {
         // only waiting for the workers can surface it.
         let result = flush_concurrently(|flusher| {
             for index in 0..3 * FLUSH_QUEUE {
-                flusher.submit(File::create(base.path().join(index.to_string()))?)?;
+                let path = base.path().join(index.to_string());
+                flusher.submit(File::create(&path).map_err(at(&path))?, &path)?;
             }
-            flusher.submit(File::open("/dev/null")?)
+            flusher.submit(
+                File::open("/dev/null").map_err(at(Path::new("/dev/null")))?,
+                Path::new("/dev/null"),
+            )
         });
 
         result.expect_err("a flush that fails after the copy finished is still reported");

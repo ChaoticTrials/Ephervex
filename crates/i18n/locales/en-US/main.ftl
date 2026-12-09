@@ -349,6 +349,20 @@ error-registry-restore-unfinished = That instance has an interrupted snapshot re
 error-registry-host-guard-unusable = The lock that keeps changes to one instance or server apart could not be used.
 .action = Check that { $path } can be written, then try again.
 
+# Moving an instance or server to another storage location (ADR 0025). The
+# cause picks the sentence, and { $reason } is the operating system's own text.
+error-move-name-too-long = A file or folder name is too long for the location the files are moving to.
+.action = Shorten the name of { $path }, or delete it, then try again. Some filesystems, such as an encrypted home directory, allow shorter names than others. The system reported: { $reason }.
+
+error-move-permission-denied = Ephervex is not allowed to move one of the files.
+.action = Check the permissions on { $path } and on the location the files are moving to, then try again. The system reported: { $reason }.
+
+error-move-read-only = The move reached a read-only filesystem.
+.action = Make the location holding { $path } writable, or choose another storage location, then try again. The system reported: { $reason }.
+
+error-move-failed = The files could not be moved to the new storage location.
+.action = The failure was at { $path }. The system reported: { $reason }.
+
 # A persistent instance whose directory vanished keeps its record rather than
 # being deleted, so "the files are gone" has to read differently
 # from "no such instance".
