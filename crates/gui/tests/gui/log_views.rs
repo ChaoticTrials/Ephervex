@@ -8,7 +8,7 @@
 
 use crate::support;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ephervex_gui::ui::{
@@ -198,6 +198,409 @@ fn the_new_lines_indicator_resumes_following_when_pressed() {
     settle(&ui);
 
     assert_eq!(followed.borrow().as_slice(), [true]);
+}
+
+/// A log that is still being written to, shared with the view as the
+/// controller shares it: the rows are appended in place and the row's
+/// revision is bumped, which is what a viewer reacts to.
+struct GrowingLog {
+    rows: Rc<VecModel<LogChunk>>,
+    /// The number the next line is given, which keeps counting when the
+    /// oldest rows leave.
+    next: Cell<usize>,
+}
+
+impl GrowingLog {
+    fn show(ui: &AppWindow, count: usize, wrap: bool, follow: bool) -> Self {
+        let rows: Rc<VecModel<LogChunk>> = Rc::new(VecModel::from(
+            (0..count)
+                .map(|index| numbered_chunk(index, wrap))
+                .collect::<Vec<_>>(),
+        ));
+        server_logs(ui);
+        let shared = Rc::clone(&rows);
+        set_view(ui, move |view| {
+            view.chunks = ModelRc::from(shared);
+            view.has_content = true;
+            view.wrap_lines = wrap;
+            view.follow = follow;
+        });
+        // The controller answers a follow request by writing the row back with
+        // following changed, in place, which keeps the viewer's list alive.
+        let weak = ui.as_weak();
+        ui.on_log_follow(move |_, follow| {
+            let ui = weak.upgrade().expect("the window");
+            let views = ui.get_log_views();
+            let mut view = views.row_data(0).expect("the viewer's row");
+            view.follow = follow;
+            views.set_row_data(0, view);
+        });
+        settle(ui);
+        // The first rows are announced like every later change.
+        Self::announce(ui);
+        Self {
+            rows,
+            next: Cell::new(count),
+        }
+    }
+
+    /// Appends one line the way a poll of the log does: rows first, then the
+    /// view's row, with its revision moved on.
+    fn append(&self, ui: &AppWindow, wrap: bool) {
+        self.rows.push(self.take_next(wrap));
+        Self::announce(ui);
+    }
+
+    fn take_next(&self, wrap: bool) -> LogChunk {
+        let index = self.next.get();
+        self.next.set(index + 1);
+        numbered_chunk(index, wrap)
+    }
+
+    /// A line that arrives once the retained history is full: the oldest row
+    /// leaves as the new one is added, so the row count does not change.
+    fn roll(&self, ui: &AppWindow, wrap: bool) {
+        self.rows.remove(0);
+        self.rows.push(self.take_next(wrap));
+        Self::announce(ui);
+    }
+
+    /// Like `roll`, but the clock moves on by `wait` and the view is drawn once,
+    /// so what is on screen is what a frame shows that soon after the line.
+    fn roll_within(&self, ui: &AppWindow, wrap: bool, wait: u64) {
+        self.rows.remove(0);
+        self.rows.push(self.take_next(wrap));
+        let views = ui.get_log_views();
+        let mut view = views.row_data(0).expect("the viewer's row");
+        view.revision += 1;
+        views.set_row_data(0, view);
+        wait_and_settle(ui, wait);
+    }
+
+    fn announce(ui: &AppWindow) {
+        let views = ui.get_log_views();
+        let mut view = views.row_data(0).expect("the viewer's row");
+        view.revision += 1;
+        views.set_row_data(0, view);
+        settle(ui);
+        // Long enough for what the viewer does once the rows are laid out.
+        i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
+        settle(ui);
+    }
+
+    fn newest(&self) -> String {
+        format!("line {}", self.next.get() - 1)
+    }
+}
+
+fn wait_and_settle(ui: &AppWindow, milliseconds: u64) {
+    i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(milliseconds));
+    settle(ui);
+}
+
+fn numbered_chunk(index: usize, wrap: bool) -> LogChunk {
+    let padding = if wrap {
+        " entity data goes on and on".repeat(index % 7 * 6)
+    } else {
+        String::new()
+    };
+    LogChunk {
+        text: format!("[12:00:00] [Server thread/INFO]: line {index}{padding}").into(),
+        level: "info".into(),
+    }
+}
+
+/// The row ending in `text` is on screen and nothing of it is cut off by the
+/// edge of the output.
+fn row_is_fully_visible(ui: &AppWindow, text: &str) -> bool {
+    let viewport = ElementHandle::find_by_element_type_name(ui, "ListView")
+        .next()
+        .expect("the log's list");
+    let (top, bottom) = (
+        viewport.absolute_position().y,
+        viewport.absolute_position().y + viewport.size().height,
+    );
+    console_rows(ui)
+        .iter()
+        .find(|row| {
+            row.accessible_value()
+                .is_some_and(|value| value.ends_with(text) || value.contains(&format!("{text} ")))
+        })
+        .is_some_and(|row| {
+            let y = row.absolute_position().y;
+            y >= top - 0.5 && y + row.size().height <= bottom + 0.5
+        })
+}
+
+fn a_followed_log_ends_on_its_newest_line_as_each_line_arrives(wrap: bool) {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, wrap, true);
+    for _ in 0..5 {
+        log.append(&ui, wrap);
+        assert!(
+            row_is_fully_visible(&ui, &log.newest()),
+            "{} must be fully in view after it arrives",
+            log.newest()
+        );
+    }
+}
+
+fn jumping_to_the_latest_line_of_a_growing_log_ends_on_the_newest_line(wrap: bool) {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, wrap, false);
+    log.append(&ui, wrap);
+    assert!(
+        !row_is_fully_visible(&ui, &log.newest()),
+        "the log starts away from its end"
+    );
+
+    press_jump_to_latest(&ui);
+    assert!(
+        row_is_fully_visible(&ui, &log.newest()),
+        "jumping must end on {}",
+        log.newest()
+    );
+
+    log.append(&ui, wrap);
+    assert!(
+        row_is_fully_visible(&ui, &log.newest()),
+        "following goes on to {}",
+        log.newest()
+    );
+}
+
+fn jumping_to_the_latest_line_of_a_stopped_log_ends_on_its_last_line(wrap: bool) {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, wrap, false);
+    press_jump_to_latest(&ui);
+    assert!(
+        row_is_fully_visible(&ui, &log.newest()),
+        "jumping must end on {}",
+        log.newest()
+    );
+}
+
+fn press_jump_to_latest(ui: &AppWindow) {
+    let jump = ElementHandle::find_by_accessible_label(ui, &lookup("gui-jump-latest"))
+        .find(|element| element.size().width > 0.0)
+        .expect("a log with more lines than fit offers a way to its end");
+    jump.mock_single_click(PointerEventButton::Left);
+    settle(ui);
+}
+
+/// The button over the output, which is a separate control from the one in
+/// the toolbar and moves the view itself.
+fn press_floating_jump_to_latest(ui: &AppWindow) {
+    let buttons: Vec<_> = ElementHandle::find_by_accessible_label(ui, &lookup("gui-jump-latest"))
+        .filter(|element| element.size().width > 0.0)
+        .collect();
+    assert!(
+        buttons.len() > 1,
+        "a log scrolled away from its end offers the toolbar button and the one over the output"
+    );
+    // Declared after the toolbar, so it is the last one found.
+    buttons[buttons.len() - 1].mock_single_click(PointerEventButton::Left);
+    settle(ui);
+}
+
+fn the_button_over_the_output_ends_on_the_newest_line(wrap: bool) {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, wrap, false);
+    log.append(&ui, wrap);
+    press_floating_jump_to_latest(&ui);
+    assert!(
+        row_is_fully_visible(&ui, &log.newest()),
+        "the button must end on {}",
+        log.newest()
+    );
+}
+
+#[test]
+fn the_button_over_the_output_ends_on_the_newest_line_of_a_grown_log() {
+    the_button_over_the_output_ends_on_the_newest_line(false);
+}
+
+#[test]
+fn the_button_over_the_output_ends_on_the_newest_line_of_a_grown_wrapped_log() {
+    the_button_over_the_output_ends_on_the_newest_line(true);
+}
+
+/// Wrapped rows differ in height, so the list's height moves with whichever
+/// rows are built. Scrolling up must not be answered by a return to the end,
+/// whether the wheel is over a row or over the scrollbar, which moves the view
+/// without reporting a scroll of its own.
+fn scrolling_up_a_followed_log_keeps_the_place_the_user_chose(wrap: bool, over_scrollbar: bool) {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, wrap, true);
+    assert!(row_is_fully_visible(&ui, &log.newest()));
+    scroll_up_by_wheel(&ui, over_scrollbar);
+    assert_stays_where_scrolled(&ui, &log);
+
+    log.append(&ui, wrap);
+    assert!(
+        row_is_fully_visible(&ui, &log.newest()),
+        "the next line takes a followed view back to the end"
+    );
+}
+
+/// Six wheel notches up, over the rows or over the scrollbar strip.
+fn scroll_up_by_wheel(ui: &AppWindow, over_scrollbar: bool) {
+    let list = ElementHandle::find_by_element_type_name(ui, "ListView")
+        .next()
+        .expect("the log's list");
+    let anchor = LogicalPosition::new(
+        list.absolute_position().x
+            + if over_scrollbar {
+                list.size().width - 6.0
+            } else {
+                100.0
+            },
+        list.absolute_position().y + list.size().height / 2.0,
+    );
+    for _ in 0..6 {
+        ui.window().dispatch_event(WindowEvent::PointerScrolled {
+            position: anchor,
+            delta_x: 0.0,
+            delta_y: 300.0,
+        });
+        settle(ui);
+    }
+}
+
+fn assert_stays_where_scrolled(ui: &AppWindow, log: &GrowingLog) {
+    assert!(
+        !row_is_fully_visible(ui, &log.newest()),
+        "the view went back to the end under the user's scrolling"
+    );
+    settle(ui);
+    assert!(
+        !row_is_fully_visible(ui, &log.newest()),
+        "the view must stay where the user scrolled to"
+    );
+}
+
+/// The rows going away and coming back while the view is still settling on a
+/// line must not leave it holding on to the end afterwards.
+#[test]
+fn a_followed_wrapped_log_keeps_the_place_the_user_chose_after_its_rows_came_back() {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, true, true);
+    log.roll_within(&ui, true, 0);
+    let shown = ui
+        .get_log_views()
+        .row_data(0)
+        .expect("the viewer's row")
+        .chunks;
+    set_view(&ui, |view| {
+        view.chunks = ModelRc::new(VecModel::<LogChunk>::default());
+        view.revision += 1;
+    });
+    settle(&ui);
+    set_view(&ui, |view| {
+        view.chunks = shown;
+        view.revision += 1;
+    });
+    wait_and_settle(&ui, 100);
+    settle(&ui);
+
+    scroll_up_by_wheel(&ui, false);
+    assert_stays_where_scrolled(&ui, &log);
+}
+
+#[test]
+fn scrolling_up_a_followed_log_keeps_the_place_the_user_chose_when_lines_are_short() {
+    scrolling_up_a_followed_log_keeps_the_place_the_user_chose(false, false);
+}
+
+#[test]
+fn scrolling_up_a_followed_wrapped_log_keeps_the_place_the_user_chose() {
+    scrolling_up_a_followed_log_keeps_the_place_the_user_chose(true, false);
+}
+
+#[test]
+fn scrolling_a_followed_wrapped_log_by_its_scrollbar_keeps_the_place_the_user_chose() {
+    scrolling_up_a_followed_log_keeps_the_place_the_user_chose(true, true);
+}
+
+/// A log that has reached its retention limit drops its oldest row for each new
+/// one, so the number of rows stays the same while the lines move.
+fn a_followed_log_at_its_retention_limit_ends_on_its_newest_line(wrap: bool) {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, wrap, true);
+    for _ in 0..5 {
+        log.roll(&ui, wrap);
+        assert!(
+            row_is_fully_visible(&ui, &log.newest()),
+            "{} must be fully in view after it replaces the oldest line",
+            log.newest()
+        );
+    }
+}
+
+/// Lines arriving faster than the view finishes with the one before must each
+/// be followed through to the end, not only the first.
+fn a_followed_log_ends_on_its_newest_line_when_lines_arrive_in_quick_succession(wrap: bool) {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 400, wrap, true);
+    log.roll_within(&ui, wrap, 0);
+    wait_and_settle(&ui, 40);
+    log.roll_within(&ui, wrap, 30);
+    wait_and_settle(&ui, 100);
+    assert!(
+        row_is_fully_visible(&ui, &log.newest()),
+        "{} must be in view once the view has settled",
+        log.newest()
+    );
+}
+
+#[test]
+fn a_followed_log_ends_on_its_newest_line_when_lines_arrive_in_quick_succession_and_are_short() {
+    a_followed_log_ends_on_its_newest_line_when_lines_arrive_in_quick_succession(false);
+}
+
+#[test]
+fn a_followed_wrapped_log_ends_on_its_newest_line_when_lines_arrive_in_quick_succession() {
+    a_followed_log_ends_on_its_newest_line_when_lines_arrive_in_quick_succession(true);
+}
+
+#[test]
+fn a_followed_log_at_its_retention_limit_ends_on_its_newest_line_when_lines_are_short() {
+    a_followed_log_at_its_retention_limit_ends_on_its_newest_line(false);
+}
+
+#[test]
+fn a_followed_wrapped_log_at_its_retention_limit_ends_on_its_newest_line() {
+    a_followed_log_at_its_retention_limit_ends_on_its_newest_line(true);
+}
+
+#[test]
+fn a_followed_log_ends_on_its_newest_line() {
+    a_followed_log_ends_on_its_newest_line_as_each_line_arrives(false);
+}
+
+#[test]
+fn a_followed_wrapped_log_ends_on_its_newest_line() {
+    a_followed_log_ends_on_its_newest_line_as_each_line_arrives(true);
+}
+
+#[test]
+fn jumping_to_the_latest_line_of_a_growing_log_ends_on_it() {
+    jumping_to_the_latest_line_of_a_growing_log_ends_on_the_newest_line(false);
+}
+
+#[test]
+fn jumping_to_the_latest_line_of_a_growing_wrapped_log_ends_on_it() {
+    jumping_to_the_latest_line_of_a_growing_log_ends_on_the_newest_line(true);
+}
+
+#[test]
+fn jumping_to_the_latest_line_of_a_stopped_log_ends_on_it() {
+    jumping_to_the_latest_line_of_a_stopped_log_ends_on_its_last_line(false);
+}
+
+#[test]
+fn jumping_to_the_latest_line_of_a_stopped_wrapped_log_ends_on_it() {
+    jumping_to_the_latest_line_of_a_stopped_log_ends_on_its_last_line(true);
 }
 
 /// The three ways one entity's logs are read, on one tab.
@@ -916,6 +1319,9 @@ fn server_console(ui: &AppWindow) {
     set_view(ui, |view| {
         view.chunks = chunks(40);
         view.has_content = true;
+        // Not following, so the first row built is the log's first row and a
+        // row's place on screen is its index.
+        view.follow = false;
     });
 }
 

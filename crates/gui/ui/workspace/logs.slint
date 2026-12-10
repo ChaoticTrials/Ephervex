@@ -101,6 +101,16 @@ export component LiveLogViewer inherits Rectangle {
     // what lets the row under the pointer be counted rather than searched
     // for.
     private property <length> row-height: probe.preferred-height + 8px;
+    // Beyond any log's end. The list settles it on the real last row, which its
+    // content height cannot: that is stale for new rows and a guess for wrapped ones.
+    private property <length> past-the-end: -100000000px;
+    // True for a moment after rows arrive or following resumes, while the list is
+    // still laying them out. Only then is a change of its height a reason to go
+    // back to the end, or a scrolled-up wrapped log could never stay where it was put.
+    private property <bool> settling;
+    // Counts the times the settling ended, which is what tells the list to make its
+    // last move to the end.
+    private property <int> settled;
     // The toolbars sit on the page; the output below them is the dark console.
     background: transparent;
 
@@ -108,6 +118,19 @@ export component LiveLogViewer inherits Rectangle {
     // take, which is the only way to learn a font's advance, and a
     // fixed-width family makes that one number true of every character.
     probe := Text { visible: false; width: 0px; height: 0px; text: "0000000000"; font-family: Theme.mono-family; font-size: root.font-size; }
+
+    // Ends the settling, which is what a line that replaces the oldest one needs:
+    // it changes no height, so nothing else says its layout is done. Here, not
+    // beside the list, so it outlives the rows going away.
+    settle-end := Timer {
+        interval: 50ms;
+        running: false;
+        triggered => {
+            self.running = false;
+            root.settling = false;
+            root.settled += 1;
+        }
+    }
 
     menu := PopupMenu {
         entries: [
@@ -231,7 +254,25 @@ export component LiveLogViewer inherits Rectangle {
             private property <int> observed-revision: root.revision;
             changed observed-revision => {
                 if root.follow {
-                    self.content-y = min(0px, self.visible-height - self.content-height);
+                    self.content-y = root.past-the-end;
+                    root.settling = true;
+                    settle-end.running = true;
+                    settle-end.restart();
+                }
+            }
+            // The height follows the layout of the rows, and the move above needs the
+            // height they lead to: it can run first and stop short. This runs once it
+            // is known, again for as long as the estimate keeps moving.
+            private property <length> observed-content-height: self.content-height;
+            changed observed-content-height => {
+                if root.follow && root.settling {
+                    self.content-y = root.past-the-end;
+                }
+            }
+            private property <int> observed-settled: root.settled;
+            changed observed-settled => {
+                if root.follow {
+                    self.content-y = root.past-the-end;
                 }
             }
             // Resuming following does not change any row, because the rows that
@@ -239,7 +280,10 @@ export component LiveLogViewer inherits Rectangle {
             private property <bool> observed-follow: root.follow;
             changed observed-follow => {
                 if root.follow {
-                    self.content-y = min(0px, self.visible-height - self.content-height);
+                    self.content-y = root.past-the-end;
+                    root.settling = true;
+                    settle-end.running = true;
+                    settle-end.restart();
                 }
             }
             for chunk[row] in root.chunks : Rectangle {
@@ -371,7 +415,7 @@ export component LiveLogViewer inherits Rectangle {
               icon: @image-url("../../../../assets/icons/jump-to-end.svg");
               accessible-name: GuiI18n.text("gui-jump-latest");
               clicked => {
-                  output.content-y = min(0px, output.visible-height - output.content-height);
+                  output.content-y = root.past-the-end;
                   if !root.follow {
                       root.follow-changed(true);
                   }
