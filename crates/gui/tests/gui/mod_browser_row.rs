@@ -131,6 +131,94 @@ fn a_queued_result_says_so_and_cannot_be_pressed_again() {
     );
 }
 
+/// What the controller puts on the host view when the catalog changes: the
+/// submitted search is retired and the results with it.
+fn switch_catalog(ui: &AppWindow, provider: &str) {
+    support::update_host(ui, 0, |view| {
+        view.browser_provider = provider.into();
+        view.browser_submitted = SharedString::default();
+        view.browser_results = ModelRc::new(VecModel::from(Vec::new()));
+    });
+}
+
+fn search_input(ui: &AppWindow) -> ElementHandle {
+    ElementHandle::find_by_element_id(ui, "ModBrowser::search-field")
+        .next()
+        .expect("search field")
+        .query_descendants()
+        .match_id("TextField::input")
+        .find_first()
+        .expect("search input")
+}
+
+/// Searching one catalog and finding nothing, the next thing a user does is
+/// ask the other catalog for the same words.
+#[test]
+fn switching_catalogs_keeps_the_text_in_the_search_field() {
+    let ui = window();
+    let searched: Rc<RefCell<Vec<(String, String)>>> = Rc::default();
+    let record = Rc::clone(&searched);
+    ui.on_search_mods(move |_kind, _instance, provider, text| {
+        record
+            .borrow_mut()
+            .push((provider.to_string(), text.to_string()));
+    });
+
+    mod_browser(&ui, Vec::new());
+    settle(&ui);
+    search_input(&ui).set_accessible_value("LibX");
+    settle(&ui);
+
+    switch_catalog(&ui, "curseforge");
+    settle(&ui);
+    assert_eq!(
+        search_input(&ui).accessible_value().as_deref(),
+        Some("LibX"),
+        "typed text survives a switch, submitted or not"
+    );
+
+    // Submitted on the new catalog, then switched back: the text the search
+    // was submitted with stays as well.
+    support::update_host(&ui, 0, |view| view.browser_submitted = "LibX".into());
+    settle(&ui);
+    switch_catalog(&ui, "modrinth");
+    settle(&ui);
+    assert_eq!(
+        search_input(&ui).accessible_value().as_deref(),
+        Some("LibX"),
+        "the text also survives a switch in the other direction"
+    );
+
+    ElementHandle::find_by_accessible_label(&ui, &lookup("gui-search"))
+        .next()
+        .expect("the Search button")
+        .mock_single_click(PointerEventButton::Left);
+    assert_eq!(
+        searched.borrow().as_slice(),
+        [("modrinth".to_owned(), "LibX".to_owned())],
+        "Search runs the kept text on the catalog now chosen"
+    );
+}
+
+/// The text a user typed after the last search is theirs, and a catalog
+/// switch must not replace it with the text of that last search.
+#[test]
+fn switching_catalogs_keeps_text_typed_after_the_last_search() {
+    let ui = window();
+    mod_browser(&ui, Vec::new());
+    support::update_host(&ui, 0, |view| view.browser_submitted = "jei".into());
+    settle(&ui);
+
+    search_input(&ui).set_accessible_value("jei fabric");
+    switch_catalog(&ui, "curseforge");
+    settle(&ui);
+
+    assert_eq!(
+        search_input(&ui).accessible_value().as_deref(),
+        Some("jei fabric")
+    );
+}
+
 /// The managed list is where a mod's catalog is now stated, in that catalog's
 /// own color, so the row has to carry which one it is.
 #[test]

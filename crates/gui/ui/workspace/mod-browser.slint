@@ -85,7 +85,9 @@ export component ModBrowser inherits Rectangle {
         ActionRow {
             search-field := TextField {
                 property <string> submitted: root.host.browser-submitted;
-                changed submitted => { self.text = self.submitted; }
+                // The field is restored from the submitted search only when the browser opens or changes host, never when a catalog switch retires it.
+                property <string> host-key: root.host.kind + "/" + root.host.id;
+                changed host-key => { self.text = self.submitted; }
                 placeholder: GuiI18n.text("gui-search-compatible-mods");
                 input-type: InputType.search;
                 horizontal-stretch: 1;

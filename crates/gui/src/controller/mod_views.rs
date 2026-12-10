@@ -895,6 +895,27 @@ mod tests {
     }
 
     #[test]
+    fn a_late_answer_for_the_catalog_just_left_is_ignored_after_switching_there_and_back() {
+        let instance = InstanceId::new();
+        let host = InstalledHost::Instance(instance);
+        let mut views = ModViews::default();
+        views.follow(&[host], "modrinth");
+        let counter = Cell::new(0);
+        let queue = BrowserInstallQueue::default();
+
+        let asked = request_id(views.search(host, "modrinth", "libx", &counter, 10));
+        assert!(views.switch_catalog(host, "curseforge"));
+        assert!(views.switch_catalog(host, "modrinth"));
+
+        views.apply_results(page(instance, "libx", asked, "Late"), &queue, &counter);
+        assert!(titles(&views, host).is_empty());
+        let browser = &views.host(host).expect("shown").browser;
+        assert!(browser.submitted.is_empty());
+        assert!(browser.expected_request_id.is_empty());
+        assert!(!browser.loading);
+    }
+
+    #[test]
     fn a_host_leaving_the_workspace_forgets_its_list_and_search() {
         let host = InstalledHost::Instance(InstanceId::new());
         let mut views = ModViews::default();
