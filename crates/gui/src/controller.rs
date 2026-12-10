@@ -1931,6 +1931,10 @@ struct HostLifecycle {
     restartable: HashSet<String>,
     /// Pair starts sent to the worker and not yet settled.
     pair_starts: Vec<PairStart>,
+    /// Clients whose own launch was sent to the worker and has neither
+    /// started the game nor ended. Recorded on the press, before the worker
+    /// has said anything, so every Launch waits from that moment.
+    launching: HashSet<InstanceId>,
 }
 
 /// One start of a pair that is under way, identified by its operation so a
@@ -2040,6 +2044,20 @@ impl HostLifecycle {
             })
     }
 
+    /// Claims a launch of `instance`, or refuses while one is pending.
+    fn begin_launch(&mut self, instance: InstanceId) -> bool {
+        self.launching.insert(instance)
+    }
+
+    /// Ends the pending launch of `instance`; false when none was pending.
+    fn settle_launch(&mut self, instance: InstanceId) -> bool {
+        self.launching.remove(&instance)
+    }
+
+    fn launching(&self, instance: InstanceId) -> bool {
+        self.launching.contains(&instance)
+    }
+
     fn pair_starting(&self, host: InstalledHost) -> bool {
         self.pair_starts
             .iter()
@@ -2061,19 +2079,28 @@ impl HostLifecycle {
         let stage = self.stage_of(host);
         let can_restart = self.restartable.contains(&instance.to_string());
         let pair_starting = self.pair_starting(host);
+        let launching = self.launching(instance);
+        // A pending launch reads as the start it is until the snapshot says so.
+        let line_stage = if stage.is_empty() && launching && row.state_kind != "running" {
+            "starting"
+        } else {
+            stage
+        };
         let state_line = presentation::client_state_line(
             &row.state_kind,
-            stage,
+            line_stage,
             row.needs_attention,
             &row.last_run,
         );
         let changed = row.restart_stage != stage
             || row.can_restart != can_restart
             || row.pair_starting != pair_starting
+            || row.launching != launching
             || row.state_line != state_line;
         row.restart_stage = stage.into();
         row.can_restart = can_restart;
         row.pair_starting = pair_starting;
+        row.launching = launching;
         row.state_line = state_line.into();
         changed
     }
@@ -6234,6 +6261,16 @@ impl Workspace {
         );
     }
 
+    /// Shows the clients whose launch is pending on every row and card that
+    /// offers one, Home's included.
+    fn show_launching(&self, ui: &AppWindow) {
+        stamp_host_lifecycle(ui, &self.lifecycle.borrow());
+        self.home
+            .borrow_mut()
+            .set_launching(&self.lifecycle.borrow().launching);
+        self.publish_home_when_due(ui);
+    }
+
     /// Writes the Home page when something changed or a minute has passed.
     fn publish_home_when_due(&self, ui: &AppWindow) {
         let mut home = self.home.borrow_mut();
@@ -6541,6 +6578,49 @@ impl Workspace {
         self.logs
             .borrow_mut()
             .reopen(&LiveLogSource::Server(server));
+    }
+
+    /// Launches `instance` as a chosen account, or as a second client beside
+    /// the one running when `alongside`.
+    fn launch_client_as(
+        &self,
+        ui: &AppWindow,
+        instance: InstanceId,
+        account: &str,
+        alongside: bool,
+    ) {
+        // A second client is not the launch a pending one waits on, and the
+        // first client may be running while it starts.
+        if !alongside {
+            if self.lifecycle.borrow().launching(instance) {
+                return;
+            }
+            self.begin_launch(ui, instance);
+        }
+        self.forget_last_run(InstalledHost::Instance(instance));
+        // An empty choice is the default account, which is what plain Launch
+        // does. Passing it through as a reference would ask the services to
+        // resolve the empty string.
+        let account = (!account.is_empty()).then(|| account.to_owned());
+        // A second client needs a handle of its own, so it can be listed and
+        // stopped without touching the launch it is running beside.
+        let additional = alongside.then(next_launch_handle);
+        send(
+            &self.commands,
+            Command::LaunchClient {
+                instance,
+                account,
+                additional,
+            },
+        );
+    }
+
+    /// Marks the launch of `instance` pending from the press, before the
+    /// worker has said anything.
+    fn begin_launch(&self, ui: &AppWindow, instance: InstanceId) {
+        if self.lifecycle.borrow_mut().begin_launch(instance) {
+            self.show_launching(ui);
+        }
     }
 
     /// How a fresh Launch or Start of `host` goes, claiming a pair start
@@ -7028,15 +7108,24 @@ fn register_host_starts(ui: &AppWindow, workspace: &Workspace) {
             return;
         };
         let host = InstalledHost::Instance(instance);
+        // The buttons are disabled while a launch is pending, so this is a
+        // press that landed before the window redrew. A second launch would
+        // only be refused by the instance's lock.
+        if launch.lifecycle.borrow().launching(instance) {
+            return;
+        }
         match launch.claim_start(&ui, host) {
-            HostStart::Alone => send(
-                &launch.commands,
-                Command::LaunchClient {
-                    instance,
-                    account: None,
-                    additional: None,
-                },
-            ),
+            HostStart::Alone => {
+                launch.begin_launch(&ui, instance);
+                send(
+                    &launch.commands,
+                    Command::LaunchClient {
+                        instance,
+                        account: None,
+                        additional: None,
+                    },
+                );
+            }
             HostStart::Paired {
                 operation,
                 client,
@@ -7064,26 +7153,11 @@ fn register_host_starts(ui: &AppWindow, workspace: &Workspace) {
     // Launching as a chosen account, or beside a running launch, is a start of
     // the client like any other.
     let launch_as = workspace.clone();
+    let weak = ui.as_weak();
     ui.on_launch_client_as(move |id, account, alongside| {
-        let Some(instance) = backend::parse_instance_id(&id) else {
-            return;
-        };
-        launch_as.forget_last_run(InstalledHost::Instance(instance));
-        // An empty choice is the default account, which is what plain Launch
-        // does. Passing it through as a reference would ask the services to
-        // resolve the empty string.
-        let account = (!account.is_empty()).then(|| account.to_string());
-        // A second client needs a handle of its own, so it can be listed and
-        // stopped without touching the launch it is running beside.
-        let additional = alongside.then(next_launch_handle);
-        send(
-            &launch_as.commands,
-            Command::LaunchClient {
-                instance,
-                account,
-                additional,
-            },
-        );
+        if let (Some(ui), Some(instance)) = (weak.upgrade(), backend::parse_instance_id(&id)) {
+            launch_as.launch_client_as(&ui, instance, &account, alongside);
+        }
     });
 
     let weak = ui.as_weak();
@@ -10044,6 +10118,11 @@ fn apply_event(
             operation,
             server_completion_owned,
         } => apply_pair_start_settled(ui, workspace, lifecycle, operation, server_completion_owned),
+        Event::ClientLaunchSettled { instance } => {
+            if lifecycle.borrow_mut().settle_launch(instance) {
+                workspace.show_launching(ui);
+            }
+        }
         Event::LaunchContext {
             instance,
             restartable,
@@ -11598,6 +11677,7 @@ fn listed_instance(
         pair_start_together: item.pair.as_ref().is_some_and(|pair| pair.start_together),
         // Stamped from the lifecycle, which a snapshot knows nothing about.
         pair_starting: false,
+        launching: false,
         favorite: item.facts.favorite,
         case_steps: model(
             item.case
@@ -17407,6 +17487,106 @@ mod tests {
             assert_eq!(run_notices(&ui), [String::new()], "alongside: {alongside}");
             assert_eq!(starts(&commands), [("launch", client, 0)]);
         }
+    }
+
+    fn launching_views(ui: &AppWindow) -> Vec<bool> {
+        ui.get_host_views()
+            .iter()
+            .map(|view| view.client.launching)
+            .collect()
+    }
+
+    fn settle_launch(ui: &AppWindow, workspace: &Workspace, client: InstalledHost) {
+        let InstalledHost::Instance(instance) = client else {
+            unreachable!("a client host")
+        };
+        apply_event(
+            ui,
+            Event::ClientLaunchSettled { instance },
+            &Rc::default(),
+            &Rc::default(),
+            &Rc::default(),
+            &Rc::default(),
+            &Rc::default(),
+            &Rc::default(),
+            &workspace.lifecycle,
+            &Rc::default(),
+            &Rc::default(),
+            workspace,
+            &workspace.commands,
+        );
+    }
+
+    #[test]
+    fn a_launch_is_pending_from_the_press_until_the_worker_settles_it() {
+        let ui = test_window();
+        let (workspace, commands, client, _server) = paired_workspace(&ui);
+        workspace.open(&ui, client, Surface::Overview);
+        assert_eq!(launching_views(&ui), [false]);
+
+        ui.invoke_launch_client(client.id().into());
+        assert_eq!(
+            launching_views(&ui),
+            [true],
+            "pending before the worker has said anything"
+        );
+        assert_eq!(starts(&commands), [("launch", client, 0)]);
+
+        settle_launch(&ui, &workspace, client);
+        assert_eq!(launching_views(&ui), [false]);
+    }
+
+    #[test]
+    fn a_second_launch_is_not_sent_while_one_is_pending() {
+        let ui = test_window();
+        let (workspace, commands, client, _server) = paired_workspace(&ui);
+        workspace.open(&ui, client, Surface::Overview);
+
+        ui.invoke_launch_client(client.id().into());
+        ui.invoke_launch_client(client.id().into());
+        ui.invoke_launch_client_as(client.id().into(), "".into(), false);
+        assert_eq!(starts(&commands), [("launch", client, 0)]);
+
+        settle_launch(&ui, &workspace, client);
+        ui.invoke_launch_client(client.id().into());
+        assert_eq!(
+            starts(&commands),
+            [("launch", client, 0)],
+            "a launch that ended can be made again"
+        );
+    }
+
+    #[test]
+    fn a_second_client_beside_a_running_one_is_not_a_pending_launch() {
+        let ui = test_window();
+        let (workspace, commands, client, _server) = paired_workspace(&ui);
+        workspace.open(&ui, client, Surface::Overview);
+
+        ui.invoke_launch_client_as(client.id().into(), "".into(), true);
+        assert_eq!(launching_views(&ui), [false]);
+        ui.invoke_launch_client_as(client.id().into(), "".into(), true);
+        assert_eq!(
+            starts(&commands),
+            [("launch", client, 0), ("launch", client, 0)],
+            "launching alongside stays possible"
+        );
+    }
+
+    #[test]
+    fn a_pending_launch_reads_as_starting_on_the_list_row() {
+        let ui = test_window();
+        let (workspace, _commands, client, _server) = paired_workspace(&ui);
+        workspace.open(&ui, client, Surface::Overview);
+        let line = || {
+            ui.get_host_views()
+                .row_data(0)
+                .expect("a view")
+                .client
+                .state_line
+        };
+
+        ui.invoke_launch_client(client.id().into());
+        assert_eq!(line(), lookup("gui-state-starting"));
     }
 
     #[test]

@@ -44,6 +44,7 @@ mod instance_promotion_dialog;
 mod issue_link;
 mod java_runtime_removal_dialog;
 mod keyboard_activation;
+mod launch_pending_state;
 mod launcher_log_files;
 mod left_column;
 mod linked_server_creation_row;

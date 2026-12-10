@@ -345,7 +345,7 @@ export component ClientCard inherits HostCardFace {
     menu := PopupMenu {
         entries: [
             { id: "open", label: GuiI18n.text("gui-open-workspace") },
-            { id: "launch", label: GuiI18n.text("gui-launch"), disabled: !root.item.can-launch },
+            { id: "launch", label: root.item.launching ? GuiI18n.text("gui-launching") : GuiI18n.text("gui-launch"), disabled: !root.item.can-launch || root.item.launching },
             { id: "kill", label: GuiI18n.text("gui-kill-instance"), disabled: !root.item.can-kill },
             { id: "open-folder", label: GuiI18n.text("gui-open-folder") },
             { id: "create-server", label: GuiI18n.text("gui-create-linked-server") },

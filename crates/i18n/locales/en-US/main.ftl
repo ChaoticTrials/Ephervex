@@ -2518,6 +2518,9 @@ gui-choose-icon-ellipsis = Choose icon...
 gui-remove-icon = Remove icon
 gui-icon-images = PNG and JPEG images
 gui-launch = Launch
+gui-launching = Launching...
+# Shown on hover over a Launch that is waiting for the game to start.
+gui-hint-launch-pending = A launch of this instance is under way. Launch is available again when it ends.
 gui-launch-as = Launch as
 gui-add-account = Add account...
 gui-launch-unavailable = Launch unavailable

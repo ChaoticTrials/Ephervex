@@ -39,7 +39,9 @@ export component ResumeCard inherits HomeCard {
         alignment: start;
         if root.item.can-launch : AppButton {
             compact: true;
-            text: GuiI18n.text("gui-launch");
+            text: root.item.launching ? GuiI18n.text("gui-launching") : GuiI18n.text("gui-launch");
+            enabled: !root.item.launching;
+            hint: root.item.launching ? GuiI18n.text("gui-hint-launch-pending") : "";
             accessible-name: GuiI18n.value("gui-home-launch-host", root.item.host-name);
             icon: @image-url("../../../../assets/icons/play.svg");
             tone: "success";

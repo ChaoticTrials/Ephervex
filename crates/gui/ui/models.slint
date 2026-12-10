@@ -101,6 +101,9 @@ export struct InstanceRow {
     pair-start-together: bool,
     // A start of the pair is under way, so neither side starts again.
     pair-starting: bool,
+    // Launch was pressed and the game is not running yet, so no Launch of
+    // this instance is offered again until the launch ends.
+    launching: bool,
     favorite: bool,
     // The group the instance is in, both empty when it is in none.
     group-id: string,
@@ -235,6 +238,8 @@ export struct ResumeRow {
     state-kind: string,
     needs-attention: bool,
     can-launch: bool,
+    // Launch was pressed and the game is not running yet.
+    launching: bool,
 }
 
 export struct ImpactRow {

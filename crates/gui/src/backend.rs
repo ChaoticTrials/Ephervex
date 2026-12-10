@@ -2327,6 +2327,14 @@ pub enum Event {
         host: InstalledHost,
         basis: u64,
     },
+    /// A launch the worker received for an instance's own game is no longer
+    /// pending: the game is running, or the launch ended first, whether it
+    /// failed, was refused, or was canceled. Sent once per such launch,
+    /// after the snapshot that shows the game running, and otherwise as soon
+    /// as the launch ends. A restart's relaunch does not send it.
+    ClientLaunchSettled {
+        instance: InstanceId,
+    },
     /// A pair start is over: the client is running, it failed, or it was
     /// refused or canceled.
     PairStartSettled {
@@ -10155,6 +10163,13 @@ fn launch_client(
     mut launch: ClientLaunch,
 ) {
     let instance = launch.instance;
+    // Held before anything can refuse the launch, so every way it ends is
+    // reported. A second client beside a running one is not the launch the
+    // window waits on.
+    let pending = launch.additional.is_none().then(|| LaunchPending {
+        events: events.clone(),
+        instance,
+    });
     if refuse_while_changing(changing, InstalledHost::Instance(instance), events) {
         return;
     }
@@ -10168,6 +10183,7 @@ fn launch_client(
         Arc::clone(launches),
         launch,
         None,
+        pending,
     );
 }
 
@@ -10213,6 +10229,22 @@ impl Drop for PairStartSettled {
         let _ = self.events.send(Event::PairStartSettled {
             operation: self.operation,
             server_completion_owned: self.server_completion_owned,
+        });
+    }
+}
+
+/// Reports that a launch of an instance's own game is no longer pending when
+/// dropped, so a launch that is refused, fails, is canceled, never gets a
+/// thread to run on, or panics releases it exactly as one that starts does.
+struct LaunchPending {
+    events: Sender<Event>,
+    instance: InstanceId,
+}
+
+impl Drop for LaunchPending {
+    fn drop(&mut self) {
+        let _ = self.events.send(Event::ClientLaunchSettled {
+            instance: self.instance,
         });
     }
 }
@@ -10270,6 +10302,7 @@ fn spawn_launch(
     launches: RunningLaunches,
     launch: ClientLaunch,
     started: Option<LaunchStarted>,
+    mut pending: Option<LaunchPending>,
 ) {
     let ClientLaunch {
         instance,
@@ -10317,6 +10350,7 @@ fn spawn_launch(
                 });
                 let forward = tokio::spawn(async move {
                     while let Some(event) = receiver.recv().await {
+                        let running = matches!(event, LaunchEvent::Running { .. });
                         if let LaunchEvent::Running { pid } = event
                             && let Some(sender) = running_sender.take()
                         {
@@ -10331,6 +10365,11 @@ fn spawn_launch(
                             &paths_for_events,
                             event,
                         );
+                        // After the snapshot that shows the game running, so
+                        // the window never offers Launch between the two.
+                        if running {
+                            pending.take();
+                        }
                     }
                 });
                 let result = app
@@ -10678,6 +10717,7 @@ fn spawn_client_restart(
                         tracking.launches,
                         relaunch(instance, entity.clone(), &running),
                         Some(sender),
+                        None,
                     );
                     async move {
                         started
@@ -17993,6 +18033,44 @@ mod tests {
         assert!(unwound.is_err());
 
         assert_eq!(settles(&received), [7, 8, 9]);
+    }
+
+    /// Refused, failed, canceled, or unwound: a pending launch is released
+    /// exactly once, and a second client beside a running one never holds one.
+    #[test]
+    fn a_pending_client_launch_is_released_once_however_it_ends() {
+        let settled = |received: &std::sync::mpsc::Receiver<Event>| {
+            received
+                .try_iter()
+                .filter_map(|event| match event {
+                    Event::ClientLaunchSettled { instance } => Some(instance),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let (events, received) = std::sync::mpsc::channel();
+        let (refused, running, unwound) = (InstanceId::new(), InstanceId::new(), InstanceId::new());
+        drop(LaunchPending {
+            events: events.clone(),
+            instance: refused,
+        });
+        let mut held = Some(LaunchPending {
+            events: events.clone(),
+            instance: running,
+        });
+        assert_eq!(settled(&received), [refused]);
+        held.take();
+        drop(held);
+        let panicked = std::panic::catch_unwind(|| {
+            let _pending = LaunchPending {
+                events,
+                instance: unwound,
+            };
+            std::panic::resume_unwind(Box::new("the launch failed"));
+        });
+        assert!(panicked.is_err());
+
+        assert_eq!(settled(&received), [running, unwound]);
     }
 
     #[test]

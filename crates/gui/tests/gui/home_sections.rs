@@ -82,6 +82,7 @@ fn resume(kind: &str, id: &str, name: &str, can_launch: bool) -> ResumeRow {
         state_kind: "ready".into(),
         needs_attention: false,
         can_launch,
+        launching: false,
     }
 }
 

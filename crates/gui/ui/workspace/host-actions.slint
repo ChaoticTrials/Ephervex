@@ -11,9 +11,27 @@ export global HostActions {
     pure public function running(host: HostView) -> bool {
         return host.kind == "client" ? host.client.can-kill : host.server.can-stop;
     }
+    // A client whose Launch was pressed and whose game is not running yet.
+    pure public function launching(host: HostView) -> bool {
+        return host.kind == "client" && host.client.launching && !host.client.can-kill;
+    }
+    // What the host's state says. A pending launch reads as the start it is
+    // before the first snapshot of it.
+    pure public function state-text(host: HostView) -> string {
+        if (HostActions.launching(host) && host.client.state-kind != "starting") {
+            return GuiI18n.text("gui-state-starting");
+        }
+        return host.kind == "client" ? host.client.state : host.server.state;
+    }
+    pure public function state-kind(host: HostView) -> string {
+        if (HostActions.launching(host) && host.client.state-kind != "starting") {
+            return "starting";
+        }
+        return host.kind == "client" ? host.client.state-kind : host.server.state-kind;
+    }
     pure public function primary-label(host: HostView) -> string {
         if (host.kind == "client") {
-            return host.client.can-kill ? GuiI18n.text("gui-stop-game") : GuiI18n.text("gui-launch");
+            return host.client.can-kill ? GuiI18n.text("gui-stop-game") : HostActions.launching(host) ? GuiI18n.text("gui-launching") : GuiI18n.text("gui-launch");
         }
         return host.server.can-stop ? GuiI18n.text("gui-stop") : GuiI18n.text("gui-start");
     }
@@ -21,7 +39,7 @@ export global HostActions {
         return host.kind == "client" && host.client.can-kill ? "danger" : "primary";
     }
     pure public function primary-enabled(host: HostView) -> bool {
-        return host.available && (host.kind == "client" ? host.client.can-launch || host.client.can-kill : host.server.can-start || host.server.can-stop);
+        return host.available && !HostActions.launching(host) && (host.kind == "client" ? host.client.can-launch || host.client.can-kill : host.server.can-start || host.server.can-stop);
     }
     // Why nothing acts on the host. Empty while it is available.
     pure public function unavailable-hint(host: HostView) -> string {
@@ -35,6 +53,9 @@ export global HostActions {
             return HostActions.unavailable-hint(host);
         }
         if (host.kind == "client") {
+            if (HostActions.launching(host)) {
+                return GuiI18n.text("gui-hint-launch-pending");
+            }
             return host.client.needs-attention ? host.client.launch-blocked-hint : GuiI18n.text("gui-hint-state-changing");
         }
         return ServerHints.start(host.server.state-kind, host.server.installed);

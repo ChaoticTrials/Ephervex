@@ -24,8 +24,8 @@ export component RunCard inherits SideCard {
     in property <bool> busy;
     in property <string> busy-text;
     property <bool> client: root.host.kind == "client";
-    property <string> state-kind: root.client ? root.host.client.state-kind : root.host.server.state-kind;
-    property <string> state-text: root.client ? root.host.client.state : root.host.server.state;
+    property <string> state-kind: HostActions.state-kind(root.host);
+    property <string> state-text: HostActions.state-text(root.host);
     property <string> restart-stage: root.client ? root.host.client.restart-stage : root.host.server.restart-stage;
     property <bool> pair-starting: root.client ? root.host.client.pair-starting : root.host.server.pair-starting;
     // A change, a restart, or a pair start is under way: the host's own

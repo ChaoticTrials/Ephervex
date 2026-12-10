@@ -5,9 +5,12 @@
 //! failures this session reported, and the creations in progress. Nothing here
 //! asks the worker or diagnoses a host (ADR 0043).
 
+use std::collections::HashSet;
+
 use chrono::{DateTime, Timelike as _, Utc};
 use ephervex_core::InstalledHost;
 use ephervex_i18n::{Arg, lookup, lookup_args, lookup_attribute_args};
+use ephervex_model::InstanceId;
 
 use super::workspace::target_summary;
 use super::{reconciled, to_i32};
@@ -134,6 +137,9 @@ pub(super) struct HomeState {
     default_account: String,
     building: usize,
     failures: Vec<RunFailure>,
+    /// Clients whose launch was pressed and is not running yet, which Home's
+    /// Launch waits for like every other one.
+    launching: HashSet<InstanceId>,
     /// Something changed since the last publish.
     dirty: bool,
     /// The minute the last publish was built for, so relative times and the
@@ -233,6 +239,14 @@ impl HomeState {
         let name = name.unwrap_or_default();
         if self.default_account != name {
             self.default_account = name;
+            self.dirty = true;
+        }
+    }
+
+    /// The clients whose launch is pending.
+    pub(super) fn set_launching(&mut self, launching: &HashSet<InstanceId>) {
+        if self.launching != *launching {
+            self.launching.clone_from(launching);
             self.dirty = true;
         }
     }
@@ -340,6 +354,10 @@ impl HomeState {
                 state_kind: host.state_kind.as_str().into(),
                 needs_attention: host.needs_attention,
                 can_launch: host.can_launch,
+                launching: matches!(
+                    host.host,
+                    InstalledHost::Instance(instance) if self.launching.contains(&instance)
+                ),
             })
             .collect()
     }
@@ -709,6 +727,24 @@ mod tests {
         blocked.can_launch = false;
         let rows = state(vec![blocked], Vec::new()).view(now(), 9).resume;
         assert!(!rows[0].can_launch);
+    }
+
+    #[test]
+    fn continue_marks_a_client_whose_launch_is_pending() {
+        let pressed = client("pressed", Some(TimeDelta::hours(1)));
+        let idle = client("idle", Some(TimeDelta::hours(2)));
+        let InstalledHost::Instance(pending) = pressed.host else {
+            panic!("a client");
+        };
+        let mut home = state(vec![pressed, idle], Vec::new());
+        home.set_launching(&HashSet::from([pending]));
+        assert!(home.dirty, "a pending launch is a change to publish");
+        let rows = home.view(now(), 9).resume;
+        assert!(rows[0].launching);
+        assert!(!rows[1].launching);
+
+        home.set_launching(&HashSet::new());
+        assert!(home.view(now(), 9).resume.iter().all(|row| !row.launching));
     }
 
     #[test]

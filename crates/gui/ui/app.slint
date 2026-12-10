@@ -2449,8 +2449,8 @@ export component AppWindow inherits Window {
                                 close-pane => { if pane.overlay { root.close-quick-view(); } else { root.close-pane(pane.id); } }
                                 title: self.is-client ? host.client.name : host.server.name;
                                 back-label: pane.overlay ? "" : root.workspace-back-label;
-                                status: self.is-client ? host.client.state : host.server.state;
-                                status-kind: self.is-client ? host.client.state-kind : host.server.state-kind;
+                                status: HostActions.state-text(host);
+                                status-kind: HostActions.state-kind(host);
                                 host-running: self.is-client ? host.client.can-kill : host.server.can-stop;
                                 surfaces: host.surfaces;
                                 selected-surface: pane.surface;

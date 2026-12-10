@@ -30,6 +30,7 @@ fn resume_client(row: &InstanceRow) -> ResumeRow {
         state_kind: row.state_kind.clone(),
         needs_attention: row.needs_attention,
         can_launch: row.can_launch,
+        launching: row.launching,
     }
 }
 
@@ -46,6 +47,7 @@ fn resume_server(row: &ServerRow) -> ResumeRow {
         state_kind: row.state_kind.clone(),
         needs_attention: row.needs_attention,
         can_launch: row.can_start,
+        launching: false,
     }
 }
 
