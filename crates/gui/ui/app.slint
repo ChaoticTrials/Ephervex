@@ -675,6 +675,10 @@ export component AppWindow inherits Window {
     // Whether the import should also leave a server behind. Off by
     // default: most imports are opened to reproduce a client.
     in-out property <bool> import-create-server: false;
+    // Whether the imported instance is kept in the persistent instance root.
+    // Separate from `create-persistent`: the New Instance dialog's choice must
+    // not leak into an import, and the other way round.
+    in-out property <bool> import-persistent: false;
     // "idle" | "analyzing" | "resolving" | "ready" | "failed" | "submitting".
     // Drives which part of the import modal is visible and whether the
     // archive picker and the Import button are enabled.
@@ -3364,7 +3368,7 @@ export component AppWindow inherits Window {
                             enabled: root.import-status-kind != "submitting";
                             edited(text) => { root.import-name-edited(text); }
                         }
-                        HorizontalLayout { BodyText { text: GuiI18n.text("gui-store-persistently"); } Toggle { checked <=> root.create-persistent; } }
+                        HorizontalLayout { BodyText { text: GuiI18n.text("gui-store-persistently"); } Toggle { checked <=> root.import-persistent; } }
                         HorizontalLayout { spacing: 10px; cross-axis-alignment: center; VerticalLayout { horizontal-stretch: 1; spacing: 2px; BodyText { text: GuiI18n.text("gui-import-create-server"); } BodyText { text: GuiI18n.text("gui-import-create-server-detail"); color: Theme.text-muted; wrap: word-wrap; } } Toggle { checked <=> root.import-create-server; accessible-name: GuiI18n.text("gui-import-create-server"); } }
                         if root.import-create-server : Text { text: GuiI18n.text("gui-server-pack"); color: Theme.text-secondary; font-size: Theme.label-size; }
                         if root.import-create-server : BodyText { text: GuiI18n.text("gui-server-pack-detail"); color: Theme.text-muted; wrap: word-wrap; }
@@ -3396,7 +3400,7 @@ export component AppWindow inherits Window {
                         text: GuiI18n.text("gui-import-modpack");
                         tone: "primary";
                         enabled: root.import-ready; hint: root.import-mod-list-prompt != "" ? GuiI18n.text("gui-hint-import-mod-list") : root.import-status-kind == "idle" ? GuiI18n.text("gui-hint-import-choose") : root.import-status-kind == "analyzing" || root.import-status-kind == "resolving" ? GuiI18n.text("gui-hint-import-reading") : root.import-status-kind == "submitting" ? GuiI18n.text("gui-hint-import-running") : root.import-status-kind == "failed" ? GuiI18n.text("gui-hint-import-failed") : GuiI18n.text("gui-hint-import-blocked");
-                        clicked => { root.submit-import(root.import-name, root.create-persistent, root.import-create-server, root.import-server-pack); }
+                        clicked => { root.submit-import(root.import-name, root.import-persistent, root.import-create-server, root.import-server-pack); }
                     }
                 }
                 if root.modal == "create-server" : VerticalLayout { spacing: 10px;

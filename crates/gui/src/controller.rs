@@ -4264,6 +4264,14 @@ fn register_create_instance_naming(ui: &AppWindow, commands: &Sender<Command>) {
         // untouched dialog means.
         ui.set_create_name(SharedString::default());
         ui.set_create_issue_link(SharedString::default());
+        // The release is cleared so the reload below picks the default instead
+        // of keeping the last choice.
+        ui.set_create_minecraft(SharedString::default());
+        ui.set_create_minecraft_favorite(false);
+        ui.set_create_loader("Vanilla".into());
+        ui.set_create_loader_version(SharedString::default());
+        ui.set_create_loader_versions(model(Vec::new()));
+        ui.set_create_persistent(false);
         ui.set_create_linked_server(false);
         ui.set_create_linked_server_name(SharedString::default());
         ui.set_create_linked_port(if ui.get_stored_server_port_custom() {
@@ -4275,12 +4283,6 @@ fn register_create_instance_naming(ui: &AppWindow, commands: &Sender<Command>) {
         set_server_pack(&ui, ServerPackTarget::NewInstance, None);
         ui.set_modal_error(SharedString::default());
         send(&sender, Command::LoadMinecraftReleases);
-        if !ui.get_create_minecraft().is_empty() {
-            send(
-                &sender,
-                Command::WarmLanguageCatalog(ui.get_create_minecraft().into()),
-            );
-        }
         ui.set_modal("create-instance".into());
         recompute_create_name(&ui);
     });
@@ -13391,6 +13393,50 @@ mod tests {
         ui.invoke_open_create_instance_modal();
         assert_eq!(ui.get_create_linked_port(), "25570");
         assert!(!ui.get_create_linked_online());
+    }
+
+    #[test]
+    fn the_new_instance_dialog_opens_from_the_same_defaults_whatever_was_chosen_before() {
+        let ui = test_window();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        register_create_instance_naming(&ui, &sender);
+        let releases = || vec!["1.21.1".to_owned(), "1.20.1".to_owned()];
+
+        ui.invoke_open_create_instance_modal();
+        apply_minecraft_releases(&ui, releases());
+        assert_eq!(ui.get_create_minecraft(), "1.21.1");
+        assert_eq!(ui.get_create_loader(), "Vanilla");
+        assert!(!ui.get_create_persistent());
+
+        ui.set_create_minecraft("1.20.1".into());
+        ui.set_create_loader("NeoForge".into());
+        ui.set_create_loader_version("47.1.0".into());
+        ui.set_create_loader_versions(model(vec![SharedString::from("47.1.0")]));
+        ui.set_create_persistent(true);
+        ui.set_modal("".into());
+
+        ui.invoke_open_create_instance_modal();
+        apply_minecraft_releases(&ui, releases());
+        assert_eq!(ui.get_create_minecraft(), "1.21.1");
+        assert_eq!(ui.get_create_loader(), "Vanilla");
+        assert_eq!(ui.get_create_loader_version(), "");
+        assert_eq!(ui.get_create_loader_versions().row_count(), 0);
+        assert!(!ui.get_create_persistent());
+    }
+
+    #[test]
+    fn a_starred_release_is_the_default_the_new_instance_dialog_opens_with() {
+        let ui = test_window();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        register_create_instance_naming(&ui, &sender);
+        apply_favorite_versions(&ui, vec!["1.20.1".to_owned()]);
+        ui.set_create_minecraft("1.21.1".into());
+
+        ui.invoke_open_create_instance_modal();
+        apply_minecraft_releases(&ui, vec!["1.21.1".to_owned(), "1.20.1".to_owned()]);
+
+        assert_eq!(ui.get_create_minecraft(), "1.20.1");
+        assert!(ui.get_create_minecraft_favorite());
     }
 
     #[test]

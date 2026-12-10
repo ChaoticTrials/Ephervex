@@ -36,6 +36,7 @@ mod host_picker_selection;
 mod host_restart;
 mod hover_notes_stay_inside_window;
 mod import_issue_link;
+mod import_storage_choice;
 mod instance_deletion_dialog;
 mod instance_duplication_dialog;
 mod instance_organization;
