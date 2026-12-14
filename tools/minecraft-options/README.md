@@ -50,7 +50,7 @@ mismatch or a missing hash stops the run. Mojang publishes no hash for the
 manifest itself, so it is checked for shape only. The version metadata and the client JAR both come
 from that one manifest.
 
-Two supporting modes:
+Two supporting modes, and one read-only listing:
 
 ```bash
 # Fold an existing analyzer output directory in without re-running the analyzer.
@@ -62,6 +62,15 @@ python3 tools/minecraft-options/update.py --check --from-analysis <dir> --offlin
 # Verify it against a release already analyzed into the cache.
 python3 tools/minecraft-options/update.py --check --version 26.2
 ```
+
+```bash
+# Print every Mojang release newer than the newest one the dataset names.
+python3 tools/minecraft-options/update.py --list-pending
+```
+
+`--list-pending` re-reads the manifest, writes nothing, and prints the releases
+oldest first, one per line. Snapshots, release candidates and anything below the
+supported floor are never listed.
 
 `--check` writes nothing and never uses the network. With a release selection it
 reads the cached manifest and the analysis a previous run left under
@@ -151,7 +160,9 @@ range must equal the codec's, an enum must offer every value the codec accepts,
 and a default must have the type its presentation kind holds.
 
 Regenerating the catalog is a reviewed source change, not something
-`update.py` ever does on its own - see
+`update.py` ever does on its own (the scheduled workflow runs `preferences.py`
+itself, but only to keep the catalog's canonical release in step, and its
+result is a pull request) - see
 [What each document owns](#what-each-document-owns).
 
 ## Requirements
@@ -341,6 +352,32 @@ Minecraft languages is deliberately not part of this file, for the same reason
 the compatibility dataset above carries no language catalogs: a descriptor may
 identify a setting as the special `language` kind, but carries at most a
 proven default code, never a catalog.
+
+## The daily refresh
+
+`.github/workflows/options-dataset.yml` runs once a day and on demand. It runs
+the tooling tests, then `update.py --list-pending`, and for each pending release
+(oldest first) `update.py --version <release>` followed by
+`update.py --check --version <release>`, then regenerates the preference
+catalog with `preferences.py --from-analysis`, because the catalog names the
+dataset's canonical release and the pair is checked together. Every release therefore goes through
+the same official, SHA-1 verified download and static analysis as a manual
+update; the workflow adds no other source and weakens no check. It needs a JDK
+no older than the newest class file version Minecraft ships, because the
+analyzer disassembles with `javap`.
+
+When the dataset or catalog changed, the workflow pushes them to the `automation/options-dataset`
+branch and opens a pull request, or updates the open one. It never pushes to
+`main`: merging the pull request is what publishes the feed. With nothing
+pending, nothing changed, or an open pull request already proposes the same
+files, it does nothing. The repository setting "Allow GitHub Actions to create
+and approve pull requests" has to be on, or the workflow cannot open the pull
+request. A pull request opened with the workflow token does not start other
+workflows, so close and reopen it to run the checks. Review it like a manual update, including the application review
+notices in its description.
+
+Until the dataset names a release, Ephervex writes managed preferences for it
+with the nearest earlier release's data and says so.
 
 ## Adding a release, and when an application release is needed
 

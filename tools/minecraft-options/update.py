@@ -5,6 +5,7 @@ This is the one maintainer workflow for this subsystem.
 
     python3 tools/minecraft-options/update.py --latest
     python3 tools/minecraft-options/update.py --version 26.2
+    python3 tools/minecraft-options/update.py --list-pending
     python3 tools/minecraft-options/update.py --from-analysis <dir> --offline
     python3 tools/minecraft-options/update.py --check --version 26.2
     python3 tools/minecraft-options/update.py --check --from-analysis <dir>
@@ -15,7 +16,11 @@ untracked development cache, analyzes the JAR statically without ever executing 
 into the committed dataset. Merging that file to main is the whole publication:
 the documentation site serves it as the options feed.
 
-Exactly one of --latest, --version and --from-analysis selects the input.
+--list-pending prints, oldest first, every Mojang release newer than the newest
+one the committed dataset names, one per line, and writes nothing.
+
+Exactly one of --latest, --version, --from-analysis and --list-pending selects
+the input.
 --check writes nothing and never uses the network: it reads the cached manifest
 and the release's existing analysis in the cache.
 
@@ -62,6 +67,29 @@ class WorkflowError(Exception):
 
 
 # ------------------------------------------------------------------- fetching
+
+
+def pending_releases(manifest: dict[str, Any], committed: dict[str, Any]) -> list[str]:
+    """Releases the committed dataset does not name yet, oldest first.
+
+    A release counts only when it is newer than every release the dataset
+    names, so a gap inside the dataset is never filled by accident, and only
+    when it is a release at or above the supported floor.
+    """
+    named = [entry["minecraft_version"] for entry in committed["releases"] if is_release(entry["minecraft_version"])]
+    if not named:
+        raise WorkflowError("the committed dataset names no release to compare against")
+    newest = max(dataset.version_key(version) for version in named)
+    floor = dataset.version_key(MINIMUM_SUPPORTED_VERSION)
+    found = {
+        entry["id"]
+        for entry in manifest["versions"]
+        if entry["type"] == "release"
+        and is_release(entry["id"])
+        and dataset.version_key(entry["id"]) > newest
+        and dataset.version_key(entry["id"]) >= floor
+    }
+    return sorted(found, key=dataset.version_key)
 
 
 def select_release(document: dict[str, Any], wanted: str | None) -> dict[str, Any]:
@@ -400,6 +428,11 @@ def main() -> int:
         type=Path,
         help="fold an existing analyzer output directory in instead of running the analyzer",
     )
+    selection.add_argument(
+        "--list-pending",
+        action="store_true",
+        help="print the Mojang releases newer than the newest one the dataset names",
+    )
     parser.add_argument("--offline", action="store_true", help="never touch the network")
     parser.add_argument("--cache", type=Path, default=DEFAULT_CACHE, help="untracked development cache")
     parser.add_argument(
@@ -411,6 +444,8 @@ def main() -> int:
     parser.add_argument("--refresh-manifest", action="store_true", help="re-read the version manifest")
     args = parser.parse_args()
 
+    if args.list_pending and args.check:
+        parser.error("--list-pending only reads the manifest; there is nothing to check")
     if args.refresh_manifest and (args.check or args.offline):
         parser.error("--refresh-manifest needs the network, which --check and --offline never use")
     if args.refresh_manifest and args.from_analysis:
@@ -424,6 +459,15 @@ def main() -> int:
     try:
         previous = read_bundled()
         preference_catalog = None if args.check else read_bundled_preferences()
+        if args.list_pending:
+            if previous is None:
+                raise WorkflowError("there is no committed dataset to compare against")
+            document = official_sources.load_manifest(
+                cache / official_sources.MANIFEST_NAME, online=online, refresh=online
+            )
+            for version in pending_releases(document, previous):
+                print(version)
+            return 0
         if args.from_analysis:
             analysis = args.from_analysis.resolve()
             records = normalized_records(analysis, None)

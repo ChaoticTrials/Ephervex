@@ -1128,6 +1128,11 @@ over a file already in a current format, and those reject the key names
 Ephervex writes. The new release's own data version comes from its client JAR
 and is not available at creation. An existing file keeps its own marker.
 
+A scheduled workflow keeps the dataset current: it analyzes every Mojang release
+newer than the dataset's newest entry through the same hash-verified path as a
+manual update and opens a pull request when the dataset changes. Merging it
+publishes the feed.
+
 The window size is also written where the loader reads it. Forge from 1.20.1
 and every NeoForge release, including the 26.x line through 26.4, open their own loading window before Minecraft, at
 the `earlyWindowWidth` and `earlyWindowHeight` named in `config/fml.toml`, and

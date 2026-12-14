@@ -74,6 +74,10 @@ JARs, committed as data, and distributed separately from the application**.
    version 0 over a file already in a current format, and those reject the key
    names Ephervex writes. The new release's own number is not available when an
    instance is created. The borrowing ends when the dataset names the release.
+   A scheduled workflow regenerates the dataset for every Mojang release newer
+   than the dataset's newest entry, through the same hash-verified path as a
+   manual update, and proposes the result as a pull request; nothing is
+   published without review.
 
    The setting registry is cumulative because historical families retain stable
    references. A separate current canonical id list comes from the newest

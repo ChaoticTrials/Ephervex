@@ -134,6 +134,48 @@ class CommandLine(unittest.TestCase):
         self.assertEqual(self.run_main("--latest", "--version", "26.2")[0], 2)
         self.assertEqual(self.run_main("--latest", "--from-analysis", str(self.root))[0], 2)
 
+    def publish_manifest(self, *entries: dict) -> None:
+        self.mojang.publish(official_sources.MANIFEST_URL, encode(manifest_document(*entries)))
+
+    def test_pending_releases_are_every_release_newer_than_the_datasets_newest_oldest_first(self):
+        self.commit_dataset("26.2")
+        self.publish_manifest(
+            manifest_entry("26.4"),
+            manifest_entry("26.3"),
+            manifest_entry("26.4-rc1", "snapshot"),
+            manifest_entry("26.3-pre1", "snapshot"),
+            manifest_entry("26.2"),
+            manifest_entry("26.1"),
+            manifest_entry("1.12.1"),
+        )
+        status, error = self.run_main("--list-pending")
+        self.assertEqual((status, error), (0, ""))
+        self.assertEqual(self.printed(), ["26.3", "26.4"])
+
+    def test_a_gap_inside_the_dataset_is_not_pending(self):
+        self.commit_dataset("26.2")
+        self.publish_manifest(manifest_entry("26.2"), manifest_entry("26.1"), manifest_entry("1.21.11"))
+        self.assertEqual(self.run_main("--list-pending")[0], 0)
+        self.assertEqual(self.printed(), [])
+
+    def test_nothing_is_pending_once_the_dataset_names_the_newest_release(self):
+        self.commit_dataset("26.2")
+        self.publish_manifest(manifest_entry("26.2"), manifest_entry("26.1"))
+        self.assertEqual(self.run_main("--list-pending")[0], 0)
+        self.assertEqual(self.printed(), [])
+
+    def test_listing_pending_releases_writes_nothing_and_needs_a_committed_dataset(self):
+        self.publish_manifest(manifest_entry("26.2"))
+        status, error = self.run_main("--list-pending")
+        self.assertEqual(status, 1)
+        self.assertIn("no committed dataset", error)
+        self.commit_dataset("26.1")
+        before = self.snapshot()
+        self.assertEqual(self.run_main("--list-pending")[0], 0)
+        after = self.snapshot()
+        self.assertEqual({k: v for k, v in after.items() if "cache" not in k}, {k: v for k, v in before.items() if "cache" not in k})
+        self.assertEqual(self.run_main("--list-pending", "--check")[0], 2)
+
     def test_contradictory_network_flags_are_rejected(self):
         self.assertEqual(self.run_main("--latest", "--offline")[0], 2)
         self.assertEqual(self.run_main("--check", "--latest", "--refresh-manifest")[0], 2)
