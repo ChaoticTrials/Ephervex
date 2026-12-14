@@ -158,30 +158,31 @@ fn a_release_older_than_every_dataset_entry_is_unknown_for_every_preference() {
 
 // ------------------------------------------------- a release the data lacks
 
-/// The newest release the bundled dataset names, and a dataset that stops one
-/// release earlier, adopted the way a newer feed is.
-fn dataset_ending_before_newest() -> (OptionsCompatibility, &'static str, &'static str) {
-    const NEWEST: &str = "26.3";
-    const PREVIOUS: &str = "26.2";
+/// The bundled dataset's two newest releases (the dataset lists releases oldest
+/// first), and a dataset that stops at the older of them, adopted the way a
+/// newer feed is. Returns the compatibility, the dropped release and the one it
+/// borrows from.
+fn dataset_ending_before_newest() -> (OptionsCompatibility, String, String) {
     let mut document: serde_json::Value =
         serde_json::from_str(include_str!("../data/minecraft-options.json")).expect("json");
     let releases = document["releases"].as_array_mut().expect("releases");
-    let before = releases.len();
-    releases.retain(|release| release["minecraft_version"] != NEWEST);
-    assert_eq!(
-        releases.len() + 1,
-        before,
-        "the bundled dataset names {NEWEST}"
-    );
-    document["canonical_minecraft_version"] = PREVIOUS.into();
+    let name = |release: &serde_json::Value| {
+        release["minecraft_version"]
+            .as_str()
+            .expect("a release name")
+            .to_owned()
+    };
+    let newest = name(&releases.pop().expect("a newest release"));
+    let previous = name(releases.last().expect("a previous release"));
+    document["canonical_minecraft_version"] = previous.clone().into();
     let revision = document["revision"].as_u64().expect("revision") + 1;
     document["revision"] = revision.into();
     let dataset = ephervex_options::OptionsDataset::parse(&document.to_string())
         .expect("a dataset one release shorter is still valid");
     (
         OptionsCompatibility::resolve(Some(dataset)),
-        NEWEST,
-        PREVIOUS,
+        newest,
+        previous,
     )
 }
 
@@ -203,6 +204,7 @@ fn everything_writable() -> ConfiguredPreferences {
 #[test]
 fn a_release_the_dataset_does_not_name_gets_what_the_previous_release_supports() {
     let (compatibility, unnamed, previous) = dataset_ending_before_newest();
+    let (unnamed, previous) = (unnamed.as_str(), previous.as_str());
     let preferences = everything_writable();
     let plan_for = |version: &str| {
         plan_managed_preferences(
@@ -252,6 +254,7 @@ fn a_borrowed_release_is_stamped_with_the_data_version_of_the_format_it_is_writt
     // no marker the game runs every fixer since version 0, and the key-binding
     // fixers reject the key names Ephervex writes and drop the whole file.
     let (compatibility, unnamed, previous) = dataset_ending_before_newest();
+    let (unnamed, previous) = (unnamed.as_str(), previous.as_str());
     let preferences = managed(&[
         ("gui_scale", MinecraftPreferenceValue::Integer(3)),
         (
@@ -292,6 +295,7 @@ fn a_borrowed_release_is_stamped_with_the_data_version_of_the_format_it_is_writt
 #[test]
 fn a_value_outside_the_borrowed_releases_domain_is_skipped_and_not_clamped() {
     let (compatibility, unnamed, previous) = dataset_ending_before_newest();
+    let (unnamed, previous) = (unnamed.as_str(), previous.as_str());
     let too_wide = managed(&[(
         "fov",
         MinecraftPreferenceValue::decimal(150.0).expect("a number"),
@@ -322,10 +326,9 @@ fn a_setting_the_borrowed_release_lacks_stays_unsupported() {
     let mut document: serde_json::Value =
         serde_json::from_str(include_str!("../data/minecraft-options.json")).expect("json");
     let releases = document["releases"].as_array_mut().expect("releases");
-    releases.retain(|release| {
-        let version = release["minecraft_version"].as_str().unwrap_or_default();
-        version == "1.12.2" || version == "26.3"
-    });
+    let newest = releases.pop().expect("a newest release");
+    releases.retain(|release| release["minecraft_version"] == "1.12.2");
+    releases.push(newest);
     document["revision"] = (document["revision"].as_u64().expect("revision") + 1).into();
     let dataset = ephervex_options::OptionsDataset::parse(&document.to_string()).expect("valid");
     let compatibility = OptionsCompatibility::resolve(Some(dataset));
@@ -349,11 +352,14 @@ fn a_setting_the_borrowed_release_lacks_stays_unsupported() {
 
 #[test]
 fn the_borrowing_ends_once_the_dataset_names_the_release() {
-    let (compatibility, unnamed, _) = dataset_ending_before_newest();
-    assert_eq!(compatibility.borrowed_from(unnamed), Some("26.2"));
+    let (compatibility, unnamed, previous) = dataset_ending_before_newest();
+    assert_eq!(
+        compatibility.borrowed_from(&unnamed),
+        Some(previous.as_str())
+    );
     let bundled = OptionsCompatibility::bundled();
-    assert_eq!(bundled.borrowed_from(unnamed), None);
-    assert!(bundled.data_version(unnamed).is_some());
+    assert_eq!(bundled.borrowed_from(&unnamed), None);
+    assert!(bundled.data_version(&unnamed).is_some());
 }
 
 // ------------------------------------------------------------ representability

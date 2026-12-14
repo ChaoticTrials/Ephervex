@@ -1,5 +1,5 @@
 {
-  "canonical_minecraft_version": "26.3",
+  "canonical_minecraft_version": "26.4",
   "current_canonical_setting_ids": [
     "advancedItemTooltips",
     "autoJump",
@@ -321,6 +321,11 @@
     {
       "data_version": 5023,
       "minecraft_version": "26.3",
+      "schema": "2713d375934bca27"
+    },
+    {
+      "data_version": 5136,
+      "minecraft_version": "26.4",
       "schema": "2713d375934bca27"
     }
   ],
@@ -934,7 +939,7 @@
       "key": "fov"
     }
   ],
-  "revision": 3,
+  "revision": 4,
   "schemas": [
     {
       "id": "152ebc247168e724",
