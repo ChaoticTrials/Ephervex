@@ -347,7 +347,7 @@ impl App {
     /// and the game then takes it over, so the size preference would otherwise
     /// have no effect on the loaders that have one. Only runs when the size
     /// reached `options.txt`, so the two files never disagree about whether the
-    /// release was proven to support it. A failure is logged and never blocks
+    /// release supports it. A failure is logged and never blocks
     /// the instance.
     fn apply_early_window_size(
         record: &ClientRecord,
@@ -1233,6 +1233,12 @@ mod tests {
             ("1.20.1", LoaderKind::NeoForge, "47.1.106"),
             ("1.21.1", LoaderKind::NeoForge, "21.1.172"),
             ("26.1.2", LoaderKind::NeoForge, "26.1.2.1"),
+            ("26.1.2", LoaderKind::Forge, "64.1.7"),
+            ("26.4", LoaderKind::NeoForge, "26.4.0.32-beta"),
+            ("26.4", LoaderKind::Forge, "67.0.5"),
+            // Past the compatibility data, the size still reaches both files
+            // together: it is written to the loader only when options.txt took it.
+            ("99.1", LoaderKind::NeoForge, "99.1.0.1"),
         ] {
             let record = create_on_loader(&app, version, kind, build);
             assert!(

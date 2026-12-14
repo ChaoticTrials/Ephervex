@@ -27436,6 +27436,7 @@ mod tests {
             let preview = ephervex_core::MinecraftPreferencePreview {
                 minecraft_version: release.clone(),
                 source: ephervex_core::CompatibilitySource::Bundled,
+                borrowed_from: None,
                 support: std::collections::BTreeMap::new(),
                 unrepresentable: std::collections::BTreeMap::new(),
             };

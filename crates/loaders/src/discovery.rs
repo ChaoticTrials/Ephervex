@@ -549,7 +549,9 @@ mod tests {
 
     #[test]
     fn an_early_loading_window_exists_for_forge_from_1_20_1_and_for_every_neoforge() {
-        for version in ["1.20.1", "1.20.4", "1.21.1", "26.1.2"] {
+        for version in [
+            "1.20.1", "1.20.4", "1.21.1", "26.1.2", "26.2", "26.3", "26.4",
+        ] {
             assert!(
                 has_early_loading_window(LoaderKind::Forge, version),
                 "Forge {version}"
@@ -561,7 +563,7 @@ mod tests {
                 "Forge {version}"
             );
         }
-        for version in ["1.20.1", "1.21.1", "26.1.2"] {
+        for version in ["1.20.1", "1.21.1", "26.1.2", "26.2", "26.3", "26.4"] {
             assert!(
                 has_early_loading_window(LoaderKind::NeoForge, version),
                 "NeoForge {version}"

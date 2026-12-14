@@ -620,6 +620,7 @@ mod tests {
             "preferences-applied",
             "preferences-unsupported-for-version",
             "preferences-unverified-for-version",
+            "preferences-borrowed-for-version",
             "preferences-value-not-applied",
             "preferences-language-unverified",
             "preferences-language-absent",

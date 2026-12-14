@@ -474,8 +474,10 @@ preferences-applied = Applied { $count ->
        *[other] { $count } global preferences
     } to the new instance.
 preferences-unsupported-for-version = Minecraft { $version } has no setting for { $preference }, so it was not applied.
-# "Unknown" is not "unsupported": nobody has established what this release does
-# with the setting, which is what happens the day a Minecraft release appears.
+# $version is the new release and $from the earlier release whose data was used.
+preferences-borrowed-for-version = Ephervex has no data for Minecraft { $version } yet, so the preferences were written the way Minecraft { $from } stores them.
+# "Unknown" is not "unsupported": nothing established how this release stores
+# the setting.
 preferences-unverified-for-version = How Minecraft { $version } stores { $preference } has not been verified, so it was not applied.
 preferences-value-not-applied = Minecraft { $version } cannot store the configured { $preference }, so it was not applied.
 preferences-language-unverified = The languages Minecraft { $version } offers could not be checked, so { $preference } was not applied.
@@ -3274,10 +3276,15 @@ gui-minecraft-value-on = On
 gui-minecraft-nothing-to-forget = Nothing is overridden for this setting.
 gui-minecraft-value-off = Off
 gui-minecraft-compat-supported = Supported
+# $from is the earlier Minecraft release whose data is used.
+gui-minecraft-compat-assumed = Assumed from { $from }
 gui-minecraft-compat-unavailable = Unavailable
 gui-minecraft-compat-unverified = Unverified
 gui-minecraft-compat-unrepresentable = Not representable
 gui-minecraft-compat-unavailable-detail = Minecraft { $value } does not have this setting.
+gui-minecraft-compat-assumed-detail = Ephervex has no data for Minecraft { $value } yet, so this setting is written the way Minecraft { $from } stores it.
+# $from is the earlier Minecraft release whose data answered.
+gui-minecraft-compat-borrowed-answer = That answer comes from Minecraft { $from }, the nearest earlier release Ephervex has data for.
 gui-minecraft-compat-unverified-detail = Nothing is established about how Minecraft { $value } stores this setting, so Ephervex will not write it.
 gui-minecraft-compat-unrepresentable-detail = Minecraft { $value } cannot express the chosen value, so Ephervex will not write it there.
 gui-minecraft-value-unreadable = That is not a value this setting can take.

@@ -17,11 +17,15 @@
 //!
 //! Every managed preference goes through
 //! [`OptionsCompatibility::support`](crate::OptionsCompatibility::support) for
-//! the exact target release. An unmapped release, an unproven representation,
-//! or a value the release's own domain does not accept all end the same way:
-//! the preference is skipped, the reason is reported, and the file keeps
-//! whatever it already had. Creating the instance is never blocked by any of
-//! them.
+//! the target release. A release older than everything the dataset names, an
+//! unproven representation, or a value the release's own domain does not accept
+//! all end the same way: the preference is skipped, the reason is reported, and
+//! the file keeps whatever it already had. Creating the instance is never
+//! blocked by any of them.
+//!
+//! A release newer than the dataset is written with the nearest earlier
+//! release's representations, and every report says which release they were
+//! borrowed from.
 
 use ephervex_storage::atomic::{AtomicWriteOptions, write_bytes_atomic};
 use std::path::{Path, PathBuf};
@@ -202,9 +206,12 @@ impl PlannedPreference {
 pub struct PreferencePlan {
     /// The release this plan was resolved for.
     pub minecraft_version: String,
-    /// The schema family this release resolved to, or `None` when the release
-    /// is not in the compatibility dataset at all.
+    /// The schema family this release resolved to, or `None` when the dataset
+    /// has nothing for it at all.
     pub schema: Option<String>,
+    /// The earlier release whose data was used because the dataset does not
+    /// name this one, or `None` when it does.
+    pub borrowed_from: Option<String>,
     /// Whether the knowledge used was the bundled baseline or the remote feed.
     pub source: CompatibilitySource,
     /// The data version this release stamps into its own options file, when
@@ -286,9 +293,12 @@ pub struct PreferenceApplication {
     pub path: PathBuf,
     /// The release the file was written for.
     pub minecraft_version: String,
-    /// The schema family this release resolved to, or `None` when the release
-    /// is not in the compatibility dataset at all.
+    /// The schema family this release resolved to, or `None` when the dataset
+    /// has nothing for it at all.
     pub schema: Option<String>,
+    /// The earlier release whose data was used because the dataset does not
+    /// name this one, or `None` when it does.
+    pub borrowed_from: Option<String>,
     /// Whether the knowledge used was the bundled baseline or the remote feed.
     pub source: CompatibilitySource,
     /// Whether this call created `options.txt` because the instance had none.
@@ -324,9 +334,10 @@ impl PreferenceApplication {
 /// Resolves every configured preference against one exact Minecraft release,
 /// without reading or writing any instance.
 ///
-/// Nothing here guesses. A release the dataset does not name resolves to
-/// [`PreferenceDisposition::Unknown`] for everything, a value outside a
-/// release's proven domain resolves to
+/// A release the dataset does not name resolves through the nearest earlier
+/// release it does name, and the plan says so. A release older than every
+/// entry resolves to [`PreferenceDisposition::Unknown`] for everything, a value
+/// outside a release's proven domain resolves to
 /// [`PreferenceDisposition::NotRepresentable`] rather than being moved to the
 /// nearest value the release would accept, and a compound preference resolves
 /// as one unit.
@@ -366,6 +377,9 @@ pub fn plan_managed_preferences(
         minecraft_version: minecraft_version.to_owned(),
         schema: compatibility
             .schema_id(minecraft_version)
+            .map(str::to_owned),
+        borrowed_from: compatibility
+            .borrowed_from(minecraft_version)
             .map(str::to_owned),
         source: compatibility.source(),
         data_version: compatibility.data_version(minecraft_version),
@@ -484,6 +498,7 @@ pub fn apply_plan(
         path: path.clone(),
         minecraft_version: plan.minecraft_version.clone(),
         schema: plan.schema.clone(),
+        borrowed_from: plan.borrowed_from.clone(),
         source: plan.source,
         created_file: false,
         applied: Vec::new(),
@@ -494,6 +509,14 @@ pub fn apply_plan(
         raw_lines_applied: 0,
         raw_lines_rejected: plan.raw_rejected.clone(),
     };
+
+    if let Some(borrowed_from) = &plan.borrowed_from {
+        tracing::info!(
+            version = plan.minecraft_version,
+            borrowed_from = borrowed_from.as_str(),
+            "the options data does not name this Minecraft release yet; using the data of the nearest earlier release it names"
+        );
+    }
 
     for entry in &plan.entries {
         match &entry.disposition {
@@ -555,7 +578,9 @@ pub fn apply_plan(
     // file still needs, and a file without one is treated as predating every
     // one of them, which is how a perfectly good setting arrives in the game
     // discarded. An existing file keeps its own marker: it belongs to whoever
-    // wrote it, and another release's value is worse than none.
+    // wrote it, and another release's value is worse than none. A release
+    // that borrows an earlier release's data is stamped with that release's
+    // value, because that is the format the file is written in.
     if report.created_file
         && let Some(data_version) = plan.data_version
     {
@@ -571,6 +596,7 @@ pub fn apply_plan(
         path = %path.display(),
         version = plan.minecraft_version,
         schema = report.schema.as_deref().unwrap_or("unmapped"),
+        borrowed_from = report.borrowed_from.as_deref().unwrap_or("none"),
         source = report.source.as_str(),
         created = report.created_file,
         applied = report.applied.len(),
@@ -603,6 +629,9 @@ pub fn apply_to_game_directory(
                 minecraft_version: minecraft_version.to_owned(),
                 schema: compatibility
                     .schema_id(minecraft_version)
+                    .map(str::to_owned),
+                borrowed_from: compatibility
+                    .borrowed_from(minecraft_version)
                     .map(str::to_owned),
                 source: compatibility.source(),
                 created_file: false,
@@ -866,14 +895,13 @@ mod tests {
     }
 
     #[test]
-    fn a_release_with_no_compatibility_entry_is_reported_unknown_and_written_to_not_at_all() {
-        // The day after a Minecraft release: the instance is usable, and no
-        // preference is written on a guess that it matches the previous one.
+    fn a_release_older_than_every_dataset_entry_is_reported_unknown_and_not_written() {
         let base = tempfile::tempdir().expect("temp dir");
         let game = base.path().to_path_buf();
 
-        let report = apply(&game, "26.99", &gui_scale_only());
+        let report = apply(&game, "1.11.2", &gui_scale_only());
         assert_eq!(report.schema, None);
+        assert_eq!(report.borrowed_from, None);
         assert_eq!(report.unknown, vec![PreferenceKey::GuiScale.id()]);
         assert!(report.applied.is_empty());
         assert!(!game.join(OPTIONS_FILE_NAME).exists());

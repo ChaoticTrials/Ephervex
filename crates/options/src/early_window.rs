@@ -200,6 +200,23 @@ mod tests {
     }
 
     #[test]
+    fn the_keys_of_a_26_x_loader_configuration_are_the_same_top_level_integers() {
+        // Forge and NeoForge for Minecraft 26.1 to 26.4 read `earlyWindowWidth`
+        // and `earlyWindowHeight` from `config/fml.toml`, like every earlier
+        // release with an early window.
+        let game = tempfile::tempdir().unwrap();
+        write_config(
+            game.path(),
+            "#Early window provider\nearlyWindowProvider = \"fmlearlywindow\"\n#Early window width\nearlyWindowWidth = 854\n#Early window height\nearlyWindowHeight = 480\n#Early window starts maximized\nearlyWindowMaximized = false\n",
+        );
+        apply_early_window_size(game.path(), SIZE).unwrap();
+        assert_eq!(
+            read_config(game.path()),
+            "#Early window provider\nearlyWindowProvider = \"fmlearlywindow\"\n#Early window width\nearlyWindowWidth = 1920\n#Early window height\nearlyWindowHeight = 1080\n#Early window starts maximized\nearlyWindowMaximized = false\n"
+        );
+    }
+
+    #[test]
     fn a_missing_key_is_added_beside_the_keys_a_file_already_has() {
         let game = tempfile::tempdir().unwrap();
         write_config(

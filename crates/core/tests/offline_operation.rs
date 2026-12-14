@@ -95,16 +95,16 @@ async fn preference_compatibility_answers_from_the_bundled_baseline() {
         );
     }
 
-    // A release the dataset does not name stays fully usable and simply
-    // receives no managed writes, rather than failing or being guessed at.
+    // A release older than everything the dataset names stays fully usable and
+    // simply receives no managed writes, rather than failing or being guessed at.
     let unknown = app
-        .minecraft_preference_compatibility("1.99.99")
+        .minecraft_preference_compatibility("1.11.2")
         .expect("an unnamed release is not an error");
     assert!(
         unknown
             .values()
             .all(|support| *support == ephervex_options::ReleaseSupport::Unknown),
-        "an unnamed release must not claim support for anything"
+        "a release with nothing earlier to borrow from must not claim support for anything"
     );
 }
 

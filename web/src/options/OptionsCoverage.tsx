@@ -18,10 +18,11 @@ export default function OptionsCoverage({ coverage }: { coverage: Coverage }): R
       <main className={styles.page}>
         <Heading as="h1">Minecraft options coverage</Heading>
         <p>
-          Ephervex writes a managed preference into a new instance's <code>options.txt</code> only
-          for a Minecraft release listed here, using that release's own key and value format. A
-          release that is not listed stays fully usable, but Ephervex writes no managed
-          preferences into it. The data was extracted from the official client JARs and is
+          Ephervex writes a managed preference into a new instance's <code>options.txt</code> using
+          the key and value format of a Minecraft release listed here. A release newer than the
+          newest listed one uses the nearest earlier listed release and says so; a release older
+          than every listed one stays fully usable, but Ephervex writes no managed preferences
+          into it. The data was extracted from the official client JARs and is
           published as <a href={feedUrl}>one JSON file</a> that the application reads and checks
           before using.
         </p>

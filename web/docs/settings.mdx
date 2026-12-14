@@ -73,10 +73,13 @@ to forget every host. The other General controls are managed in the desktop app.
 **Minecraft** manages game preferences applied to new client instances and
 imports. Existing instances keep their own settings. Preferences can include
 gameplay, video, sound, controls, language, and accessibility options.
-Ephervex writes a preference only when it knows how that exact Minecraft
-release stores the selected value. The
-[Minecraft options coverage](/minecraft-options/) page lists the releases and
-settings it knows. A window size also reaches the early loading window of
+Ephervex writes a preference only when it knows how Minecraft stores the
+selected value. The [Minecraft options coverage](/minecraft-options/) page lists
+the releases and settings it knows. A release newer than that list uses the
+nearest earlier release on it, and says so: the preview marks those settings
+**Assumed from** that release, and creating an instance prints a note naming
+both releases. A release older than the whole list gets no managed preferences.
+A window size also reaches the early loading window of
 Forge 1.20.1 and later and of NeoForge, so the game opens at that size there too.
 
 <Tabs groupId="interface" queryString="interface">

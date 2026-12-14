@@ -12,8 +12,17 @@
 //! Only the first answer may change an `options.txt`. The other two both mean
 //! "leave it alone", and they are kept apart because they are different facts:
 //! unsupported is a proven absence, unknown is an unanswered question. A
-//! release Mojang published this morning is unknown until somebody analyzes it,
-//! and calling that unsupported would be a claim nobody made.
+//! release older than everything the dataset names is unknown, and calling that
+//! unsupported would be a claim nobody made.
+//!
+//! # A release nobody has analyzed yet
+//!
+//! A release the dataset does not name resolves through the nearest earlier
+//! release it does name, because consecutive releases almost always store
+//! options identically and a mismatch costs a line the game ignores or resets.
+//! The answers are that release's, and [`OptionsCompatibility::borrowed_from`]
+//! says so for every report. The file is written in the borrowed release's
+//! format and marked with its data version, so the game upgrades it from there.
 //!
 //! # What remote data may and may not do
 //!
@@ -123,8 +132,8 @@ pub enum PreferenceSupport<'a> {
 ///
 /// The same three answers as [`PreferenceSupport`], for a report or a settings
 /// screen that outlives the compatibility document's borrow. Unknown stays a
-/// separate answer here too: collapsing it into unsupported would turn "nobody
-/// has analyzed this release yet" into "this release does not have the
+/// separate answer here too: collapsing it into unsupported would turn "nothing
+/// is established for this release" into "this release does not have the
 /// setting".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseSupport {
@@ -280,18 +289,37 @@ impl OptionsCompatibility {
     }
 
     /// The family id a release resolves to, for reports and logs.
+    ///
+    /// The family of the earlier release when the dataset does not name this
+    /// one; [`Self::borrowed_from`] says which.
     #[must_use]
     pub fn schema_id(&self, minecraft_version: &str) -> Option<&str> {
         self.dataset
-            .schema_for(minecraft_version)
-            .map(|schema| schema.id.as_str())
+            .resolve_release(minecraft_version)
+            .map(|resolved| resolved.schema.id.as_str())
     }
 
-    /// The data version this release stamps into its own options file, when
+    /// The earlier release whose data stands in for this one, or `None` when
+    /// the dataset names the release itself or has nothing earlier.
+    #[must_use]
+    pub fn borrowed_from(&self, minecraft_version: &str) -> Option<&str> {
+        self.dataset
+            .resolve_release(minecraft_version)?
+            .borrowed_from
+    }
+
+    /// The data version to stamp into a file written for this release, when
     /// the compatibility data knows it.
+    ///
+    /// A borrowed release gets the borrowed release's: the file is in that
+    /// release's format, and the game runs only the fixers after that version.
+    /// Without a marker the game runs every fixer since version 0, which
+    /// rewrites or rejects values already in a current format.
     #[must_use]
     pub fn data_version(&self, minecraft_version: &str) -> Option<i64> {
-        self.dataset.data_version_for(minecraft_version)
+        self.dataset
+            .resolve_release(minecraft_version)?
+            .data_version
     }
 
     /// The startup preset this release applies, resolved for writing.
@@ -300,7 +328,7 @@ impl OptionsCompatibility {
     /// prove a neutral value this build can write for it.
     #[must_use]
     pub fn preset_guard(&self, minecraft_version: &str) -> Option<PresetGuard> {
-        let schema = self.dataset.schema_for(minecraft_version)?;
+        let schema = self.dataset.resolve_release(minecraft_version)?.schema;
         let preset = schema.startup_preset.as_ref()?;
         let holder = self.dataset.representation(schema, &preset.setting)?;
         let neutral_value = holder
@@ -353,10 +381,10 @@ impl OptionsCompatibility {
 
     /// Resolves one preference's canonical settings against one exact release.
     ///
-    /// Exact matching only, and a compound is authoritative only when *every*
-    /// component is: half a window size is not a window size, and a release
-    /// nobody has analyzed is unknown rather than assumed to match the one
-    /// before it.
+    /// A compound is authoritative only when *every* component is: half a
+    /// window size is not a window size. A release the dataset does not name
+    /// resolves through the nearest earlier one it does, and a release older
+    /// than every entry is unknown.
     fn resolve_components<'a, I>(
         &self,
         minecraft_version: &str,
@@ -365,12 +393,10 @@ impl OptionsCompatibility {
     where
         I: IntoIterator<Item = (PreferenceComponent, &'a str)>,
     {
-        let Some(schema) = self.dataset.schema_for(minecraft_version) else {
-            // An unmapped release is the case a launcher meets the day after a
-            // Minecraft release. It stays usable; it just gets no managed
-            // preferences it cannot vouch for.
+        let Some(resolved) = self.dataset.resolve_release(minecraft_version) else {
             return PreferenceSupport::Unknown;
         };
+        let schema = resolved.schema;
 
         let mut fields = Vec::new();
         let mut expected = 0_usize;
@@ -460,6 +486,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use super::*;
     use crate::codec::SettingValue;
+    use ephervex_minecraft::MinecraftVersionId;
 
     fn compatibility() -> OptionsCompatibility {
         OptionsCompatibility::bundled()
@@ -599,19 +626,56 @@ mod tests {
     }
 
     #[test]
-    fn a_release_the_dataset_has_never_seen_reports_unknown_for_everything() {
-        // The day-after-a-Minecraft-release case. Unknown, never assumed to
-        // match the previous release, and never written.
+    fn a_release_older_than_every_dataset_entry_reports_unknown_for_everything() {
         let dataset = compatibility();
         for key in PreferenceKey::ALL {
             assert_eq!(
-                dataset.support(*key, "26.99"),
+                dataset.support(*key, "1.11.2"),
                 PreferenceSupport::Unknown,
                 "{key}"
             );
         }
-        assert!(dataset.expressible_keys("26.99").is_empty());
-        assert!(dataset.schema_id("26.99").is_none());
+        assert!(dataset.expressible_keys("1.11.2").is_empty());
+        assert!(dataset.schema_id("1.11.2").is_none());
+        assert!(dataset.borrowed_from("1.11.2").is_none());
+    }
+
+    #[test]
+    fn an_identifier_that_is_not_a_release_borrows_nothing() {
+        let dataset = compatibility();
+        for version in ["26.99-pre1", "1.21.5-rc1", "24w14a", "", "latest"] {
+            assert!(dataset.schema_id(version).is_none(), "{version}");
+            assert!(dataset.borrowed_from(version).is_none(), "{version}");
+        }
+    }
+
+    #[test]
+    fn a_release_newer_than_the_dataset_borrows_the_newest_release_it_names() {
+        let dataset = compatibility();
+        let newest = dataset
+            .dataset()
+            .mapped_releases()
+            .map(MinecraftVersionId::parse)
+            .max()
+            .expect("the dataset names releases");
+        let beyond = "99.1";
+        assert_eq!(dataset.borrowed_from(beyond), Some(newest.as_str()));
+        assert_eq!(
+            dataset.schema_id(beyond),
+            dataset.schema_id(newest.as_str()),
+            "the borrowed family is the named release's own"
+        );
+        assert_eq!(
+            dataset.support(PreferenceKey::Fov, beyond),
+            dataset.support(PreferenceKey::Fov, newest.as_str()),
+            "every answer is the borrowed release's"
+        );
+        assert_eq!(
+            dataset.data_version(beyond),
+            dataset.data_version(newest.as_str()),
+            "the file is in the borrowed release's format"
+        );
+        assert!(dataset.borrowed_from(newest.as_str()).is_none());
     }
 
     #[test]

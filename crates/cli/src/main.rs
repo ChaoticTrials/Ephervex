@@ -9797,6 +9797,9 @@ fn print_imported(app: &App, imported: &ImportedPack, json: bool) -> anyhow::Res
         );
     }
     if let Some(applied) = &imported.preferences {
+        if let Some(note) = borrowed_data_note(applied, &imported.record.minecraft_version) {
+            eprintln!("{note}");
+        }
         print_rejected_raw_lines(applied);
     }
     print_missing_logged_files(&imported.analysis);
@@ -10084,6 +10087,9 @@ fn print_created_instance(app: &App, created: &CreatedClient, json: bool) -> any
     // "nobody has established what this release does" are different answers
     // and get different sentences.
     let version = created.record.minecraft_version.as_str();
+    if let Some(note) = borrowed_data_note(applied, version) {
+        eprintln!("{note}");
+    }
     for id in &applied.unsupported {
         print_preference_note("preferences-unsupported-for-version", id, version);
     }
@@ -10100,6 +10106,23 @@ fn print_created_instance(app: &App, created: &CreatedClient, json: bool) -> any
     }
     print_rejected_raw_lines(applied);
     Ok(())
+}
+
+/// Says that what was written followed an earlier release's data, because the
+/// compatibility data does not name this release yet. Silent when nothing was
+/// written.
+fn borrowed_data_note(applied: &PreferenceApplication, version: &str) -> Option<String> {
+    if !applied.changed_anything() {
+        return None;
+    }
+    let from = applied.borrowed_from.as_deref()?;
+    Some(ephervex_i18n::lookup_args(
+        "preferences-borrowed-for-version",
+        [
+            ("version", MessageArg::from(version)),
+            ("from", MessageArg::from(from)),
+        ],
+    ))
 }
 
 /// Prints one line per raw `options.txt` line that was not written, so a
@@ -10134,6 +10157,7 @@ fn preferences_applied_json(applied: Option<&PreferenceApplication>) -> serde_js
     applied.map_or(serde_json::Value::Null, |applied| {
         serde_json::json!({
             "schema": applied.schema,
+            "borrowed_from": applied.borrowed_from,
             "source": applied.source.as_str(),
             "created_file": applied.created_file,
             "applied": preference_names(&applied.applied),
@@ -11832,6 +11856,50 @@ fn localized_failure(error: &CoreError) -> (String, Option<String>) {
 #[allow(clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    fn application_borrowing(from: Option<&str>) -> PreferenceApplication {
+        PreferenceApplication {
+            path: PathBuf::from("options.txt"),
+            minecraft_version: "26.4".to_owned(),
+            schema: Some("schema".to_owned()),
+            borrowed_from: from.map(str::to_owned),
+            source: ephervex_core::CompatibilitySource::Bundled,
+            created_file: true,
+            applied: Vec::new(),
+            unsupported: Vec::new(),
+            unknown: Vec::new(),
+            unrecognized: Vec::new(),
+            skipped: Vec::new(),
+            raw_lines_applied: 0,
+            raw_lines_rejected: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn preferences_written_from_an_earlier_releases_data_name_both_releases() {
+        let mut borrowing = application_borrowing(Some("26.3"));
+        borrowing.applied = vec![PreferenceId::parse("gui_scale").expect("an id")];
+        let note = borrowed_data_note(&borrowing, "26.4").expect("a note");
+        assert!(note.contains("26.4") && note.contains("26.3"), "{note}");
+        assert_eq!(
+            preferences_applied_json(Some(&borrowing))["borrowed_from"],
+            "26.3"
+        );
+
+        let untouched = application_borrowing(Some("26.3"));
+        assert!(
+            borrowed_data_note(&untouched, "26.4").is_none(),
+            "nothing was written, so there is nothing to say"
+        );
+
+        let mut named = application_borrowing(None);
+        named.applied = borrowing.applied.clone();
+        assert!(borrowed_data_note(&named, "26.3").is_none());
+        assert_eq!(
+            preferences_applied_json(Some(&named))["borrowed_from"],
+            serde_json::Value::Null
+        );
+    }
 
     #[test]
     fn a_runtime_listed_without_its_pins_reports_them_as_unknown_not_as_none() {

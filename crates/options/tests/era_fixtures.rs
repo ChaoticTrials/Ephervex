@@ -467,12 +467,12 @@ fn an_unmanaged_preference_leaves_the_instances_own_value_in_place() {
 }
 
 #[test]
-fn a_fixture_applied_against_an_unmapped_release_is_returned_untouched() {
-    // The day after a Minecraft release. Nothing is written, nothing is
-    // guessed, and the user's file is exactly as it was.
+fn a_fixture_applied_against_a_release_below_every_dataset_entry_is_returned_untouched() {
+    // Nothing earlier to borrow from: nothing is written, and the user's file
+    // is exactly as it was.
     let base = tempfile::tempdir().expect("temp dir");
     let future = Era {
-        version: "26.99",
+        version: "1.11.2",
         text: ERAS[3].text,
     };
     let (applied, report) = apply_in(base.path(), &future, &everything_managed());

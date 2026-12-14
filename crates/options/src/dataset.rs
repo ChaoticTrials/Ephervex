@@ -23,6 +23,17 @@
 //! understands at least the releases that were verified when it shipped, and a
 //! newer feed can extend that without a new build.
 //!
+//! # A release the dataset does not name yet
+//!
+//! Consecutive releases almost always store options identically, and when one
+//! does not, the damage is small: the game ignores or resets a line it does not
+//! understand. A release the dataset does not name therefore borrows the
+//! schema of the nearest earlier release it does name. The borrowing is always
+//! reported ([`ResolvedRelease::borrowed_from`]), never applies to a release
+//! older than the oldest entry, and ends the moment the dataset names the
+//! release itself (ADR 0017). The file it produces is in the borrowed release's
+//! format, so it carries the borrowed release's data version.
+//!
 //! # Deduplication
 //!
 //! Releases point at *schema families* identified by a digest of the family's
@@ -33,6 +44,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use ephervex_minecraft::MinecraftVersionId;
 use serde::Deserialize;
 
 use crate::codec::OptionCodec;
@@ -109,6 +121,17 @@ pub struct ReleaseMapping {
     /// leaves a file this build creates without the line rather than carrying
     /// a number from a different release.
     #[serde(default)]
+    pub data_version: Option<i64>,
+}
+
+/// The family one release resolves to, and whether it was borrowed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedRelease<'a> {
+    pub schema: &'a SchemaFamily,
+    /// The earlier release whose family stands in for this one, or `None` when
+    /// the dataset names the release itself.
+    pub borrowed_from: Option<&'a str>,
+    /// The data version of the release the family belongs to.
     pub data_version: Option<i64>,
 }
 
@@ -240,9 +263,8 @@ impl OptionsDataset {
 
     /// The family one release uses, or `None` when the release is not mapped.
     ///
-    /// Matching is exact. A release the dataset does not name is *unknown*, not
-    /// "probably like the one before it": a hotfix that changed an encoding
-    /// looks exactly like one that did not until somebody analyzes it.
+    /// Matching is exact; [`Self::resolve_release`] is the form that falls
+    /// back to an earlier release.
     #[must_use]
     pub fn schema_for(&self, minecraft_version: &str) -> Option<&SchemaFamily> {
         let mapping = self
@@ -254,8 +276,52 @@ impl OptionsDataset {
             .find(|schema| schema.id == mapping.schema)
     }
 
+    /// The family one release resolves to, borrowed from the nearest earlier
+    /// release the dataset names when it does not name this one.
+    ///
+    /// Only releases written as dotted numbers take part: an identifier in any
+    /// other form (a snapshot, a release candidate) has no place in the
+    /// ordering and resolves to nothing, as does a release older than every
+    /// entry.
+    #[must_use]
+    pub fn resolve_release(&self, minecraft_version: &str) -> Option<ResolvedRelease<'_>> {
+        if let Some(schema) = self.schema_for(minecraft_version) {
+            return Some(ResolvedRelease {
+                schema,
+                borrowed_from: None,
+                data_version: self.data_version_for(minecraft_version),
+            });
+        }
+        let target = MinecraftVersionId::parse(minecraft_version);
+        if !target.is_recognized() {
+            return None;
+        }
+        let (_, mapping) = self
+            .releases
+            .iter()
+            .map(|release| {
+                (
+                    MinecraftVersionId::parse(&release.minecraft_version),
+                    release,
+                )
+            })
+            .filter(|(id, _)| id.is_recognized() && *id < target)
+            .max_by(|(left, _), (right, _)| left.cmp(right))?;
+        let schema = self
+            .schemas
+            .iter()
+            .find(|schema| schema.id == mapping.schema)?;
+        Some(ResolvedRelease {
+            schema,
+            borrowed_from: Some(mapping.minecraft_version.as_str()),
+            data_version: mapping.data_version,
+        })
+    }
+
     /// The data version one release stamps into its own options file, when
     /// the generator could read it.
+    ///
+    /// Exact only; [`Self::resolve_release`] carries the borrowed release's.
     #[must_use]
     pub fn data_version_for(&self, minecraft_version: &str) -> Option<i64> {
         self.releases
@@ -636,10 +702,36 @@ mod tests {
     }
 
     #[test]
-    fn a_release_the_dataset_does_not_name_is_not_matched_to_a_neighbor() {
+    fn an_exact_lookup_never_matches_a_neighbor() {
         let bundled = OptionsDataset::bundled();
         assert!(bundled.schema_for("26.2.1").is_none());
         assert!(bundled.schema_for("99.9").is_none());
+    }
+
+    #[test]
+    fn resolving_a_release_borrows_from_the_nearest_earlier_named_release() {
+        let bundled = OptionsDataset::bundled();
+        let named = bundled.resolve_release("26.2").expect("named");
+        assert_eq!(named.borrowed_from, None);
+
+        let between = bundled.resolve_release("26.2.1").expect("borrows");
+        assert_eq!(between.borrowed_from, Some("26.2"));
+        assert_eq!(between.schema, bundled.schema_for("26.2").expect("named"));
+
+        let older = bundled.resolve_release("1.12.1");
+        assert!(older.is_none(), "nothing in the dataset is earlier");
+    }
+
+    #[test]
+    fn resolving_orders_releases_by_number_rather_than_by_text() {
+        // As text `1.21.9` is the largest `1.21.*`; as a release `1.21.11` is.
+        let bundled = OptionsDataset::bundled();
+        let resolved = bundled.resolve_release("1.21.12").expect("borrows");
+        assert_eq!(resolved.borrowed_from, Some("1.21.11"));
+        assert!(
+            bundled.resolve_release("1.9").is_none(),
+            "`1.9` is older than every entry however it sorts as text"
+        );
     }
 
     #[test]

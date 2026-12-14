@@ -693,6 +693,9 @@ impl ValueOrigin {
 pub enum CompatibilityStatus {
     /// Proven for this release, and the drafted value encodes.
     Supported,
+    /// Written the way the nearest earlier release stores it, because the
+    /// compatibility data does not name this release yet.
+    Assumed,
     /// This release provably has no such setting.
     Unavailable,
     /// Nothing is established about this release's handling of it.
@@ -707,6 +710,7 @@ impl CompatibilityStatus {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Supported => "supported",
+            Self::Assumed => "assumed",
             Self::Unavailable => "unavailable",
             Self::Unverified => "unverified",
             Self::NotRepresentable => "unrepresentable",
@@ -718,6 +722,7 @@ impl CompatibilityStatus {
     pub const fn message_id(self) -> &'static str {
         match self {
             Self::Supported => "gui-minecraft-compat-supported",
+            Self::Assumed => "gui-minecraft-compat-assumed",
             Self::Unavailable => "gui-minecraft-compat-unavailable",
             Self::Unverified => "gui-minecraft-compat-unverified",
             Self::NotRepresentable => "gui-minecraft-compat-unrepresentable",
@@ -730,6 +735,7 @@ impl CompatibilityStatus {
     pub const fn detail_message_id(self) -> Option<&'static str> {
         match self {
             Self::Supported => None,
+            Self::Assumed => Some("gui-minecraft-compat-assumed-detail"),
             Self::Unavailable => Some("gui-minecraft-compat-unavailable-detail"),
             Self::Unverified => Some("gui-minecraft-compat-unverified-detail"),
             Self::NotRepresentable => Some("gui-minecraft-compat-unrepresentable-detail"),
@@ -2140,10 +2146,20 @@ impl MinecraftDefaultsModel {
             return Some(CompatibilityStatus::NotRepresentable);
         }
         Some(match preview.support.get(id.as_str())? {
+            ReleaseSupport::Authoritative if preview.borrowed_from.is_some() => {
+                CompatibilityStatus::Assumed
+            }
             ReleaseSupport::Authoritative => CompatibilityStatus::Supported,
             ReleaseSupport::Unsupported => CompatibilityStatus::Unavailable,
             ReleaseSupport::Unknown => CompatibilityStatus::Unverified,
         })
+    }
+
+    /// The earlier release whose data the preview used because the
+    /// compatibility data does not name the previewed release yet.
+    #[must_use]
+    pub fn borrowed_release(&self) -> Option<&str> {
+        self.preview.as_ref()?.borrowed_from.as_deref()
     }
 
     /// Why the previewed release cannot express one row's drafted value.
@@ -2569,18 +2585,36 @@ impl MinecraftDefaultsModel {
                 .into();
         }
         if let Some(status) = status {
-            row.status = lookup(status.message_id()).into();
+            let borrowed = self.borrowed_release().unwrap_or_default();
+            row.status = lookup_args(status.message_id(), [("from", Arg::from(borrowed))]).into();
             row.status_kind = status.as_str().into();
-            row.status_detail = status
+            let mut detail = status
                 .detail_message_id()
                 .map(|message| {
                     lookup_args(
                         message,
-                        [("value", Arg::from(self.preview_release.as_str()))],
+                        [
+                            ("value", Arg::from(self.preview_release.as_str())),
+                            ("from", Arg::from(borrowed)),
+                        ],
                     )
                 })
-                .unwrap_or_default()
-                .into();
+                .unwrap_or_default();
+            // These two answers come from the borrowed release, so the row
+            // says whose they are.
+            if !borrowed.is_empty()
+                && matches!(
+                    status,
+                    CompatibilityStatus::Unavailable | CompatibilityStatus::NotRepresentable
+                )
+            {
+                detail.push(' ');
+                detail.push_str(&lookup_args(
+                    "gui-minecraft-compat-borrowed-answer",
+                    [("from", Arg::from(borrowed))],
+                ));
+            }
+            row.status_detail = detail.into();
         }
         row
     }
@@ -4708,6 +4742,7 @@ mod tests {
         MinecraftPreferencePreview {
             minecraft_version: release.to_owned(),
             source: ephervex_core::CompatibilitySource::Bundled,
+            borrowed_from: None,
             support: support
                 .iter()
                 .map(|(id, support)| ((*id).to_owned(), *support))
@@ -4757,6 +4792,55 @@ mod tests {
     }
 
     #[test]
+    fn a_release_that_borrows_earlier_data_shows_assumed_rows_naming_that_release() {
+        let mut model = loaded_model();
+        model.set_preview_release("26.4");
+        let mut preview = preview_of(
+            "26.4",
+            &[
+                ("fullscreen", ReleaseSupport::Authoritative),
+                ("simulation_distance", ReleaseSupport::Unsupported),
+                ("gamma", ReleaseSupport::Unknown),
+            ],
+            &[],
+        );
+        preview.borrowed_from = Some("26.3".to_owned());
+        model.apply_preview(preview);
+
+        assert_eq!(
+            model.status_of(&id("fullscreen")),
+            Some(CompatibilityStatus::Assumed)
+        );
+        assert_eq!(
+            model.status_of(&id("simulation_distance")),
+            Some(CompatibilityStatus::Unavailable),
+            "a setting the borrowed release lacks stays unavailable"
+        );
+        assert_eq!(
+            model.status_of(&id("gamma")),
+            Some(CompatibilityStatus::Unverified)
+        );
+
+        category_of(&mut model, "simulation_distance");
+        let lacking = status_row(&model, "simulation_distance");
+        assert!(
+            lacking.status_detail.contains("26.3"),
+            "an answer taken from 26.3 names it: {}",
+            lacking.status_detail
+        );
+
+        category_of(&mut model, "fullscreen");
+        let row = status_row(&model, "fullscreen");
+        assert_eq!(row.status_kind, "assumed");
+        assert!(row.status.contains("26.3"), "{}", row.status);
+        assert!(
+            row.status_detail.contains("26.4") && row.status_detail.contains("26.3"),
+            "{}",
+            row.status_detail
+        );
+    }
+
+    #[test]
     fn an_authoritative_row_whose_value_cannot_encode_says_so_rather_than_unsupported() {
         let mut model = loaded_model();
         model.set_preview_release("1.12.2");
@@ -4782,11 +4866,11 @@ mod tests {
     }
 
     #[test]
-    fn a_release_nobody_has_analyzed_leaves_every_row_unverified() {
+    fn a_release_with_nothing_to_borrow_from_leaves_every_row_unverified() {
         let mut model = loaded_model();
-        model.set_preview_release("99.9");
+        model.set_preview_release("1.11.2");
         model.apply_preview(preview_of(
-            "99.9",
+            "1.11.2",
             &model
                 .entries()
                 .iter()

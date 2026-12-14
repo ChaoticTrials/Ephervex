@@ -1781,6 +1781,7 @@ name = "ephervex-options"
 version = "1.2.0"
 dependencies = [
  "ephervex-download",
+ "ephervex-minecraft",
  "ephervex-model",
  "ephervex-storage",
  "reqwest",

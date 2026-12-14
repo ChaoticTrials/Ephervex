@@ -123,6 +123,9 @@ pub struct MinecraftPreferencePreview {
     pub minecraft_version: String,
     /// Whether the knowledge used was the bundled baseline or the remote feed.
     pub source: CompatibilitySource,
+    /// The earlier release whose data the answers come from because the
+    /// compatibility data does not name this one, or `None` when it does.
+    pub borrowed_from: Option<String>,
     /// Every shipped product preference's support for this release, keyed by
     /// stable product id. Complete: a preference nobody has configured still
     /// has an answer.
@@ -271,7 +274,9 @@ impl App {
     /// What one exact Minecraft release can do with each product preference.
     ///
     /// Three answers, kept apart: proven, provably absent, and not
-    /// established. Never inferred from a neighboring release.
+    /// established. A release the data does not name yet gets the nearest
+    /// earlier release's answers, which
+    /// [`Self::preview_minecraft_preference_draft`] reports as borrowed.
     pub fn minecraft_preference_compatibility(
         &self,
         minecraft_version: &str,
@@ -355,6 +360,9 @@ impl App {
         Ok(MinecraftPreferencePreview {
             minecraft_version: minecraft_version.to_owned(),
             source: compatibility.source(),
+            borrowed_from: compatibility
+                .borrowed_from(minecraft_version)
+                .map(str::to_owned),
             support,
             unrepresentable,
         })
@@ -958,11 +966,18 @@ mod tests {
             vec![id("gui_scale"), id("simulation_distance")]
         );
 
-        let future = app
-            .validate_global_minecraft_preferences_for("26.99", LanguageAvailability::Verified)
+        let older = app
+            .validate_global_minecraft_preferences_for("1.11.2", LanguageAvailability::Verified)
             .expect("plan");
-        assert!(future.writable().is_empty());
-        assert_eq!(future.schema, None);
+        assert!(older.writable().is_empty());
+        assert_eq!(older.schema, None);
+        assert_eq!(older.borrowed_from, None);
+
+        let future = app
+            .validate_global_minecraft_preferences_for("99.1", LanguageAvailability::Verified)
+            .expect("plan");
+        assert_eq!(future.writable(), modern.writable());
+        assert!(future.borrowed_from.is_some());
     }
 
     #[test]
@@ -1174,7 +1189,30 @@ mod tests {
     }
 
     #[test]
-    fn a_release_nobody_analyzed_previews_as_unknown_rather_than_unsupported() {
+    fn a_release_below_every_dataset_entry_previews_as_unknown_rather_than_unsupported() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let app = app_rooted_at(base.path());
+
+        let preview = app
+            .preview_minecraft_preference_draft(
+                "1.11.2",
+                &ConfiguredPreferences::new(),
+                LanguageAvailability::Unverified,
+            )
+            .expect("preview");
+
+        assert!(
+            preview
+                .support
+                .values()
+                .all(|support| *support == ReleaseSupport::Unknown),
+            "a release with nothing earlier to borrow from establishes nothing"
+        );
+        assert_eq!(preview.borrowed_from, None);
+    }
+
+    #[test]
+    fn a_release_newer_than_the_dataset_previews_with_the_release_it_borrows_from() {
         let base = tempfile::tempdir().expect("temp dir");
         let app = app_rooted_at(base.path());
 
@@ -1186,12 +1224,13 @@ mod tests {
             )
             .expect("preview");
 
+        assert!(preview.borrowed_from.is_some());
         assert!(
             preview
                 .support
                 .values()
-                .all(|support| *support == ReleaseSupport::Unknown),
-            "an unanalyzed release establishes nothing about any preference"
+                .any(|support| *support == ReleaseSupport::Authoritative),
+            "the borrowed release's answers apply"
         );
     }
 

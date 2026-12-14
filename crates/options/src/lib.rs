@@ -34,8 +34,9 @@
 //! * **Never assume a key means the same thing in every release**. What each
 //!   release stores comes from a generated compatibility dataset built by
 //!   static analysis of official client JARs
-//!   (`tools/minecraft-options/update.py`). A release nobody has analyzed is
-//!   *unknown*, and unknown is never written.
+//!   (`tools/minecraft-options/update.py`). What the data does not establish
+//!   is *unknown*, and unknown is never written; a release newer than the data
+//!   uses the nearest earlier release's, and says so.
 //! * **Never let remote data compute anything**. The dataset can travel over
 //!   the network so a new Minecraft release does not need a new Ephervex
 //!   release, so its codecs are a closed set of typed variants
@@ -96,7 +97,7 @@ pub use compatibility::{
 };
 pub use dataset::{
     DATASET_FORMAT_VERSION, DatasetError, OptionsDataset, RegistrySetting, ReleaseMapping,
-    Representation, SchemaFamily, StartupPreset,
+    Representation, ResolvedRelease, SchemaFamily, StartupPreset,
 };
 pub use early_window::{
     EARLY_WINDOW_CONFIG_FILE, EarlyWindowOutcome, EarlyWindowRefusal, apply_early_window_size,

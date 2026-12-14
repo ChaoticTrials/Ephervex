@@ -1097,21 +1097,39 @@ stable setting registry + current canonical ids + schema families + release mapp
    valid newer cached feed ──▶ else bundled baseline
               │
               ▼
-   canonical preference + exact release
+   canonical preference + release (or the nearest earlier release the dataset names)
       ├── authoritative representation ──▶ written
       ├── unsupported ─────────────────────▶ skipped, reported
       └── unknown ─────────────────────────▶ skipped, reported
 ```
 
 Releases share a schema family only when their extracted representations are
-identical; a version number never establishes equivalence. A release the dataset
-does not name is unknown for every setting, which keeps it fully usable while
-receiving no managed preference writes. Values outside a release's proven domain
-are skipped and reported rather than clamped, and unknown and mod-added lines
-always survive an edit.
+identical; a version number never establishes equivalence between two releases
+the dataset names. A release it does not name yet is resolved through the
+nearest earlier release it does name, ordered by Minecraft release identifier:
+consecutive releases almost always store options identically, and a mismatch is
+low-impact because the game ignores or resets a line it does not understand.
+Every answer then comes from the borrowed release, including its value domains
+and its proven absences. The borrowing is never silent: the application report
+carries `borrowed_from` beside `schema`, the CLI prints a note and includes the
+field in its JSON, the Minecraft defaults screen shows "Assumed from <release>"
+instead of "Supported", and the log names both releases. A release older than
+every dataset entry, or an identifier that is not a release such as a snapshot
+or release candidate, borrows nothing and is unknown for every setting. Once the
+dataset names a release, the borrowed data is no longer used, whether the
+dataset is the bundled baseline or the remote feed. Values outside the resolved
+release's proven domain are skipped and reported rather than clamped, and unknown
+and mod-added lines always survive an edit.
+
+A borrowed release's file is stamped with the borrowed release's data version.
+The file is in that release's format, so the game runs only the options fixers
+after that version. Without a marker it would run every fixer since version 0
+over a file already in a current format, and those reject the key names
+Ephervex writes. The new release's own data version comes from its client JAR
+and is not available at creation. An existing file keeps its own marker.
 
 The window size is also written where the loader reads it. Forge from 1.20.1
-and every NeoForge release open their own loading window before Minecraft, at
+and every NeoForge release, including the 26.x line through 26.4, open their own loading window before Minecraft, at
 the `earlyWindowWidth` and `earlyWindowHeight` named in `config/fml.toml`, and
 the game takes that window over without consulting `options.txt`. When the size
 was written to `options.txt` and the loader has such a window, the same size is
@@ -1129,8 +1147,9 @@ line needs a non-empty key and a `:`, and may hold no control character. A line
 that fails is reported on the Minecraft defaults screen and skipped when the
 file is written, and the data-version marker is never taken from the text. Like
 every other default, raw lines reach only instances created or imported
-afterwards. A file created for a release the dataset does not name carries no
-data version, because there is none to state.
+afterwards. A file created for a release the dataset does not name carries the
+data version of the release whose data it borrows, and none when there is
+nothing to borrow.
 
 The set of languages a release offers is Mojang's data, resolved from that
 release's own `pack.mcmeta` asset object and cached per release alongside the

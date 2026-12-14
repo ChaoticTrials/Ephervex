@@ -20,9 +20,11 @@ one exact Minecraft release, what the game actually stores:
 - and, for the language, whether that release's own catalog contains the code,
   which is not a property of `options.txt` at all.
 
-None of this can be inferred from a version number. Two consecutive patch
-releases may store a setting identically or not, and the only way to know is to
-look at what the client actually compiles.
+A version number does not prove any of this. Two consecutive patch releases
+may store a setting identically or not, and the only way to know is to look at
+what the client actually compiles. In practice consecutive releases almost
+always store options identically, and when one does not, the damage is small:
+the game ignores or resets a line it does not understand.
 
 The first implementation encoded three eras as hand-written adapters in Rust.
 That had two failure modes that were only going to get worse. It was **wrong in
@@ -48,14 +50,30 @@ JARs, committed as data, and distributed separately from the application**.
    that provably did not exist. Anything in neither list is *unknown*. Only a
    proven representation may change an `options.txt`; unsupported and unknown
    both mean "leave it alone", and they stay distinct because "this release has
-   no such setting" and "nobody has analyzed this release" are different answers
-   to give a user.
+   no such setting" and "nobody has established how this release stores it" are
+   different answers to give a user.
 
 3. **Schema families with content-derived identity.** Releases point at
    deduplicated families identified by a digest of the family's own expanded
    content. Two releases share a family only when their extracted data is the
    same conclusion. Being a hotfix never makes a release equivalent to its
-   predecessor; only the extraction does.
+   predecessor in the dataset; only the extraction does.
+
+   A release the dataset does not name yet is the one exception to exact
+   matching. It resolves through the nearest earlier release the dataset does
+   name, ordered by Minecraft release identifier, so a new release is usable
+   the day it ships. The data is borrowed, never claimed: every report, the
+   command-line notes, the Minecraft defaults screen ("Assumed from 26.3"), and
+   the log name both releases. Value domains, codecs and "unsupported" all come
+   from the borrowed release, and a value outside its domain is skipped and
+   reported, not clamped. A release older than every entry, or an identifier
+   that is not a release, borrows nothing and stays unknown. The file is
+   written in the borrowed release's format, so it carries the borrowed
+   release's data version: the game then runs only the options fixers after
+   that version. Leaving the marker out would make it run every fixer since
+   version 0 over a file already in a current format, and those reject the key
+   names Ephervex writes. The new release's own number is not available when an
+   instance is created. The borrowing ends when the dataset names the release.
 
    The setting registry is cumulative because historical families retain stable
    references. A separate current canonical id list comes from the newest
@@ -110,6 +128,9 @@ JARs, committed as data, and distributed separately from the application**.
 
 ## Consequences
 
+- A new Minecraft release receives the managed preferences immediately, with
+  the previous release's representations, and gets proven data when the next
+  dataset revision names it.
 - A typical Minecraft hotfix needs a regenerated feed and no build. A release
   whose representation the shipped codecs cannot express, or a new user-facing
   preference, still needs one.
