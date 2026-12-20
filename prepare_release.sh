@@ -19,7 +19,7 @@
 set -euo pipefail
 
 fail() {
-    printf 'prepare-release: %s\n' "$*" >&2
+    printf 'prepare-release: \033[38;2;255;0;0m%s\033[0m\n' "$*" >&2
     exit 1
 }
 
@@ -75,6 +75,17 @@ note "releasing ${VERSION} from ${BRANCH}, currently ${CURRENT}"
 # because the architectures are pinned from one upstream state.
 step "checking the pinned host tools"
 "${REPO_ROOT}/packaging/provision-host-tools.sh" verify
+
+step "checking Minecraft preferences and options being up to date"
+PENDING=$(python tools/minecraft-options/update.py --list-pending)
+if [ -n "$PENDING" ]; then
+  note "new Minecraft version released, options and preferences not updated yet to fix, run:"
+  for VERSION in $PENDING; do
+    note "  python3 tools/minecraft-options/update.py --version $VERSION"
+  done
+  note "  python3 tools/minecraft-options/preferences.py --from-analysis tools/minecraft-options/.cache/analysis"
+  fail "Minecraft options and preferences datasets not up-to-date"
+fi
 
 # --- the version -------------------------------------------------------------
 step "setting the workspace version"
