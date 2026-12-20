@@ -152,6 +152,11 @@ export component SurfaceTabs inherits Rectangle {
             root.highlight = root.first-usable();
             menu.show();
         }
+        // The list closes before the choice, as a PopupMenu does.
+        function pick(id: string) {
+            menu.close();
+            root.chosen(id);
+        }
         changed anchor => { menu.close(); }
         changed width => { menu.close(); }
         x: root.fitting * root.tab-width;
@@ -202,8 +207,7 @@ export component SurfaceTabs inherits Rectangle {
                     root.highlight = root.last-usable();
                 } else if (event.text == Key.Return || event.text == " ") {
                     if (root.usable(root.highlight)) {
-                        menu.close();
-                        root.chosen(root.surfaces[root.highlight].id);
+                        more-host.pick(root.surfaces[root.highlight].id);
                     }
                 } else if (event.text == Key.Escape) {
                     menu.close();
@@ -228,9 +232,9 @@ export component SurfaceTabs inherits Rectangle {
                         background: entry-area.has-hover || index == root.highlight ? Theme.selection : transparent;
                         accessible-role: button;
                         accessible-label: surface.label;
-                        accessible-action-default => { root.chosen(surface.id); }
+                        accessible-action-default => { more-host.pick(surface.id); }
                         Text { x: 10px; text: surface.label; color: Theme.text; font-size: Theme.body-size; font-weight: 600; vertical-alignment: center; height: parent.height; }
-                        entry-area := TouchArea { mouse-cursor: pointer; clicked => { root.chosen(surface.id); } }
+                        entry-area := TouchArea { mouse-cursor: pointer; clicked => { more-host.pick(surface.id); } }
                     }
                 }
             }

@@ -628,6 +628,68 @@ fn tabs_that_do_not_fit_wait_under_more() {
     );
 }
 
+/// Clicking an entry under More closes the list and shows that surface.
+#[test]
+fn clicking_an_entry_under_more_closes_the_list() {
+    let (ui, surfaces, more) = narrow_server_pane();
+    open_more(&ui, &more, &lookup("gui-server-tab-console"));
+    assert_eq!(surfaces.borrow().last(), Some(&(2, "Console".to_owned())));
+    assert_eq!(listed_under_more(&ui), 0, "the list closed");
+}
+
+/// Activating an entry under More through accessibility closes the list the
+/// same way a click does.
+#[test]
+fn activating_an_entry_under_more_by_accessibility_closes_the_list() {
+    let (ui, surfaces, more) = narrow_server_pane();
+    more.invoke_accessible_default_action();
+    settle(&ui);
+    assert_eq!(listed_under_more(&ui), 1, "the list shows the entry");
+    ElementHandle::find_by_accessible_label(&ui, &lookup("gui-server-tab-console"))
+        .find(|element| element.accessible_role() == Some(AccessibleRole::Button))
+        .expect("an entry under More")
+        .invoke_accessible_default_action();
+    settle(&ui);
+    assert_eq!(surfaces.borrow().last(), Some(&(2, "Console".to_owned())));
+    assert_eq!(listed_under_more(&ui), 0, "the list closed");
+}
+
+/// The surfaces panes asked to show, as (pane, surface) pairs.
+type SurfaceRequests = Rc<RefCell<Vec<(i32, String)>>>;
+
+/// A window with a server pane too narrow for every tab, and that pane's More
+/// button.
+fn narrow_server_pane() -> (AppWindow, SurfaceRequests, ElementHandle) {
+    let ui = window();
+    support::set_narrowest_with_list(&ui);
+    let surfaces = support::follow_surface_requests(&ui);
+    let mut panes = vec![
+        placed(1, CLIENT, "Overview", 0, 0, false),
+        placed(2, SERVER, "Diagnostics", 1, 0, false),
+    ];
+    panes[1].surface_choice = 9;
+    split(&ui, panes);
+    let more = in_pane(
+        &ui,
+        2,
+        &lookup("gui-workspace-more-surfaces"),
+        AccessibleRole::Button,
+    )
+    .into_iter()
+    .next()
+    .expect("More");
+    (ui, surfaces, more)
+}
+
+/// How many buttons carry the label of Properties, a surface that has no tab
+/// in the narrow server pane and stays in the list after Console is chosen, so
+/// any such button is an entry of a list that is still open.
+fn listed_under_more(ui: &AppWindow) -> usize {
+    ElementHandle::find_by_accessible_label(ui, &lookup("gui-server-tab-properties"))
+        .filter(|element| element.accessible_role() == Some(AccessibleRole::Button))
+        .count()
+}
+
 /// The list under More is placed when it opens, so it closes when the window
 /// is resized rather than staying where it was drawn.
 #[test]
