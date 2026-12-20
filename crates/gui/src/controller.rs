@@ -802,6 +802,7 @@ fn register_import_flow(
     ui.on_open_import_modal(move || {
         open_state.borrow_mut().reset();
         if let Some(ui) = weak.upgrade() {
+            ui.set_import_persistent(false);
             ui.set_import_create_server(false);
             set_server_pack(&ui, ServerPackTarget::Import, None);
             render_import_flow(&ui, &open_state.borrow());
@@ -2922,6 +2923,7 @@ fn begin_import(
         state.issue_link = issue_link;
         generation
     };
+    ui.set_import_persistent(false);
     ui.set_import_create_server(false);
     set_server_pack(ui, ServerPackTarget::Import, None);
     render_import_flow(ui, &flow.borrow());
@@ -26642,6 +26644,54 @@ mod tests {
         let view = ui.get_host_views().row_data(0).expect("a host view");
         assert!(view.importing, "the pane shows the instance being imported");
         assert_eq!(view.client.name, "Example Pack");
+    }
+
+    /// The import options belong to one import, so a choice made for the last
+    /// one does not carry into the next.
+    #[test]
+    fn reopening_the_import_dialog_starts_from_temporary_storage_and_no_server() {
+        let ui = test_window();
+        register_i18n(&ui);
+        let (workspace, _commands) = test_workspace_sending(&ui);
+        let flow = Rc::new(RefCell::new(ImportFlowState::default()));
+        let creations = Rc::new(RefCell::new(CreationTracker::default()));
+        register_import_flow(&ui, &workspace.commands, &flow, &creations, &workspace);
+
+        ui.invoke_open_import_modal();
+        ui.set_import_persistent(true);
+        ui.set_import_create_server(true);
+        ui.invoke_close_import_modal();
+        ui.invoke_open_import_modal();
+
+        assert!(!ui.get_import_persistent());
+        assert!(!ui.get_import_create_server());
+    }
+
+    #[test]
+    fn dropping_an_archive_opens_the_import_dialog_on_temporary_storage() {
+        let ui = test_window();
+        register_i18n(&ui);
+        let (workspace, commands) = test_workspace_sending(&ui);
+        let flow = Rc::new(RefCell::new(ImportFlowState::default()));
+        ui.set_import_persistent(true);
+        ui.set_import_create_server(true);
+
+        begin_import(
+            &ui,
+            &flow,
+            &workspace.commands,
+            PathBuf::from("pack.mrpack"),
+            None,
+        );
+
+        assert!(!ui.get_import_persistent());
+        assert!(!ui.get_import_create_server());
+        assert!(
+            commands
+                .try_iter()
+                .any(|command| matches!(command, Command::AnalyzeImport { .. })),
+            "the dropped archive is analyzed"
+        );
     }
 
     /// The surfaces that need the instance's files say so and ask for nothing,
