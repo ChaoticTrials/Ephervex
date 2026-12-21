@@ -4317,6 +4317,19 @@ fn register_create_instance_naming(ui: &AppWindow, commands: &Sender<Command>) {
     });
 
     let weak = ui.as_weak();
+    ui.on_reset_create_server_choices(move || {
+        if let Some(ui) = weak.upgrade() {
+            // The release is cleared so the reload that follows picks the
+            // default instead of keeping the last choice.
+            ui.set_create_server_minecraft(SharedString::default());
+            ui.set_create_server_loader("Vanilla".into());
+            ui.set_create_server_loader_version(SharedString::default());
+            ui.set_create_server_loader_versions(model(Vec::new()));
+            ui.set_create_server_persistent(false);
+        }
+    });
+
+    let weak = ui.as_weak();
     ui.on_recompute_create_name(move || {
         if let Some(ui) = weak.upgrade() {
             recompute_create_name(&ui);
@@ -13504,6 +13517,45 @@ mod tests {
         assert_eq!(ui.get_create_loader_version(), "");
         assert_eq!(ui.get_create_loader_versions().row_count(), 0);
         assert!(!ui.get_create_persistent());
+    }
+
+    #[test]
+    fn the_new_server_dialog_opens_from_the_same_defaults_whatever_was_chosen_before() {
+        let ui = test_window();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        register_create_instance_naming(&ui, &sender);
+        let releases = || vec!["1.21.1".to_owned(), "1.20.1".to_owned()];
+        let catalog_requests = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&catalog_requests);
+        ui.on_request_version_catalog(move || counter.set(counter.get() + 1));
+        let choose_other_values = || {
+            ui.set_create_server_minecraft("1.20.1".into());
+            ui.set_create_server_loader("NeoForge".into());
+            ui.set_create_server_loader_version("47.1.0".into());
+            ui.set_create_server_loader_versions(model(vec![SharedString::from("47.1.0")]));
+            ui.set_create_server_persistent(true);
+            ui.set_modal("".into());
+        };
+        let assert_defaults = || {
+            apply_minecraft_releases(&ui, releases());
+            assert_eq!(ui.get_create_server_minecraft(), "1.21.1");
+            assert_eq!(ui.get_create_server_loader(), "Vanilla");
+            assert_eq!(ui.get_create_server_loader_version(), "");
+            assert_eq!(ui.get_create_server_loader_versions().row_count(), 0);
+            assert!(!ui.get_create_server_persistent());
+        };
+
+        // Each opening asks for the release list, because the default is
+        // picked when it arrives and the link can be removed in the dialog.
+        choose_other_values();
+        ui.invoke_open_create_server();
+        assert_eq!(catalog_requests.get(), 1);
+        assert_defaults();
+
+        choose_other_values();
+        ui.invoke_open_create_linked_server("client".into(), "Client".into());
+        assert_eq!(catalog_requests.get(), 2);
+        assert_defaults();
     }
 
     #[test]

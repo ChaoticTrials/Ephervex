@@ -895,6 +895,9 @@ export component AppWindow inherits Window {
     callback pick-host-icon(string, string);
     callback clear-host-icon(string, string);
     callback request-version-catalog();
+    // Returns the New Server dialog's release, loader, build and storage to the
+    // defaults every opening starts from.
+    callback reset-create-server-choices();
     callback warm-language-catalog(string);
     callback request-loader-catalog(string, string, string);
     callback minecraft-selection-changed(string, string);
@@ -1352,10 +1355,10 @@ export component AppWindow inherits Window {
     public function open-create-server() {
         root.create-server-client-id = "";
         root.create-server-name = "";
+        root.reset-create-server-choices();
         root.recompute-create-server-name();
         root.modal-error = "";
         root.request-version-catalog();
-        root.warm-language-catalog(root.create-server-minecraft);
         root.create-server-pack = "";
         root.create-server-pack-name = "";
         root.create-server-automatic-port = !root.stored-server-port-custom;
@@ -1365,9 +1368,11 @@ export component AppWindow inherits Window {
         root.modal = "create-server";
     }
     // The New Server dialog for a server linked to one client.
-    function open-create-linked-server(client-id: string, client-name: string) {
+    public function open-create-linked-server(client-id: string, client-name: string) {
         root.create-server-client-id = client-id;
         root.create-server-name = "";
+        root.reset-create-server-choices();
+        root.request-version-catalog();
         root.create-server-name-suggestion = NameRules.linked-server-name(client-name);
         root.create-server-pack = "";
         root.create-server-pack-name = "";
