@@ -1136,6 +1136,15 @@ mod tests {
     use super::*;
     use crate::test_support::copy_executable;
 
+    /// A base directory whose path leaves room for a derived control socket
+    /// path, wherever `TMPDIR` points.
+    fn socket_base() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("evx-t")
+            .tempdir_in("/tmp")
+            .expect("base")
+    }
+
     fn private_directory(parent: &Path, name: &str) -> PathBuf {
         let path = parent.join(name);
         std::fs::DirBuilder::new()
@@ -1161,7 +1170,7 @@ mod tests {
     #[test]
     fn a_private_runtime_directory_holds_the_control_socket() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let runtime = private_directory(base.path(), "runtime");
         let temporary = private_directory(base.path(), "tmp");
 
@@ -1176,7 +1185,7 @@ mod tests {
     #[test]
     fn a_runtime_directory_others_can_enter_is_not_used() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let runtime = base.path().join("runtime");
         std::fs::DirBuilder::new()
             .mode(0o755)
@@ -1197,7 +1206,7 @@ mod tests {
     #[test]
     fn a_relative_runtime_directory_is_not_used() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let temporary = private_directory(base.path(), "tmp");
 
         let path = directories(Some(PathBuf::from("runtime")), &temporary)
@@ -1210,7 +1219,7 @@ mod tests {
     #[test]
     fn the_shared_directory_is_created_private_and_reused_when_it_is_ours() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let uid = current_uid().expect("uid");
         let shared = base.path().join(format!("evx-{uid}"));
 
@@ -1237,7 +1246,7 @@ mod tests {
     #[test]
     fn a_symlink_in_the_shared_directory_name_is_never_followed() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let attacker = tempfile::tempdir().expect("attacker");
         let uid = current_uid().expect("uid");
         std::os::unix::fs::symlink(attacker.path(), base.path().join(format!("evx-{uid}")))
@@ -1266,7 +1275,7 @@ mod tests {
     #[test]
     fn a_file_in_the_shared_directory_name_does_not_stop_the_run() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let uid = current_uid().expect("uid");
         std::fs::write(base.path().join(format!("evx-{uid}")), b"").expect("file");
 
@@ -1280,7 +1289,7 @@ mod tests {
     #[test]
     fn a_runtime_directory_too_long_for_a_socket_falls_back() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let long = private_directory(base.path(), &"r".repeat(120));
         let temporary = private_directory(base.path(), "tmp");
 
@@ -1295,7 +1304,7 @@ mod tests {
     #[test]
     fn a_later_process_finds_the_socket_in_the_directory_the_run_recorded() {
         let root = tempfile::tempdir().expect("root");
-        let base = tempfile::tempdir().expect("base");
+        let base = socket_base();
         let uid = current_uid().expect("uid");
         std::fs::write(base.path().join(format!("evx-{uid}")), b"").expect("claimed");
         let mut evidence = evidence_in(None);
