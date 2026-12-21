@@ -4266,6 +4266,11 @@ fn register_catalog_actions(ui: &AppWindow, commands: &Sender<Command>) {
 
     let sender = commands.clone();
     ui.on_request_loader_catalog(move |form, loader, minecraft| {
+        // A dialog whose release is not chosen yet has no builds to list; the
+        // request is made when the release is.
+        if minecraft.is_empty() {
+            return;
+        }
         if let Some(loader) = loader_kind_of(&loader) {
             send(
                 &sender,
@@ -10571,6 +10576,40 @@ fn apply_minecraft_releases(ui: &AppWindow, versions: Vec<String>) {
     // whether the release is starred depend on it.
     apply_minecraft_selection(ui, "client", ui.get_create_minecraft().as_ref());
     apply_minecraft_selection(ui, "server", ui.get_create_server_minecraft().as_ref());
+    request_unlisted_loader_builds(ui, "client");
+    request_unlisted_loader_builds(ui, "server");
+}
+
+/// Asks for the builds of a loader chosen while the release was still blank,
+/// which had nothing to list them for until the release list arrived.
+///
+/// Only for the dialog on screen: a closed dialog keeps its last form, and a
+/// failed request for it would be reported inside whatever is open.
+fn request_unlisted_loader_builds(ui: &AppWindow, form: &str) {
+    let open = if form == "server" {
+        "create-server"
+    } else {
+        "create-instance"
+    };
+    if ui.get_modal() != open {
+        return;
+    }
+    let (loader, minecraft, listed) = if form == "server" {
+        (
+            ui.get_create_server_loader(),
+            ui.get_create_server_minecraft(),
+            ui.get_create_server_loader_versions().row_count(),
+        )
+    } else {
+        (
+            ui.get_create_loader(),
+            ui.get_create_minecraft(),
+            ui.get_create_loader_versions().row_count(),
+        )
+    };
+    if loader != "Vanilla" && !minecraft.is_empty() && listed == 0 {
+        ui.invoke_request_loader_catalog(form.into(), loader, minecraft);
+    }
 }
 
 /// Refreshes the name the dialog suggests for the release and loader currently
@@ -13556,6 +13595,67 @@ mod tests {
         ui.invoke_open_create_linked_server("client".into(), "Client".into());
         assert_eq!(catalog_requests.get(), 2);
         assert_defaults();
+    }
+
+    #[test]
+    fn a_loader_chosen_before_the_release_list_arrives_gets_its_builds_for_the_default_release() {
+        let ui = test_window();
+        let (sender, _receiver) = std::sync::mpsc::channel();
+        register_create_instance_naming(&ui, &sender);
+        let requests: Rc<RefCell<Vec<(String, String, String)>>> = Rc::default();
+        let sink = Rc::clone(&requests);
+        ui.on_request_loader_catalog(move |form, loader, minecraft| {
+            sink.borrow_mut()
+                .push((form.into(), loader.into(), minecraft.into()));
+        });
+
+        let releases = || vec!["1.21.1".to_owned(), "1.20.1".to_owned()];
+        let wanted = |form: &str| (form.to_owned(), "NeoForge".to_owned(), "1.21.1".to_owned());
+
+        ui.invoke_open_create_instance_modal();
+        ui.set_create_loader("NeoForge".into());
+        apply_minecraft_releases(&ui, releases());
+        assert_eq!(*requests.borrow(), [wanted("client")]);
+
+        // The instance dialog is closed now, so its leftover loader is not asked
+        // for again when the server dialog's releases arrive.
+        ui.invoke_open_create_server();
+        ui.set_create_server_loader("NeoForge".into());
+        apply_minecraft_releases(&ui, releases());
+        assert_eq!(*requests.borrow(), [wanted("client"), wanted("server")]);
+    }
+
+    #[test]
+    fn a_loader_whose_builds_are_listed_is_not_asked_for_again_when_the_releases_reload() {
+        let ui = test_window();
+        let requests = Rc::new(Cell::new(0_u32));
+        let counter = Rc::clone(&requests);
+        ui.on_request_loader_catalog(move |_, _, _| counter.set(counter.get() + 1));
+        ui.set_modal("create-instance".into());
+        ui.set_create_minecraft("1.21.1".into());
+        ui.set_create_loader("NeoForge".into());
+        ui.set_create_loader_version("21.1.1".into());
+        ui.set_create_loader_versions(model(vec![SharedString::from("21.1.1")]));
+
+        apply_minecraft_releases(&ui, vec!["1.21.1".to_owned(), "1.20.1".to_owned()]);
+
+        assert_eq!(requests.get(), 0);
+    }
+
+    #[test]
+    fn a_build_list_is_not_requested_for_a_release_that_is_not_chosen_yet() {
+        let ui = test_window();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        register_catalog_actions(&ui, &sender);
+
+        ui.invoke_request_loader_catalog("client".into(), "NeoForge".into(), "".into());
+        assert!(receiver.try_recv().is_err());
+
+        ui.invoke_request_loader_catalog("client".into(), "NeoForge".into(), "1.21.1".into());
+        assert!(matches!(
+            receiver.try_recv(),
+            Ok(Command::LoadLoaderVersions { .. })
+        ));
     }
 
     #[test]
