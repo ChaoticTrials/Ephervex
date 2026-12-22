@@ -2240,6 +2240,7 @@ fn stamp_host_lifecycle(ui: &AppWindow, lifecycle: &HostLifecycle) {
         });
     }
     stamp_rows(&views, |view: &mut HostView| lifecycle.stamp_pair(view));
+    stamp_new_instances(ui);
 }
 
 /// Ends a pair start the worker settled, in every view of both sides.
@@ -2289,6 +2290,34 @@ fn stamp_open_hosts(ui: &AppWindow) {
         std::mem::replace(&mut row.open, now) != now
     };
     stamp_rows(&ui.get_listed_servers(), stamp_server);
+    stamp_new_instances(ui);
+}
+
+/// Records the instances a pane shows or a launch has started, and takes the
+/// new mark off every recorded one.
+fn stamp_new_instances(ui: &AppWindow) {
+    let recorded = ui.get_seen_instances();
+    let mut seen: HashSet<SharedString> = recorded.iter().collect();
+    let known = seen.len();
+    seen.extend(
+        ui.get_host_views()
+            .iter()
+            .filter(|view| view.kind == "client")
+            .map(|view| view.id),
+    );
+    seen.extend(
+        ui.get_instances()
+            .iter()
+            .filter(|row| row.launching || row.can_kill)
+            .map(|row| row.id),
+    );
+    if seen.len() != known {
+        ui.set_seen_instances(model(seen.iter().cloned().collect()));
+    }
+    stamp_rows(&ui.get_instances(), |row: &mut InstanceRow| {
+        let new = row.newly_created && !seen.contains(&row.id);
+        std::mem::replace(&mut row.newly_created, new) != new
+    });
 }
 
 /// How many creations are in progress, from what the window lists.
@@ -11673,6 +11702,7 @@ fn listed_instance(
     item: crate::presentation::InstancePresentation,
     groups: &[ephervex_core::InstanceGroup],
     now: chrono::DateTime<chrono::Utc>,
+    new_since: chrono::DateTime<chrono::Utc>,
 ) -> Listed {
     let group = item.facts.group.as_ref();
     let group_index = group
@@ -11766,6 +11796,7 @@ fn listed_instance(
         .into(),
         last_run: last_run.into(),
         open: false,
+        newly_created: item.last_launched_at.is_none() && item.facts.created_at >= new_since,
     };
     Listed {
         row,
@@ -11792,7 +11823,7 @@ fn apply_instance_snapshot(
     );
     let listed = instances
         .into_iter()
-        .map(|item| listed_instance(item, &groups, now))
+        .map(|item| listed_instance(item, &groups, now, list.since()))
         .collect::<Vec<_>>();
     let all_rows = list.replace(ui, listed, groups, sort, order);
     // The list a pending reveal was waiting for. Cleared whether or not the
@@ -20818,7 +20849,7 @@ mod tests {
         record.issue_link = Some("https://example.com/issues/7".to_owned());
         let item = crate::presentation::InstancePresentation::from_record(&record, 0, 0, None, []);
 
-        let row = listed_instance(item, &[], chrono::Utc::now()).row;
+        let row = listed_instance(item, &[], chrono::Utc::now(), chrono::Utc::now()).row;
 
         assert_eq!(row.issue_link, "https://example.com/issues/7");
         assert!(
@@ -20843,7 +20874,7 @@ mod tests {
             let item =
                 crate::presentation::InstancePresentation::from_record(&record, 0, 0, None, []);
 
-            let row = listed_instance(item, &[], chrono::Utc::now()).row;
+            let row = listed_instance(item, &[], chrono::Utc::now(), chrono::Utc::now()).row;
 
             assert_eq!(row.issue_link, "", "{link}");
         }
@@ -20867,7 +20898,7 @@ mod tests {
         item.case.set_note("Only when full").expect("note");
         item.case.count_reproduced();
 
-        let row = listed_instance(item, &[], chrono::Utc::now()).row;
+        let row = listed_instance(item, &[], chrono::Utc::now(), chrono::Utc::now()).row;
 
         assert_eq!(row.case_done, 1);
         assert_eq!(row.case_note, "Only when full");
@@ -28146,6 +28177,71 @@ mod tests {
         assert!(servers[0].state_line.starts_with(servers[0].state.as_str()));
         assert!(servers[0].state_line.ends_with(servers[0].address.as_str()));
         assert_eq!(servers[0].last_run, "");
+    }
+
+    #[test]
+    fn a_new_instance_stays_marked_until_a_pane_shows_it_or_it_starts() {
+        let ui = test_window();
+        let workspace = test_workspace(&ui);
+        let mut list = InstanceListState::default();
+        let made = |name: &str, age: chrono::TimeDelta, launched: bool| {
+            let mut record = crate::presentation::samples::client_record(
+                ephervex_model::StorageClass::Temporary,
+                ephervex_model::LoaderSelection::vanilla(),
+            );
+            record.name = name.to_owned();
+            record.created_at = chrono::Utc::now() - age;
+            record.last_launched_at = launched.then(chrono::Utc::now);
+            crate::presentation::InstancePresentation::from_record(&record, 0, 0, None, [])
+        };
+        let instances = vec![
+            made("Older", chrono::TimeDelta::days(1), false),
+            made("Opened", chrono::TimeDelta::zero(), false),
+            made("Started", chrono::TimeDelta::zero(), false),
+            made("Launched", chrono::TimeDelta::zero(), true),
+        ];
+        let mut apply = |ui: &AppWindow| {
+            let rows = apply_instance_snapshot(
+                ui,
+                instances.clone(),
+                Vec::new(),
+                ephervex_core::InstanceSort::default(),
+                ephervex_core::VersionOrder::default(),
+                &mut list,
+                &mut workspace.home.borrow_mut(),
+            );
+            workspace.state.borrow_mut().set_rows(rows, Vec::new());
+        };
+        let marked = |ui: &AppWindow| {
+            let mut names: Vec<String> = ui
+                .get_instances()
+                .iter()
+                .filter(|row| row.newly_created)
+                .map(|row| row.name.to_string())
+                .collect();
+            names.sort();
+            names
+        };
+        let id_of = |ui: &AppWindow, name: &str| {
+            let row = ui.get_instances().iter().find(|row| row.name == name);
+            backend::parse_instance_id(row.expect("row").id.as_str()).expect("an id")
+        };
+        apply(&ui);
+        assert_eq!(marked(&ui), ["Opened", "Started"]);
+
+        let opened = InstalledHost::Instance(id_of(&ui, "Opened"));
+        workspace.open(&ui, opened, Surface::Overview);
+        assert_eq!(marked(&ui), ["Started"]);
+
+        let mut lifecycle = HostLifecycle::default();
+        lifecycle.begin_launch(id_of(&ui, "Started"));
+        stamp_host_lifecycle(&ui, &lifecycle);
+        assert!(marked(&ui).is_empty());
+
+        // Closing the pane and listing again does not bring a mark back.
+        workspace.close(&ui);
+        apply(&ui);
+        assert!(marked(&ui).is_empty());
     }
 
     #[test]

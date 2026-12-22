@@ -104,6 +104,8 @@ export struct InstanceRow {
     // Launch was pressed and the game is not running yet, so no Launch of
     // this instance is offered again until the launch ends.
     launching: bool,
+    // Made since the launcher opened, and not yet shown in a pane or started.
+    newly-created: bool,
     favorite: bool,
     // The group the instance is in, both empty when it is in none.
     group-id: string,

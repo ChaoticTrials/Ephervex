@@ -2484,6 +2484,8 @@ gui-host-card-servers = { $count ->
     [one] server
    *[other] { $count } servers
 }
+# The star on the card of an instance made just now.
+gui-host-card-new = New instance
 # The state line of a host that is still being created.
 gui-host-card-building = Building
 gui-host-card-building-percent = Building { $value }%

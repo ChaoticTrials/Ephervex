@@ -3,7 +3,7 @@
 import { Outlined, Plate } from "../components/surface.slint";
 import { Chip, FavoriteToggle, IconButton, Pill, StateTone } from "../components/controls.slint";
 import { ContextTouchArea, PopupMenu } from "../components/menus.slint";
-import { ElidedHeading } from "../components/text.slint";
+import { ElidedHeading, HoverNote } from "../components/text.slint";
 import { GuiI18n } from "../globals.slint";
 import { InstanceRow, MenuRow, PendingEntityRow, ServerRow } from "../models.slint";
 import { Theme } from "../theme.slint";
@@ -22,6 +22,31 @@ export global HostStrip {
     }
 }
 
+// The star beside the name of an instance made just now. A press on it opens
+// the host, as one on the name does.
+component NewMark inherits Rectangle {
+    callback pressed();
+    callback context-requested(x: length, y: length);
+    width: 16px;
+    height: 16px;
+    accessible-role: AccessibleRole.text;
+    accessible-label: GuiI18n.text("gui-host-card-new");
+    // Four points, so it is not taken for the favorite star.
+    Image {
+        width: parent.width;
+        height: parent.height;
+        source: @image-url("../../../../assets/icons/sparkle.svg");
+        image-fit: contain;
+        colorize: Theme.accent;
+    }
+    area := ContextTouchArea {
+        mouse-cursor: MouseCursor.pointer;
+        clicked => { root.pressed(); }
+        context-requested(x, y) => { root.context-requested(x, y); }
+    }
+    HoverNote { text: root.accessible-label; hovered: area.has-hover; pointer-x: area.mouse-x; pointer-y: area.mouse-y; }
+}
+
 // What every list card shares: the state strip, the name with its group and
 // favorite star, the version chips, and a line for the host's state.
 //
@@ -35,6 +60,7 @@ export component HostCardFace inherits Rectangle {
     // A card that is not a host yet has no star to press.
     in property <bool> favorable: true;
     in property <bool> favorite;
+    in property <bool> newly-created: false;
     in property <string> group-name;
     in property <int> group-tone;
     in property <string> minecraft;
@@ -104,6 +130,13 @@ export component HostCardFace inherits Rectangle {
                 height: max(26px, title.preferred-height);
                 spacing: 6px;
                 alignment: stretch;
+                if root.newly-created : VerticalLayout {
+                    alignment: center;
+                    NewMark {
+                        pressed => { root.title-pressed(); }
+                        context-requested(x, y) => { root.menu-requested(x, y); }
+                    }
+                }
                 title := ElidedHeading {
                     text: root.name;
                     font-size: Theme.card-title-size;
@@ -304,6 +337,7 @@ export component ClientCard inherits HostCardFace {
         || root.item.state-kind == "running" || root.item.state-kind == "starting" || root.item.state-kind == "orphaned";
     accessible-role: button;
     accessible-label: root.item.name;
+    accessible-description: root.item.newly-created ? GuiI18n.text("gui-host-card-new") : "";
     accessible-action-default => { root.open-requested(root.item.id); }
     function open-menu(x: length, y: length) {
         root.menu-x = x;
@@ -318,6 +352,7 @@ export component ClientCard inherits HostCardFace {
     }
     name: root.item.name;
     favorite: root.item.favorite;
+    newly-created: root.item.newly-created;
     group-name: root.item.group-name;
     group-tone: root.item.group-tone;
     minecraft: root.item.minecraft;

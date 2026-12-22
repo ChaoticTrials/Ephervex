@@ -363,6 +363,34 @@ fn the_problem_badge_sits_on_the_top_right_corner_and_only_when_there_are_proble
 }
 
 #[test]
+fn a_new_instance_is_marked_beside_its_name_until_the_row_drops_the_mark() {
+    let ui = card_probe(1.0);
+    let label = lookup("gui-host-card-new");
+    let marks = |ui: &CardProbe| ElementHandle::find_by_accessible_label(ui, &label).count();
+    assert_eq!(marks(&ui), 0);
+    let mut row = client("alpha", "Alpha");
+    row.newly_created = true;
+    ui.set_client_a(row.clone());
+    assert_eq!(marks(&ui), 1);
+    let mark = ElementHandle::find_by_accessible_label(&ui, &label)
+        .next()
+        .expect("the mark");
+    assert_eq!(mark.accessible_role(), Some(AccessibleRole::Text));
+    // A press on the mark opens the host, as one on the name does.
+    let at = mark.absolute_position();
+    let size = mark.size();
+    render(&ui);
+    click(
+        &ui,
+        LogicalPosition::new(at.x + size.width / 2.0, at.y + size.height / 2.0),
+    );
+    assert_eq!(ui.get_opened(), "alpha");
+    row.newly_created = false;
+    ui.set_client_a(row);
+    assert_eq!(marks(&ui), 0);
+}
+
+#[test]
 fn the_strip_follows_the_state_of_the_host() {
     let ui = card_probe(1.0);
     let strip_of = |ui: &CardProbe| {

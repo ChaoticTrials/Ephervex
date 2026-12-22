@@ -1029,6 +1029,9 @@ export component AppWindow inherits Window {
     // has arrived, and by then the request has to still name what it was
     // for.
     in-out property <string> pending-reveal-instance;
+    // The instances a pane has shown or a launch has started, whose cards no
+    // longer mark them as new.
+    in-out property <[string]> seen-instances;
     callback install-mod(string, string, string, string);
     callback install-server-mod(string, string, string, string, [string]);
     callback submit-create-instance(string, string, string, string, bool, string, bool, string, string, string, bool);

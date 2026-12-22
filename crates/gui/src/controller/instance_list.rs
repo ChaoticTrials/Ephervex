@@ -108,8 +108,9 @@ struct WrittenOptions {
     sort: Vec<String>,
 }
 
-#[derive(Default)]
 pub(super) struct InstanceListState {
+    /// Instances made from this moment on are marked as new.
+    since: chrono::DateTime<chrono::Utc>,
     listed: Vec<Listed>,
     groups: Vec<InstanceGroup>,
     sort: InstanceSort,
@@ -119,6 +120,21 @@ pub(super) struct InstanceListState {
     /// Position 0 is any group and position 1 is ungrouped.
     group_options: Vec<GroupFilter>,
     written: WrittenOptions,
+}
+
+impl Default for InstanceListState {
+    fn default() -> Self {
+        Self {
+            since: chrono::Utc::now(),
+            listed: Vec::new(),
+            groups: Vec::new(),
+            sort: InstanceSort::default(),
+            order: VersionOrder::default(),
+            minecraft_options: Vec::new(),
+            group_options: Vec::new(),
+            written: WrittenOptions::default(),
+        }
+    }
 }
 
 fn labels(ids: &[&str]) -> Vec<String> {
@@ -138,6 +154,10 @@ fn push_options(
 }
 
 impl InstanceListState {
+    pub(super) const fn since(&self) -> chrono::DateTime<chrono::Utc> {
+        self.since
+    }
+
     /// Takes the newest instances, keeps every choice that still exists, and
     /// shows the list. Returns every instance's row in storage order, before
     /// any filter, which is what the workspace is given.
