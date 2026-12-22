@@ -18,6 +18,7 @@ mod combo_selection;
 mod create_instance_dialog;
 mod create_server_dialog;
 mod dialog_bottom_spacing;
+mod dialog_header_band;
 mod disabled_control_reasons;
 mod disabled_mods_deletion;
 mod disk_usage_view;

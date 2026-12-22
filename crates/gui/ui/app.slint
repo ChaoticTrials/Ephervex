@@ -3022,17 +3022,15 @@ export component AppWindow inherits Window {
             // A header in the color of what is being made, for the dialogs
             // that make something.
             if root.modal == "create-instance" || root.modal == "create-server" || root.modal == "add-mods" : Rectangle {
+                // Inside the outline, so the top corners follow its inner curve.
+                property <length> radius: max(0px, Theme.dialog-radius - Theme.strong-border-width);
                 x: Theme.strong-border-width;
                 y: Theme.strong-border-width;
                 width: parent.width - 2 * Theme.strong-border-width;
                 height: 22px + title-row.preferred-height + 13px - Theme.strong-border-width;
-                clip: true;
-                Rectangle {
-                    width: parent.width;
-                    height: parent.height + Theme.dialog-radius;
-                    border-radius: Theme.dialog-radius;
-                    background: root.modal == "create-server" ? Theme.state-stopped : root.modal == "add-mods" ? Theme.state-running : Theme.background;
-                }
+                border-top-left-radius: self.radius;
+                border-top-right-radius: self.radius;
+                background: root.modal == "create-server" ? Theme.state-stopped : root.modal == "add-mods" ? Theme.state-running : Theme.background;
             }
             modal-body := VerticalLayout { padding: 22px; spacing: 13px;
                 title-row := HorizontalLayout { cross-axis-alignment: center; spacing: 12px; // A name or a version is long and unpredictable, so those titles stay in the body face and elide.
