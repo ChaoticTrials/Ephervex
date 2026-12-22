@@ -136,6 +136,16 @@ pub fn create_client_with_library_and_dependent(
     Ok(record)
 }
 
+/// Holds a client the way a running launch of it does, until the lock drops.
+pub fn hold_client_launch(
+    app: &App,
+    id: ephervex_model::InstanceId,
+) -> CoreResult<ephervex_storage::LaunchLock> {
+    Ok(ephervex_storage::LaunchLock::acquire(
+        &app.client(id)?.root,
+    )?)
+}
+
 /// A storage cleanup plan with these items, as a frontend shows one for review.
 ///
 /// It lists what it was given and removes nothing: a plan core makes carries

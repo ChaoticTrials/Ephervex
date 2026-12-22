@@ -68,7 +68,18 @@ use crate::server_statistics_view::ServerStatisticsData;
 use crate::settings_drafts::SettingsSave;
 use crate::workspace_layout::PaneId;
 
-type CancellationRegistry = Arc<Mutex<HashMap<String, CancellationToken>>>;
+/// The runs that can be canceled, by the key a frontend addresses them with.
+///
+/// Launches of one instance can share a key until all but one of them is
+/// refused, so a key holds a token for each.
+type CancellationRegistry = Arc<Mutex<HashMap<String, Vec<HeldCancellation>>>>;
+
+#[derive(Debug, Clone)]
+struct HeldCancellation {
+    /// Which launch filed the token, or `None` for a key only one run can have.
+    launch: Option<u64>,
+    token: CancellationToken,
+}
 
 /// Which dialog is asking for a published server archive.
 ///
@@ -2998,9 +3009,12 @@ enum RestartOutcome {
 ///
 /// Runtime only, and holding nothing secret: an account is named by reference,
 /// and its credentials stay where every launch reads them from. A launch this
-/// run did not start, one made alongside another, and one made by Launch &
-/// Connect are not here, so none of them can be restarted.
-type RunningLaunches = Arc<Mutex<HashMap<InstanceId, RunningLaunch>>>;
+/// run did not start and one made alongside another are not here, so neither
+/// can be restarted.
+///
+/// An instance has more than one only until the others are refused. The oldest
+/// comes first and is the one a restart acts on.
+type RunningLaunches = Arc<Mutex<HashMap<InstanceId, Vec<RunningLaunch>>>>;
 
 #[derive(Debug, Clone)]
 struct RunningLaunch {
@@ -3009,6 +3023,8 @@ struct RunningLaunch {
     /// The server the game was launched straight into, which a restart
     /// joins again without starting it.
     connect: Option<ConnectionTarget>,
+    /// Stops this launch, whichever others share its key.
+    cancel: CancellationToken,
     /// Becomes true once the launch has returned: the game has exited and its
     /// lock is released, which is what a restart waits for.
     finished: tokio::sync::watch::Receiver<bool>,
@@ -3024,20 +3040,19 @@ fn register_launch(
     instance: InstanceId,
     account: Option<String>,
     connect: Option<ConnectionTarget>,
+    cancel: &CancellationToken,
 ) -> (u64, tokio::sync::watch::Sender<bool>) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let generation = NEXT.fetch_add(1, Ordering::Relaxed);
     let (sender, finished) = tokio::sync::watch::channel(false);
     if let Ok(mut entries) = launches.lock() {
-        entries.insert(
-            instance,
-            RunningLaunch {
-                generation,
-                account,
-                connect,
-                finished,
-            },
-        );
+        entries.entry(instance).or_default().push(RunningLaunch {
+            generation,
+            account,
+            connect,
+            cancel: cancel.clone(),
+            finished,
+        });
     }
     let _ = events.send(Event::LaunchContext {
         instance,
@@ -3052,16 +3067,18 @@ fn unregister_launch(
     instance: InstanceId,
     generation: u64,
 ) {
-    let removed = launches.lock().is_ok_and(|mut entries| {
-        let ours = entries
-            .get(&instance)
-            .is_some_and(|entry| entry.generation == generation);
-        if ours {
+    let last = launches.lock().is_ok_and(|mut entries| {
+        let Some(held) = entries.get_mut(&instance) else {
+            return false;
+        };
+        held.retain(|launch| launch.generation != generation);
+        let last = held.is_empty();
+        if last {
             entries.remove(&instance);
         }
-        ours
+        last
     });
-    if removed {
+    if last {
         let _ = events.send(Event::LaunchContext {
             instance,
             restartable: false,
@@ -6073,12 +6090,8 @@ fn run_worker(
                         let running = launches
                             .lock()
                             .ok()
-                            .and_then(|entries| entries.get(&instance).cloned());
-                        let token = cancellations
-                            .lock()
-                            .ok()
-                            .and_then(|entries| entries.get(&launch_key(instance, None)).cloned());
-                        let (Some(running), Some(token)) = (running, token) else {
+                            .and_then(|entries| entries.get(&instance)?.first().cloned());
+                        let Some(running) = running else {
                             refused("gui-restart-client-unavailable");
                             continue;
                         };
@@ -6100,7 +6113,6 @@ fn run_worker(
                                 entity,
                                 request,
                                 running,
-                                token,
                             },
                             in_flight,
                         );
@@ -10320,23 +10332,30 @@ fn spawn_launch(
             // Canceling is what stops a game: the supervising task kills the
             // child and then waits for its real exit, so the instance's lock is
             // released rather than left claiming a process that is gone.
-            let killing = Arc::clone(&cancellations);
             // Keyed by the launch rather than by the instance: one instance can
             // hold two, and a single key would let stopping either stop both.
-            let cancellation_key = launch_key(instance, additional.as_deref());
-            hold_cancellation(&killing, cancellation_key.clone(), &cancel);
+            let held = LaunchCancellation::hold(
+                &cancellations,
+                launch_key(instance, additional.as_deref()),
+                &cancel,
+            );
             let event_sender = events.clone();
             let entity_for_events = entity.clone();
             let paths_for_events = paths.clone();
-            let observed_operation = Arc::new(Mutex::new(None::<String>));
-            let forwarded_operation = Arc::clone(&observed_operation);
-            let forwarded_cancellations = Arc::clone(&cancellations);
+            let forwarded_operation = Arc::clone(&held.operation);
             let forwarded_token = cancel.clone();
             // Only an exclusive launch can be restarted: it is the one the
             // instance's own Stop and Restart act on.
-            let registered = additional
-                .is_none()
-                .then(|| register_launch(&launches, &events, instance, account.clone(), connect));
+            let registered = additional.is_none().then(|| {
+                register_launch(
+                    &launches,
+                    &events,
+                    instance,
+                    account.clone(),
+                    connect,
+                    &cancel,
+                )
+            });
             // Whether this launch became the instance's running game, for a
             // restart waiting to find out. The recorded game is the evidence,
             // not the first line it prints.
@@ -10360,7 +10379,7 @@ fn spawn_launch(
                             &event_sender,
                             &entity_for_events,
                             &forwarded_operation,
-                            &forwarded_cancellations,
+                            &cancellations,
                             &forwarded_token,
                             &paths_for_events,
                             event,
@@ -10387,8 +10406,8 @@ fn spawn_launch(
                 if let Some(confirming) = confirming {
                     let _ = confirming.await;
                 }
-                report_launch_result(&events, instance, &entity, &observed_operation, &result);
-                release_launch_cancellation(&killing, &cancellation_key, &observed_operation);
+                report_launch_result(&events, instance, &entity, &held.operation, &result);
+                drop(held);
                 // Announced only after everything this launch held is
                 // released, so a restart waiting on it cannot start the next
                 // launch while this one still claims the instance.
@@ -10567,8 +10586,6 @@ struct ClientRestart {
     request: u64,
     /// The launch being replaced, and the request it was made with.
     running: RunningLaunch,
-    /// What stops it: the same token its own Stop cancels.
-    token: CancellationToken,
 }
 
 /// Reports a restart's stage to every view of the host and to the activity
@@ -10682,7 +10699,6 @@ fn spawn_client_restart(
         entity,
         request,
         running,
-        token,
     } = restart;
     spawn_detached(
         paths.clone(),
@@ -10693,7 +10709,7 @@ fn spawn_client_restart(
             let stage = restart_stage_reporter(&events, host, request, &entity);
             let mut finished = running.finished.clone();
             let outcome = runtime.block_on(restart_sequence(
-                || token.cancel(),
+                || running.cancel.cancel(),
                 async {
                     let returned =
                         tokio::time::timeout(CLIENT_STOP_WAIT, finished.wait_for(|done| *done))
@@ -11505,7 +11521,8 @@ fn spawn_connect(paths: Paths, events: &Sender<Event>, tracking: LaunchTracking,
                 // A client started this way is running just as much as one
                 // started from the Launch button, so it is stoppable by the same
                 // instance id.
-                hold_cancellation(&cancellations, client.to_string(), &cancel);
+                let held =
+                    LaunchCancellation::hold(&cancellations, launch_key(client, None), &cancel);
                 let refresh_paths = paths.clone();
                 let refresh_events = events.clone();
                 let ready = Arc::clone(&server_ready);
@@ -11515,6 +11532,7 @@ fn spawn_connect(paths: Paths, events: &Sender<Event>, tracking: LaunchTracking,
                 let registered = Arc::new(Mutex::new(None));
                 let registering = Arc::clone(&registered);
                 let registry = Arc::clone(&launches);
+                let registered_token = cancel.clone();
                 let connect_forward = tokio::spawn(async move {
                     while let Some(event) = connect_events.recv().await {
                         let reused = matches!(event, LaunchAndConnectEvent::ReusingServer { .. });
@@ -11529,6 +11547,7 @@ fn spawn_connect(paths: Paths, events: &Sender<Event>, tracking: LaunchTracking,
                                 client,
                                 None,
                                 Some(target),
+                                &registered_token,
                             );
                             if let Ok(mut registered) = registering.lock() {
                                 *registered = Some(entry);
@@ -11606,8 +11625,7 @@ fn spawn_connect(paths: Paths, events: &Sender<Event>, tracking: LaunchTracking,
                 let launch_paths = paths.clone();
                 let launch_event_sender = events.clone();
                 let launch_entity = entity.clone();
-                let launch_operation = Arc::new(Mutex::new(None::<String>));
-                let forwarded_launch_operation = Arc::clone(&launch_operation);
+                let forwarded_launch_operation = Arc::clone(&held.operation);
                 let forwarded_cancellations = Arc::clone(&cancellations);
                 let forwarded_token = cancel.clone();
                 let running_settles = Arc::clone(&settled);
@@ -11701,7 +11719,7 @@ fn spawn_connect(paths: Paths, events: &Sender<Event>, tracking: LaunchTracking,
                 if let Ok(mut settled) = settled.lock() {
                     settled.take();
                 }
-                release_launch_cancellation(&cancellations, &client.to_string(), &launch_operation);
+                drop(held);
                 // As for a plain launch: announced only once everything this
                 // one held is released, so a restart cannot start early.
                 let entry = registered.lock().ok().and_then(|mut entry| entry.take());
@@ -11793,7 +11811,13 @@ impl MicrosoftLoginSlot {
             return None;
         }
         let token = CancellationToken::new();
-        entries.insert(MICROSOFT_LOGIN_KEY.to_owned(), token.clone());
+        entries.insert(
+            MICROSOFT_LOGIN_KEY.to_owned(),
+            vec![HeldCancellation {
+                launch: None,
+                token: token.clone(),
+            }],
+        );
         Some((
             Self {
                 cancellations: Arc::clone(cancellations),
@@ -11812,13 +11836,7 @@ impl Drop for MicrosoftLoginSlot {
 }
 
 fn cancel_microsoft_login(cancellations: &CancellationRegistry) {
-    let token = cancellations
-        .lock()
-        .ok()
-        .and_then(|entries| entries.get(MICROSOFT_LOGIN_KEY).cloned());
-    if let Some(token) = token {
-        token.cancel();
-    }
+    cancel_held(cancellations, MICROSOFT_LOGIN_KEY);
 }
 
 /// Signs in with the device-code flow: the window shows the code and address
@@ -12168,25 +12186,78 @@ fn register_cancellation(
 /// Files a cancellation token under a key a frontend can address it by.
 fn hold_cancellation(cancellations: &CancellationRegistry, key: String, token: &CancellationToken) {
     if let Ok(mut entries) = cancellations.lock() {
-        entries.insert(key, token.clone());
+        entries.insert(
+            key,
+            vec![HeldCancellation {
+                launch: None,
+                token: token.clone(),
+            }],
+        );
     }
 }
 
-/// Drops the token a launch was filed under, by both of its keys.
+/// Cancels every run filed under `key`, and says whether there was one.
+fn cancel_held(cancellations: &CancellationRegistry, key: &str) -> bool {
+    let held = cancellations
+        .lock()
+        .ok()
+        .and_then(|entries| entries.get(key).cloned())
+        .unwrap_or_default();
+    for entry in &held {
+        entry.token.cancel();
+    }
+    !held.is_empty()
+}
+
+/// Holds the token of one launch in the registry and removes it on drop.
 ///
-/// A launch is addressable twice: by the key it was held under, which is what a
+/// A launch is addressable twice: by the key it is held under, which is what a
 /// card's Kill Instance action knows, and by the operation id it turns out to
 /// have, which is what the activity list's Cancel knows. Both go when the launch
-/// ends, and only those: an instance's other launch keeps its own.
-fn release_launch_cancellation(
-    cancellations: &CancellationRegistry,
-    key: &str,
-    observed_operation: &Mutex<Option<String>>,
-) {
-    if let Ok(mut entries) = cancellations.lock() {
-        entries.remove(key);
-        if let Ok(observed) = observed_operation.lock()
-            && let Some(operation) = observed.as_deref()
+/// ends, and only those: another launch keeps its own, even under the same key.
+struct LaunchCancellation {
+    cancellations: CancellationRegistry,
+    key: String,
+    launch: u64,
+    /// The launch's operation id, once its events have named it.
+    operation: Arc<Mutex<Option<String>>>,
+}
+
+impl LaunchCancellation {
+    fn hold(cancellations: &CancellationRegistry, key: String, token: &CancellationToken) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let launch = NEXT.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut entries) = cancellations.lock() {
+            entries
+                .entry(key.clone())
+                .or_default()
+                .push(HeldCancellation {
+                    launch: Some(launch),
+                    token: token.clone(),
+                });
+        }
+        Self {
+            cancellations: Arc::clone(cancellations),
+            key,
+            launch,
+            operation: Arc::default(),
+        }
+    }
+}
+
+impl Drop for LaunchCancellation {
+    fn drop(&mut self) {
+        let Ok(mut entries) = self.cancellations.lock() else {
+            return;
+        };
+        if let Some(held) = entries.get_mut(&self.key) {
+            held.retain(|entry| entry.launch != Some(self.launch));
+            if held.is_empty() {
+                entries.remove(&self.key);
+            }
+        }
+        if let Ok(operation) = self.operation.lock()
+            && let Some(operation) = operation.as_deref()
         {
             entries.remove(operation);
         }
@@ -12297,12 +12368,7 @@ fn host_runtime_data(app: &App, host: InstalledHost) -> CoreResult<HostRuntimeDa
 }
 
 fn cancel_operation(cancellations: &CancellationRegistry, events: &Sender<Event>, id: &str) {
-    let token = cancellations
-        .lock()
-        .ok()
-        .and_then(|entries| entries.get(id).cloned());
-    if let Some(token) = token {
-        token.cancel();
+    if cancel_held(cancellations, id) {
         let _ = events.send(Event::Toast {
             message: lookup("gui-cancellation-requested"),
             error: false,
@@ -12563,34 +12629,25 @@ async fn stop_hosted_launch(
 ///
 /// Canceling the launch is what stops it: the supervising task kills the child
 /// and waits for its real exit, so the instance's own lock is released rather
-/// than left claiming a process that is gone. An instance this launcher did not
-/// start has no token here, and says so rather than pretending to have acted.
+/// than left claiming a process that is gone. Another launch still preparing
+/// under the same key is stopped too, so it cannot start the game afterwards. An
+/// instance this launcher did not start has no token here, and says so rather
+/// than pretending to have acted.
 fn kill_instance(
     cancellations: &CancellationRegistry,
     events: &Sender<Event>,
     instance: InstanceId,
     launch: Option<&str>,
 ) {
-    let key = launch_key(instance, launch);
-    let token = cancellations
-        .lock()
-        .ok()
-        .and_then(|entries| entries.get(&key).cloned());
-    match token {
-        Some(token) => {
-            token.cancel();
-            let _ = events.send(Event::Toast {
-                message: lookup("gui-kill-instance-requested"),
-                error: false,
-            });
-        }
-        None => {
-            let _ = events.send(Event::Toast {
-                message: lookup("gui-kill-instance-unavailable"),
-                error: true,
-            });
-        }
-    }
+    let requested = cancel_held(cancellations, &launch_key(instance, launch));
+    let _ = events.send(Event::Toast {
+        message: lookup(if requested {
+            "gui-kill-instance-requested"
+        } else {
+            "gui-kill-instance-unavailable"
+        }),
+        error: !requested,
+    });
 }
 
 /// One version change, as the thread that carries it out needs it.
@@ -16563,10 +16620,7 @@ mod tests {
     fn canceling_the_microsoft_sign_in_cancels_only_the_waiting_sign_in() {
         let cancellations: CancellationRegistry = Arc::default();
         let other = CancellationToken::new();
-        cancellations
-            .lock()
-            .expect("registry")
-            .insert("unrelated".to_owned(), other.clone());
+        hold_cancellation(&cancellations, "unrelated".to_owned(), &other);
         cancel_microsoft_login(&cancellations);
         assert!(!other.is_cancelled());
 
@@ -17786,7 +17840,14 @@ mod tests {
             address: std::net::IpAddr::from([127, 0, 0, 1]),
             port: std::num::NonZeroU16::new(25565).expect("nonzero port"),
         };
-        register_launch(&launches, &events, instance, None, Some(target));
+        register_launch(
+            &launches,
+            &events,
+            instance,
+            None,
+            Some(target),
+            &CancellationToken::new(),
+        );
 
         assert!(received.try_iter().any(|event| matches!(
             event,
@@ -17796,6 +17857,7 @@ mod tests {
             .lock()
             .expect("launches")
             .remove(&instance)
+            .and_then(|held| held.into_iter().next())
             .expect("registered");
         let again = relaunch(instance, "Repro Client".to_owned(), &running);
         assert_eq!(again.connect, Some(target));
@@ -18363,12 +18425,13 @@ mod tests {
             instance,
             Some("second-account".to_owned()),
             None,
+            &CancellationToken::new(),
         );
         let running = launches
             .lock()
             .expect("registry")
             .get(&instance)
-            .cloned()
+            .and_then(|held| held.first().cloned())
             .expect("the launch is known");
         assert_eq!(
             running.account.as_deref(),
@@ -18410,22 +18473,48 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_launch_cannot_remove_the_one_that_replaced_it() {
-        let launches: RunningLaunches = Arc::new(Mutex::new(HashMap::new()));
-        let (events, _received) = mpsc::channel();
-        let instance = InstanceId::new();
-        let (old, _) = register_launch(&launches, &events, instance, None, None);
-        let (new, _) = register_launch(&launches, &events, instance, None, None);
+    fn a_launch_that_ends_leaves_another_launch_of_the_instance_restartable() {
+        for first_ends in [true, false] {
+            let launches: RunningLaunches = Arc::new(Mutex::new(HashMap::new()));
+            let (events, received) = mpsc::channel();
+            let instance = InstanceId::new();
+            let token = CancellationToken::new();
+            let (first, _) = register_launch(&launches, &events, instance, None, None, &token);
+            let (second, _) = register_launch(&launches, &events, instance, None, None, &token);
+            let (ended, kept) = if first_ends {
+                (first, second)
+            } else {
+                (second, first)
+            };
 
-        unregister_launch(&launches, &events, instance, old);
-        assert_eq!(
-            launches
-                .lock()
-                .expect("registry")
-                .get(&instance)
-                .map(|launch| launch.generation),
-            Some(new)
-        );
+            unregister_launch(&launches, &events, instance, ended);
+
+            let held: Vec<u64> = launches.lock().expect("registry")[&instance]
+                .iter()
+                .map(|launch| launch.generation)
+                .collect();
+            assert_eq!(held, [kept]);
+            assert!(
+                received.try_iter().all(|event| matches!(
+                    event,
+                    Event::LaunchContext {
+                        restartable: true,
+                        ..
+                    }
+                )),
+                "the instance stays restartable while a launch of it is known"
+            );
+
+            unregister_launch(&launches, &events, instance, kept);
+            assert!(launches.lock().expect("registry").is_empty());
+            assert!(matches!(
+                received.try_recv(),
+                Ok(Event::LaunchContext {
+                    restartable: false,
+                    ..
+                })
+            ));
+        }
     }
 
     const WINDOW: Duration = Duration::from_millis(50);
@@ -20985,55 +21074,152 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ending_an_alongside_launch_keeps_the_primary_launch_cancellation() {
-        let instance = ephervex_model::InstanceId::new();
-        let cancellations = CancellationRegistry::default();
-        let primary = CancellationToken::new();
-        let alongside = CancellationToken::new();
-        let primary_key = launch_key(instance, None);
-        let alongside_key = launch_key(instance, Some("second"));
-        hold_cancellation(&cancellations, primary_key.clone(), &primary);
-        hold_cancellation(&cancellations, alongside_key.clone(), &alongside);
-        hold_cancellation(
-            &cancellations,
-            "alongside-operation".to_string(),
-            &alongside,
-        );
-
-        release_launch_cancellation(
-            &cancellations,
-            &alongside_key,
-            &Mutex::new(Some("alongside-operation".to_string())),
-        );
-
-        let entries = cancellations.lock().expect("registry lock");
-        assert!(entries.contains_key(&primary_key));
-        assert!(!entries.contains_key(&alongside_key));
-        assert!(!entries.contains_key("alongside-operation"));
+    /// Files a launch the way its supervising run does, once its operation is
+    /// known.
+    fn held_launch(
+        cancellations: &CancellationRegistry,
+        key: &str,
+        operation: &str,
+    ) -> (LaunchCancellation, CancellationToken) {
+        let token = CancellationToken::new();
+        let held = LaunchCancellation::hold(cancellations, key.to_owned(), &token);
+        hold_cancellation(cancellations, operation.to_owned(), &token);
+        *held.operation.lock().expect("operation") = Some(operation.to_owned());
+        (held, token)
     }
 
     #[test]
-    fn ending_the_primary_launch_keeps_an_alongside_launch_cancellation() {
+    fn ending_a_launch_keeps_the_cancellation_of_every_other_launch_of_the_instance() {
         let instance = ephervex_model::InstanceId::new();
+        let primary = launch_key(instance, None);
+        let alongside = launch_key(instance, Some("second"));
+        for (ended_key, kept_key) in [
+            (&alongside, &primary),
+            (&primary, &alongside),
+            (&primary, &primary),
+        ] {
+            let cancellations = CancellationRegistry::default();
+            let (kept, token) = held_launch(&cancellations, kept_key, "kept-operation");
+            let (ended, _) = held_launch(&cancellations, ended_key, "ended-operation");
+
+            drop(ended);
+
+            {
+                let entries = cancellations.lock().expect("registry lock");
+                assert!(entries.contains_key("kept-operation"));
+                assert!(!entries.contains_key("ended-operation"));
+                assert_eq!(entries[kept_key].len(), 1);
+                assert_eq!(entries.contains_key(ended_key), ended_key == kept_key);
+            }
+            assert!(cancel_held(&cancellations, kept_key));
+            assert!(token.is_cancelled());
+
+            drop(kept);
+            assert!(cancellations.lock().expect("registry lock").is_empty());
+        }
+    }
+
+    /// Starts a second launch of an instance another launch holds, through
+    /// `start`, waits for it to end, and shows Stop still reaches the first.
+    fn a_second_launch_keeps_the_first_one_stoppable(
+        start: impl FnOnce(Paths, &Sender<Event>, LaunchTracking, InstanceId),
+    ) {
+        without_desktop_keyring();
+        let base = tempfile::tempdir().expect("a disposable root");
+        let paths = Paths::rooted_at(base.path());
+        let app = App::open_at(paths.clone()).expect("an app opens");
+        let client = ephervex_core::test_support::create_client_offline(
+            &app,
+            ephervex_core::NewClient::new(
+                "Repro Client",
+                "1.21.1",
+                ephervex_model::LoaderSelection::vanilla(),
+            ),
+        )
+        .expect("a client");
+        let _lock = ephervex_core::test_support::hold_client_launch(&app, client.id)
+            .expect("the first launch holds the instance");
+        let (events, received) = std::sync::mpsc::channel();
         let cancellations = CancellationRegistry::default();
-        let primary = CancellationToken::new();
-        let alongside = CancellationToken::new();
-        let primary_key = launch_key(instance, None);
-        let alongside_key = launch_key(instance, Some("second"));
-        hold_cancellation(&cancellations, primary_key.clone(), &primary);
-        hold_cancellation(&cancellations, alongside_key.clone(), &alongside);
-        hold_cancellation(&cancellations, "primary-operation".to_string(), &primary);
+        let launches = RunningLaunches::default();
+        let first = CancellationToken::new();
+        let _held = LaunchCancellation::hold(&cancellations, launch_key(client.id, None), &first);
+        register_launch(&launches, &events, client.id, None, None, &first);
 
-        release_launch_cancellation(
-            &cancellations,
-            &primary_key,
-            &Mutex::new(Some("primary-operation".to_string())),
+        start(
+            paths,
+            &events,
+            LaunchTracking {
+                cancellations: Arc::clone(&cancellations),
+                launches: Arc::clone(&launches),
+                supervised: SupervisedServers::default(),
+            },
+            client.id,
         );
+        // Every sender but the second launch's own is gone, so the channel
+        // closes once that launch has ended.
+        drop(events);
+        let mut refused = false;
+        loop {
+            match received.recv_timeout(Duration::from_secs(60)) {
+                Ok(Event::LaunchContext { restartable, .. }) => assert!(restartable),
+                Ok(Event::Toast { error, .. }) => refused |= error,
+                Ok(_) => {}
+                Err(error) => {
+                    assert_eq!(
+                        error,
+                        std::sync::mpsc::RecvTimeoutError::Disconnected,
+                        "the second launch ends"
+                    );
+                    break;
+                }
+            }
+        }
+        assert!(refused, "the second launch is refused");
+        assert!(!first.is_cancelled());
+        assert_eq!(launches.lock().expect("registry")[&client.id].len(), 1);
 
-        let entries = cancellations.lock().expect("registry lock");
-        assert!(!entries.contains_key(&primary_key));
-        assert!(!entries.contains_key("primary-operation"));
-        assert!(entries.contains_key(&alongside_key));
+        let (events, _received) = std::sync::mpsc::channel();
+        kill_instance(&cancellations, &events, client.id, None);
+        assert!(first.is_cancelled(), "Stop still ends the first launch");
+    }
+
+    #[test]
+    fn a_refused_launch_keeps_the_running_one_stoppable() {
+        a_second_launch_keeps_the_first_one_stoppable(|paths, events, tracking, instance| {
+            spawn_launch(
+                paths,
+                events,
+                tracking.cancellations,
+                tracking.launches,
+                ClientLaunch {
+                    instance,
+                    entity: "Repro Client".to_owned(),
+                    account: None,
+                    additional: None,
+                    connect: None,
+                },
+                None,
+                None,
+            );
+        });
+    }
+
+    #[test]
+    fn a_launch_and_connect_that_cannot_start_keeps_the_running_launch_stoppable() {
+        a_second_launch_keeps_the_first_one_stoppable(|paths, events, tracking, client| {
+            spawn_connect(
+                paths,
+                events,
+                tracking,
+                ConnectRun {
+                    client,
+                    server: ServerId::new(),
+                    entity: "Repro Client".to_owned(),
+                    server_name: "Repro Server".to_owned(),
+                    pair: None,
+                },
+            );
+        });
     }
 }
