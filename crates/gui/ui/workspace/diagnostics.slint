@@ -4,6 +4,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import { AppButton, BusySpinner, Pill, Toggle } from "../components/controls.slint";
+import { CardScroll } from "../components/surface.slint";
 import { JavaChoiceItem } from "java-choice.slint";
 import { BodyText, DisplayHeading, Divider, Heading, SectionTitle } from "../components/text.slint";
 import { GuiI18n } from "../globals.slint";
@@ -42,11 +43,12 @@ export component DiagnosticBundlePanel inherits VerticalLayout {
         border-width: Theme.strong-border-width;
         border-color: Theme.border-strong;
         background: Theme.background;
-        height: min(300px, part-list.preferred-height + 2px);
-        ScrollView {
-            content-width: self.width;
+        height: min(300px, part-list.preferred-height + 18px);
+        CardScroll {
+            inset: 8px;
             part-list := VerticalLayout {
-                padding: 8px;
+                padding-left: 8px;
+                padding-right: 8px;
                 spacing: 6px;
                 alignment: start;
                 for part in root.parts : HorizontalLayout {

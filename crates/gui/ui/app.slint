@@ -13,7 +13,7 @@ import "fonts/IBMPlexMono-Medium.ttf";
 import "fonts/IBMPlexMono-SemiBold.ttf";
 import { ChoiceBar, ChoiceBox, IndexComboBox, ValueComboBox } from "components/selection.slint";
 import { HostIcon } from "components/artwork.slint";
-import { Outlined, Panel, Plate, Scrim } from "components/surface.slint";
+import { CardRowFill, CardScroll, Outlined, Panel, Plate, Scrim } from "components/surface.slint";
 import {
     AppButton,
     BusySpinner,
@@ -2347,16 +2347,20 @@ export component AppWindow inherits Window {
                                     }
                                     SectionHeading { title: GuiI18n.text("gui-third-party-software"); detail: root.third-party-error == "" ? root.third-party-summary : ""; }
                                     if root.third-party-error != "" : BodyText { text: root.third-party-error; color: Theme.danger; wrap: word-wrap; }
-                                    SettingsGroup {
+                                    license-group := SettingsGroup {
                                         ListView {
                                             height: min(max(200px, root.height - 540px), root.third-party-packages.length * Theme.license-row-height + 2 * Theme.strong-border-width);
                                             for package[index] in root.third-party-packages : Rectangle {
                                                 height: Theme.license-row-height;
-                                                background: license-touch.has-hover ? Theme.elevated : transparent;
+                                                // The group clips square inside its outline.
+                                                property <length> card-offset: self.absolute-position.y - license-group.absolute-position.y - Theme.strong-border-width;
+                                                property <length> card-width: license-group.width - 2 * Theme.strong-border-width;
+                                                property <length> card-height: license-group.height - 2 * Theme.strong-border-width;
+                                                CardRowFill { fill: license-touch.has-hover ? Theme.elevated : transparent; card-width: parent.card-width; card-height: parent.card-height; offset: parent.card-offset; }
                                                 accessible-role: button;
                                                 accessible-label: package.name + " " + package.version;
                                                 accessible-action-default => { root.third-party-open = index; root.modal = "third-party"; }
-                                                if self.y > 0px : Rectangle { y: 0px; height: 1px; background: Theme.border; }
+                                                if self.y > 0px : CardRowFill { y: 0px; height: 1px; fill: Theme.border; card-width: parent.card-width; card-height: parent.card-height; offset: parent.card-offset; }
                                                 KeyboardFocus { width: parent.width; height: parent.height; ring-radius: Theme.small-radius; activated => { root.third-party-open = index; root.modal = "third-party"; } }
                                                 license-touch := TouchArea { mouse-cursor: pointer; clicked => { root.third-party-open = index; root.modal = "third-party"; } }
                                                 HorizontalLayout { padding-left: 18px; padding-right: 18px; spacing: 10px;
@@ -2758,7 +2762,7 @@ export component AppWindow inherits Window {
                                     // would hide the report rather than narrow it.
                                     if log-view.mode == "crashes" : HorizontalLayout { spacing: 10px;
                                         DiagnosticFileList { items: log-view.files; selected: log-view.file; crash: true; opened(name) => { root.log-open-file(pane.id, name); } }
-                                        Rectangle { horizontal-stretch: 1; background: Theme.well; border-radius: Theme.card-radius; border-width: Theme.strong-border-width; border-color: Theme.border-strong; VerticalLayout { if log-view.report == "" : EmptyState { icon: @image-url("../../../assets/icons/nav-logs.svg"); title: GuiI18n.text("gui-no-file-open"); message: GuiI18n.text("gui-no-file-open-detail"); } if log-view.report != "" : SelectableText { text: log-view.report; font-size: root.technical-text-size * 1px; } if log-view.report != "" : AppButton { text: GuiI18n.text("gui-copy"); clicked => { root.copy-text(log-view.report); } } } }
+                                        Rectangle { horizontal-stretch: 1; background: Theme.well; border-radius: Theme.card-radius; border-width: Theme.strong-border-width; border-color: Theme.border-strong; VerticalLayout { if log-view.report == "" : EmptyState { icon: @image-url("../../../assets/icons/nav-logs.svg"); title: GuiI18n.text("gui-no-file-open"); message: GuiI18n.text("gui-no-file-open-detail"); } if log-view.report != "" : VerticalLayout { padding: 6px; SelectableText { text: log-view.report; font-size: root.technical-text-size * 1px; } } if log-view.report != "" : AppButton { text: GuiI18n.text("gui-copy"); clicked => { root.copy-text(log-view.report); } } } }
                                     }
                                 }
                                 if host.available && host.kind == "server" && pane.surface == "Overview" : ScrollView { content-width: self.visible-width; server-overview := VerticalLayout { alignment: start; x: 0px; y: 0px; width: min(parent.width, 980px); spacing: 12px; padding-left: Theme.lift-room; padding-top: Theme.lift-room; padding-right: Theme.shadow-room; padding-bottom: Theme.shadow-room; property <bool> narrow: self.width < 620px; Heading { text: GuiI18n.text("gui-dedicated-server"); overflow: elide; } BodyText { text: host.server.state-detail; wrap: word-wrap; }
@@ -3630,7 +3634,7 @@ export component AppWindow inherits Window {
                     if root.mod-versions.length > 0 : Text { text: GuiI18n.text("gui-mod-compatible-versions"); color: Theme.text-secondary; font-size: Theme.label-size; }
                     if root.mod-versions.length > 0 : Rectangle {
                         vertical-stretch: 1; border-radius: Theme.card-radius; border-width: Theme.strong-border-width; border-color: Theme.border-strong; background: Theme.background;
-                        ScrollView { content-width: self.width; VerticalLayout { padding: 6px; spacing: 4px;
+                        CardScroll { inset: 6px; VerticalLayout { padding-left: 6px; padding-right: 6px; spacing: 4px;
                             for entry in root.mod-versions : Rectangle {
                                 height: 46px; border-radius: Theme.small-radius;
                                 border-width: entry.version-id == root.mod-action-selected ? Theme.selection-outline-width : Theme.strong-border-width;
@@ -3712,7 +3716,7 @@ export component AppWindow inherits Window {
                     BodyText { text: GuiI18n.text("gui-mod-acquire-watching"); color: Theme.text-muted; wrap: word-wrap; }
                     Rectangle {
                         vertical-stretch: 1; border-radius: Theme.card-radius; border-width: Theme.strong-border-width; border-color: Theme.border-strong; background: Theme.background;
-                        ScrollView { content-width: self.width; VerticalLayout { alignment: start; padding: 6px; spacing: 6px;
+                        CardScroll { inset: 6px; VerticalLayout { alignment: start; padding-left: 6px; padding-right: 6px; spacing: 6px;
                             for item in root.mod-acquisition-items : Rectangle {
                                 height: 58px; border-radius: Theme.card-radius; border-width: Theme.strong-border-width; border-color: Theme.border-strong; background: Theme.surface;
                                 HorizontalLayout { padding: 8px; spacing: 8px;
@@ -3738,7 +3742,7 @@ export component AppWindow inherits Window {
                         // Sized to its own content so that the linked-server
                         // list beside it is not squeezed by an empty box.
                         vertical-stretch: 1; max-height: root.mod-removal-dependencies.length * 24px + 18px; border-radius: Theme.card-radius; border-width: Theme.strong-border-width; border-color: Theme.border-strong; background: Theme.background;
-                        ScrollView { content-width: self.width; VerticalLayout { alignment: start; padding: 9px; spacing: 4px; for name in root.mod-removal-dependencies : Text { text: name; color: Theme.text-secondary; font-size: Theme.label-size; height: 20px; overflow: elide; } } }
+                        CardScroll { inset: 9px; VerticalLayout { alignment: start; padding-left: 9px; padding-right: 9px; spacing: 4px; for name in root.mod-removal-dependencies : Text { text: name; color: Theme.text-secondary; font-size: Theme.label-size; height: 20px; overflow: elide; } } }
                     }
                     if root.mod-removal-dependencies.length == 0 && !root.mod-removal-unprovable : BodyText { text: GuiI18n.text("gui-mod-remove-no-dependencies"); color: Theme.text-muted; wrap: word-wrap; }
                     if root.mod-removal-unprovable : BodyText { text: GuiI18n.text("gui-mod-remove-dependencies-unprovable"); color: Theme.text-muted; wrap: word-wrap; }

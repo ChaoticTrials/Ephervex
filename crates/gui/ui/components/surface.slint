@@ -1,5 +1,6 @@
 // Surfaces: the face with a hard offset shadow and the grid drawn over the window floor.
 
+import { ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 
 // A rounded outlined rectangle on whole physical pixels, its fill running under
@@ -106,6 +107,45 @@ export component Panel inherits Plate {
         height: root.inner-height;
         border-radius: max(0px, root.radius - root.outline-width);
         clip: true;
+        @children
+    }
+}
+
+// The fill of a row, or of a rule on it, in a card that clips its rows square
+// inside the outline, as a list does: a rounded clip would draw every row
+// through an offscreen layer. It paints the card's rounded interior clipped to
+// this element, so it follows the corners and never covers the outline.
+export component CardRowFill inherits Rectangle {
+    in property <brush> fill;
+    // The card's interior inside its outline, and how far below its top this
+    // element starts.
+    in property <length> card-width;
+    in property <length> card-height;
+    in property <length> offset;
+    clip: true;
+    Rectangle {
+        x: 0px;
+        y: -root.offset;
+        width: root.card-width;
+        height: root.card-height;
+        border-radius: max(0px, Theme.card-radius - Theme.strong-border-width);
+        background: root.fill;
+    }
+}
+
+// A scrolling list filling an outlined card. It starts below the card's top
+// outline and ends above its bottom one by `inset`, the padding its content
+// keeps at the sides, so nothing scrolled past an end paints over the outline
+// or its rounded corners.
+export component CardScroll inherits VerticalLayout {
+    in property <length> inset;
+    padding-top: root.inset;
+    padding-bottom: root.inset;
+    ScrollView {
+        content-width: self.width;
+        // The widget is at least 50px tall. The insets count towards that, so
+        // a short list's card is no taller than around a bare widget.
+        min-height: max(0px, 50px - 2 * root.inset);
         @children
     }
 }

@@ -1,9 +1,10 @@
 // The Mods surface: mod cards, dependency impact and relation lists, and linked targets.
 
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ListView } from "std-widgets.slint";
 import { ModArtwork } from "../components/artwork.slint";
 import { ContextTouchArea, PopupMenu } from "../components/menus.slint";
 import { AppButton, BusySpinner, EmptyState, IconButton, Pill, TextField, Toggle } from "../components/controls.slint";
+import { CardRowFill, CardScroll } from "../components/surface.slint";
 import { BodyText, Heading } from "../components/text.slint";
 import { GuiI18n, ModRows } from "../globals.slint";
 import { HostView, ImpactRow, LinkedTargetRow, ModRow, RelationRow } from "../models.slint";
@@ -22,9 +23,9 @@ export component ImpactList inherits Rectangle {
     border-width: Theme.strong-border-width;
     border-color: Theme.border-strong;
     background: Theme.background;
-    ScrollView {
-        content-width: self.width;
-        VerticalLayout { alignment: start; padding: 9px; spacing: 3px;
+    CardScroll {
+        inset: 9px;
+        VerticalLayout { alignment: start; padding-left: 9px; padding-right: 9px; spacing: 3px;
             for entry in root.rows : Text {
                 // A chain through other mods is worth saying, because it
                 // explains why a mod nothing obviously touches is listed.
@@ -54,9 +55,9 @@ export component RelationList inherits Rectangle {
     border-width: Theme.strong-border-width;
     border-color: Theme.border-strong;
     background: Theme.background;
-    ScrollView {
-        content-width: self.width;
-        VerticalLayout { alignment: start; padding: 9px; spacing: 3px;
+    CardScroll {
+        inset: 9px;
+        VerticalLayout { alignment: start; padding-left: 9px; padding-right: 9px; spacing: 3px;
             if root.rows.length == 0 : BodyText {
                 text: root.note;
                 color: Theme.text-muted;
@@ -117,9 +118,9 @@ export component LinkedTargetsPanel inherits Rectangle {
     // a confirmation offering one server never hands it a scroll bar for a
     // single line.
     min-height: min(root.rows.length, 2) * 68px + 14px;
-    ScrollView {
-        content-width: self.width;
-        VerticalLayout { alignment: start; padding: 8px; spacing: 6px;
+    CardScroll {
+        inset: 8px;
+        VerticalLayout { alignment: start; padding-left: 8px; padding-right: 8px; spacing: 6px;
             for row[index] in root.rows : Rectangle {
                 height: 62px;
                 border-radius: Theme.small-radius;
@@ -236,6 +237,12 @@ export component ModCard inherits Rectangle {
     // Where this row stands in the list.
     in property <int> row-index;
     in property <int> row-count;
+    // The inside of the list card, and how far below its top this row starts.
+    in property <length> card-width;
+    in property <length> card-height;
+    in property <length> card-offset;
+    // The row's background: the suspect tint, or the hover highlight.
+    out property <brush> fill: root.item.suspect-confidence == "high" ? Theme.danger.with-alpha(0.12) : root.item.suspect-confidence != "" ? Theme.warning.with-alpha(0.12) : touch.has-hover && root.item.can-manage ? Theme.elevated : transparent;
     // The row being focused (-1 for none), and whether from its end (Shift+Tab).
     in property <int> focus-request: -1;
     in property <bool> focus-request-from-end;
@@ -259,7 +266,12 @@ export component ModCard inherits Rectangle {
     init => { root.relay(); }
     changed asked => { root.relay(); }
     height: Theme.mod-row-height;
-    background: root.item.suspect-confidence == "high" ? Theme.danger.with-alpha(0.12) : root.item.suspect-confidence != "" ? Theme.warning.with-alpha(0.12) : touch.has-hover && root.item.can-manage ? Theme.elevated : transparent;
+    CardRowFill {
+        fill: root.fill;
+        card-width: root.card-width;
+        card-height: root.card-height;
+        offset: root.card-offset;
+    }
     touch := ContextTouchArea {
         mouse-cursor: root.item.can-manage ? MouseCursor.pointer : MouseCursor.default;
         clicked => { if (root.item.can-manage) { root.manage(root.item.logical-path); } }
@@ -588,8 +600,9 @@ export component ManagedModsPanel inherits Rectangle {
             background: Theme.surface;
             // Clipped square, inside the border, rather than to the rounded
             // corners: a rounded clip draws every visible row through an
-            // offscreen layer on each scroll step.
-            Rectangle {
+            // offscreen layer on each scroll step. Rows paint their fills
+            // with `CardRowFill`, which follows the corners instead.
+            list-clip := Rectangle {
                 x: Theme.strong-border-width;
                 y: Theme.strong-border-width;
                 width: parent.width - 2 * Theme.strong-border-width;
@@ -603,8 +616,13 @@ export component ManagedModsPanel inherits Rectangle {
                     // list create only the rows in view.
                     for mod[index] in root.host.mods : Rectangle {
                         height: Theme.mod-row-height;
+                        // From the positions, because the list scrolls it.
+                        property <length> card-offset: self.absolute-position.y - list-clip.absolute-position.y;
                         ModCard {
                             width: parent.width;
+                            card-width: list-clip.width;
+                            card-height: list-clip.height;
+                            card-offset: parent.card-offset;
                             item: mod;
                             compact: root.compact;
                             togglable: !root.read-only;
@@ -632,7 +650,7 @@ export component ManagedModsPanel inherits Rectangle {
                             restore-file(path) => { mod-card.anchor-on(path); root.restore-file(path); }
                             delete-file(path, title, alone) => { mod-card.anchor-on(path); root.delete-file(mod, path, title, alone); }
                         }
-                        if index > 0 : Rectangle { y: 0; height: Theme.chip-border-width; background: Theme.border-strong.with-alpha(0.25); }
+                        if index > 0 : CardRowFill { y: 0; height: Theme.chip-border-width; fill: Theme.border-strong.with-alpha(0.25); card-width: list-clip.width; card-height: list-clip.height; offset: parent.card-offset; }
                     }
                 }
             }

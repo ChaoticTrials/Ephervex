@@ -27668,9 +27668,7 @@ mod tests {
         assert!(source.contains(
             "for mod[index] in root.host.mods : Rectangle {\n                        height: Theme.mod-row-height;"
         ));
-        assert!(source.contains(
-            "    height: Theme.mod-row-height;\n    background: root.item.suspect-confidence"
-        ));
+        assert!(source.contains("    height: Theme.mod-row-height;\n    CardRowFill {"));
         assert!(source.contains("content-width: self.visible-width;"));
     }
 }
