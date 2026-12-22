@@ -644,11 +644,19 @@ export struct LogView {
     chunks: [LogChunk],
     has-content: bool,
     status: string,
-    history-truncated: bool,
+    // The log is still being read, and how far that got.
+    reading: bool,
+    progress: string,
+    // Why the log cannot be read, or empty.
+    failure: string,
+    // Part of the output is missing, because it was deleted or never saved.
+    output-removed: bool,
     pending-lines: int,
     content-columns: int,
     // The search the rows are narrowed by.
     query: string,
+    // A search or a level filter leaves some records out.
+    narrowed: bool,
     wrap-lines: bool,
     follow: bool,
     trace-enabled: bool,
@@ -658,7 +666,7 @@ export struct LogView {
     error-enabled: bool,
     fatal-enabled: bool,
     other-enabled: bool,
-    // How many retained records each level has, whatever the filters show.
+    // How many records of the log each level has, whatever the filters show.
     trace-count: int,
     debug-count: int,
     info-count: int,
@@ -666,7 +674,13 @@ export struct LogView {
     error-count: int,
     fatal-count: int,
     other-count: int,
+    // Changes with every change to the rows.
     revision: int,
+    // Changes when the rows become those of another log or search.
+    openings: int,
+    // How many rows went away at the beginning so far, which moved the others
+    // up.
+    dropped-rows: int,
     // The selection in reading order, as byte offsets into each end's own
     // row. -1 is no selection.
     selection-start-row: int,

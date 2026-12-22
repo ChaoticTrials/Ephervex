@@ -21,7 +21,7 @@ mod test_support;
 pub use capture::{
     CAPTURE_BUDGET_BYTES, CAPTURE_INDEX_FILE, CAPTURE_SEGMENT_BYTES, CaptureHealth, CapturePrune,
     CaptureRetention, CaptureStream, CapturedLine, MAX_CAPTURE_LINE_BYTES, MAX_RING_BYTES,
-    MAX_RING_LINES, OutputCapture, ServerOutputEvent, segment_continues_run,
+    MAX_RING_LINES, OutputCapture, ServerOutputEvent, segment_continues_run, segment_instant,
 };
 pub use connection::wait_for_server_readiness;
 pub use ephervex_model::ConnectionTarget;

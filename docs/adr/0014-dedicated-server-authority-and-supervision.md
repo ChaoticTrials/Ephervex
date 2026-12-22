@@ -171,17 +171,18 @@ updates an atomic index and emits an observable event. A capture write
 failure degrades capture health but never stops pipe draining or bounded
 in-memory retention.
 
-A frontend shows a server's live output by following its capture directory
-through `ephervex-core`, so the output is the same whichever process supervises
-the server. The follower reads only the bytes each segment gained, treats a
-new segment without the `.continued.jsonl` suffix as a new run that replaces
-what was shown, and reports a gap when retention removes a segment of the run
-it is following. A frontend that also receives the supervisor's events in its
-own process shows those lines and lets the follower stay silent meanwhile.
-What the follower sends and the supervisor's events share one ordering point,
-so a line the follower already sent is not shown again when its event arrives,
-and a line whose event arrived first is in the next snapshot because the
-supervisor writes a line to the capture before emitting it.
+A frontend shows a server's output by reading its capture directory through
+`ephervex-core`, so the output is the same whichever process supervises the
+server. It shows the whole latest run, from its first line, the way ADR 0016
+describes for log files: an index of the run's segments is kept in memory, and
+the text in view is read from them on demand. The bounds above limit what the
+supervisor holds and what stays on disk, not how much of it a frontend shows.
+The reader reads only the bytes each segment gained, treats a new segment
+without the `.continued.jsonl` suffix as a new run that replaces what was
+shown, and says that the oldest output was deleted when pruning removed a
+segment of the run. The supervisor's own events add only what the capture could
+not save: after a write failure, a frontend in the same process keeps the last
+256 KiB of the run's unsaved lines and shows them after the saved ones.
 
 ## Consequences
 

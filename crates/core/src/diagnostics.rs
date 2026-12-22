@@ -45,7 +45,7 @@ use tracing::instrument;
 
 use crate::app::App;
 use crate::error::CoreResult;
-use crate::live_diagnostics::{IncrementalLogTail, TailUpdate, TailedLine};
+use crate::live_diagnostics::{LogProgress, LogScanner};
 
 /// Whose diagnostics are being inspected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -120,25 +120,6 @@ pub struct DiagnosticSearch {
     pub outcome: SearchOutcome,
 }
 
-/// Incremental state for the `latest.log` of one launch of a client.
-///
-/// The path remains private so frontends keep using the name-addressed core
-/// boundary. Every poll revalidates the file before the tailer opens it.
-#[derive(Debug)]
-pub struct ClientLogTail {
-    instance: InstanceId,
-    /// The log's name as a listing gives it.
-    name: String,
-    tail: IncrementalLogTail,
-}
-
-impl ClientLogTail {
-    /// Emits an unterminated final line after the client has stopped.
-    pub fn finish_partial_line(&mut self) -> Option<TailedLine> {
-        self.tail.finish_partial_line()
-    }
-}
-
 /// How much of a file one read returns, when the caller has no opinion.
 pub const DEFAULT_DIAGNOSTIC_BYTES: u64 = DEFAULT_VIEW_BYTES;
 
@@ -192,51 +173,57 @@ impl<'a> DiagnosticRequest<'a> {
 }
 
 impl App {
-    /// Creates incremental state for the current `latest.log` of one launch of
-    /// a client: its first launch for `None`, or the launch run alongside it
-    /// under the handle `launch`, which writes `launch-<handle>/latest.log`.
-    pub fn client_log_tail(
+    /// Reads the `latest.log` of one launch of a client: its first launch for
+    /// `None`, or the launch run alongside it under the handle `launch`, which
+    /// writes `launch-<handle>/latest.log`. With a `query`, covers only the
+    /// records that hold it.
+    pub fn client_log_scanner(
         &self,
         instance: InstanceId,
         launch: Option<&str>,
-    ) -> CoreResult<ClientLogTail> {
-        let directory =
-            self.diagnostic_directory(DiagnosticScope::Client(instance), DiagnosticKind::Log)?;
-        let name = ephervex_storage::launch_latest_log_name(launch);
-        // A log that is not there yet is followed once it appears; a name the
+        query: Option<&str>,
+    ) -> CoreResult<LogScanner> {
+        self.log_scanner(
+            DiagnosticScope::Client(instance),
+            &ephervex_storage::launch_latest_log_name(launch),
+            query,
+        )
+    }
+
+    /// Reads the log a listing of `scope` names `name`.
+    pub fn log_scanner(
+        &self,
+        scope: DiagnosticScope,
+        name: &str,
+        query: Option<&str>,
+    ) -> CoreResult<LogScanner> {
+        let directory = self.diagnostic_directory(scope, DiagnosticKind::Log)?;
+        // A log that is not there yet is read once it appears; a name the
         // directory refuses is refused now.
-        match directory.resolve(&name) {
+        match directory.resolve(name) {
             Ok(_) | Err(ephervex_storage::DiagnosticError::Missing { .. }) => {}
             Err(error) => return Err(error.into()),
         }
-        Ok(ClientLogTail {
-            instance,
-            tail: IncrementalLogTail::with_default_limits(directory.path().join(&name)),
-            name,
-        })
+        let path = directory.path().join(name);
+        Ok(LogScanner::file(scope, name.to_owned(), path, query))
     }
 
-    /// Reads only bytes appended since the previous poll.
+    /// Reads a bounded further part of the scanner's log.
     ///
-    /// A missing `latest.log` is normal before launch and around rotation, so
-    /// it produces a quiet missing update rather than a user-facing error.
-    pub fn poll_client_log(&self, state: &mut ClientLogTail) -> CoreResult<TailUpdate> {
-        let directory = self
-            .diagnostic_directory(DiagnosticScope::Client(state.instance), DiagnosticKind::Log)?;
-        match directory.resolve(&state.name) {
-            Ok(_) => state.tail.poll().map_err(|source| {
-                ephervex_storage::DiagnosticError::Unreadable {
-                    path: state.tail.path().to_path_buf(),
-                    source,
+    /// A missing file is normal before launch and around rotation, so it is
+    /// not an error, and what was read of an earlier one stays.
+    pub fn advance_log(&self, scanner: &mut LogScanner) -> CoreResult<LogProgress> {
+        if let Some((scope, name)) = scanner.listed_file() {
+            let directory = self.diagnostic_directory(scope, DiagnosticKind::Log)?;
+            match directory.resolve(name) {
+                Ok(_) => {}
+                Err(ephervex_storage::DiagnosticError::Missing { .. }) => {
+                    return Ok(scanner.note_missing());
                 }
-                .into()
-            }),
-            Err(ephervex_storage::DiagnosticError::Missing { .. }) => Ok(TailUpdate {
-                missing: true,
-                ..TailUpdate::default()
-            }),
-            Err(error) => Err(error.into()),
+                Err(error) => return Err(error.into()),
+            }
         }
+        scanner.step()
     }
 
     /// Lists the logs and crash reports one scope currently has.
@@ -428,6 +415,7 @@ mod tests {
     use ephervex_storage::{NewClient, Paths};
 
     use super::*;
+    use crate::live_diagnostics::{LogFilter, LogWindow};
 
     const CRASH_REPORT: &str = "---- Minecraft Crash Report ----\n\
          // I let you down. Sorry :(\n\
@@ -521,20 +509,22 @@ mod tests {
         let record = client(&app);
         let logs = ephervex_storage::metadata::client_game_dir(&record.root).join("logs");
         write(&logs.join("latest.log"), "[main] first\n");
-        let lines = |tail: &mut ClientLogTail| -> Vec<String> {
-            app.poll_client_log(tail)
-                .expect("poll")
-                .lines
-                .into_iter()
-                .map(|line| line.text)
+        let lines = |scanner: &mut LogScanner| -> Vec<String> {
+            app.advance_log(scanner).expect("read");
+            let mut window = LogWindow::new(scanner.index(), LogFilter::all());
+            (0..window.row_count())
+                .filter_map(|row| window.row(row))
+                .map(|row| row.text)
                 .collect()
         };
 
-        let mut first = app.client_log_tail(record.id, None).expect("first");
+        let mut first = app
+            .client_log_scanner(record.id, None, None)
+            .expect("first");
         let mut second = app
-            .client_log_tail(record.id, Some("second"))
+            .client_log_scanner(record.id, Some("second"), None)
             .expect("a log that is not there yet");
-        assert!(app.poll_client_log(&mut second).expect("poll").missing);
+        assert!(lines(&mut second).is_empty());
         write(
             &logs.join("launch-second").join("latest.log"),
             "[main] second\n",
@@ -542,7 +532,12 @@ mod tests {
 
         assert_eq!(lines(&mut first), ["[main] first"]);
         assert_eq!(lines(&mut second), ["[main] second"]);
-        assert!(app.client_log_tail(record.id, Some("../escape")).is_err());
+        std::fs::remove_file(logs.join("latest.log")).expect("remove");
+        assert_eq!(lines(&mut first), ["[main] first"], "kept while it is gone");
+        assert!(
+            app.client_log_scanner(record.id, Some("../escape"), None)
+                .is_err()
+        );
     }
 
     #[test]

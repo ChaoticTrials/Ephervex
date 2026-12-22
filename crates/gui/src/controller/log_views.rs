@@ -2,29 +2,87 @@
 //!
 //! A viewer belongs to a pane, not to a host: two panes on one server can read
 //! its console and one of its saved logs, and two panes on two hosts can
-//! follow both live logs. The logs themselves stay the backend's; a source two
-//! viewers read is streamed once to both.
+//! follow both live logs. The backend reads the logs and reports where their
+//! rows are; a log two viewers show is read once for both.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use ephervex_core::live_diagnostics::LogLevel;
+use ephervex_core::live_diagnostics::{LogCopy, LogFilter, LogIndex, LogLevel, expand_tabs};
 use ephervex_core::{DiagnosticScope, InstalledHost};
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use ephervex_model::InstanceId;
-use slint::{ComponentHandle as _, Model as _, ModelRc, SharedString, VecModel};
+use slint::{Model as _, ModelRc, SharedString, VecModel};
 
-use super::{
-    LiveLogChange, LiveViewerState, LogSelection, SelectionPoint, build_log_presentation,
-    diagnostic_rows, expand_tabs, parse_log_level_name, send, sync_log_chunks, to_i32,
-};
+use super::log_rows::{LogRows, LogSelection};
+use super::{diagnostic_rows, send, to_i32};
 use crate::backend::{
     self, Command, DiagnosticContent, DiagnosticData, LiveLogGeneration, LiveLogSource,
     LiveLogUpdate,
 };
 use crate::ui::{AppWindow, LogLaunchChoice, LogView};
 use crate::workspace_layout::{PaneId, Surface};
+
+/// The log a viewer shows and how: a live one, or a saved file.
+#[derive(Default)]
+struct ShownLog {
+    source: Option<LiveLogSource>,
+    rows: Rc<LogRows>,
+    filter: LogFilter,
+    /// What the rows are narrowed to, or nothing for the whole log.
+    query: String,
+    /// Rows that arrived while the viewer was not following.
+    pending_lines: usize,
+    /// Whether the log shown was once read to its end, so what comes after is
+    /// new rather than still being read.
+    caught_up: bool,
+    /// What the pointer has selected across rows, if anything.
+    selection: Option<LogSelection>,
+}
+
+impl ShownLog {
+    /// Points the viewer at a log, starting over even if it showed that one.
+    fn open(&mut self, source: LiveLogSource) {
+        self.close();
+        self.source = Some(source);
+    }
+
+    fn close(&mut self) {
+        self.source = None;
+        self.rows.clear();
+        self.query.clear();
+        self.pending_lines = 0;
+        self.caught_up = false;
+        self.selection = None;
+    }
+
+    /// The reader of everything the log holds.
+    fn whole(&self) -> Option<ReaderKey> {
+        self.source.clone().map(|source| (source, String::new()))
+    }
+
+    /// The reader of the rows shown.
+    fn shown(&self) -> Option<ReaderKey> {
+        self.source
+            .clone()
+            .map(|source| (source, self.query.clone()))
+    }
+}
+
+/// What a reader covers: a log, and the query its records have to hold, empty
+/// for all of them.
+type ReaderKey = (LiveLogSource, String);
+
+/// A reader the backend was asked to run.
+struct Reader {
+    generation: LiveLogGeneration,
+    /// How far it got, once it reported.
+    log: Option<Arc<LogIndex>>,
+    /// Why it cannot read the log.
+    failure: Option<String>,
+}
 
 /// What a viewer reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,7 +134,7 @@ struct Viewer {
     /// The client launch whose live log [`LogMode::Live`] follows: `None` for
     /// the first launch, or the handle of one run alongside it.
     launch: Option<String>,
-    live: LiveViewerState,
+    log: ShownLog,
     wrap: bool,
     follow: bool,
 }
@@ -92,7 +150,7 @@ impl Viewer {
             files: ModelRc::default(),
             report: String::new(),
             launch: None,
-            live: LiveViewerState::default(),
+            log: ShownLog::default(),
             wrap: false,
             follow: true,
         }
@@ -144,17 +202,11 @@ pub(super) struct LogViews {
     slots: Vec<Option<Viewer>>,
     model: Rc<VecModel<LogView>>,
     commands: Sender<Command>,
-    /// Sources whose run has been started but has written nothing yet. Their
-    /// retained output belongs to the run before, so a viewer opened on one
-    /// reads none of it and takes the run's lines as they are produced.
+    /// Servers whose run has been asked for but does not exist yet. What their
+    /// logs hold belongs to the run before, so they are not read meanwhile.
     starting: HashSet<LiveLogSource>,
-    /// Sources a viewer was opened on while they were starting, whose live log
-    /// is opened once the wait ends.
-    deferred: HashSet<LiveLogSource>,
-    /// The reader the backend was last asked to run for each source in use.
-    /// Viewers opened on a source that has one subscribe to it instead of
-    /// asking for another, and an update from any other reader is stale.
-    readers: HashMap<LiveLogSource, LiveLogGeneration>,
+    /// The readers the viewers need. Viewers that show the same log share one.
+    readers: HashMap<ReaderKey, Reader>,
     /// The generation the next requested reader is given.
     next_generation: u64,
     /// The launches each client was last seen running alongside its first,
@@ -169,7 +221,6 @@ impl LogViews {
             model: Rc::new(VecModel::default()),
             commands,
             starting: HashSet::new(),
-            deferred: HashSet::new(),
             readers: HashMap::new(),
             next_generation: 0,
             client_launches: HashMap::new(),
@@ -201,7 +252,6 @@ impl LogViews {
     ///
     /// A pane that keeps its host and surface keeps its viewer untouched.
     pub(super) fn sync(&mut self, panes: &[(PaneId, InstalledHost, Surface)]) {
-        let before = self.sources();
         for slot in 0..self.slots.len() {
             let keep = self.slots[slot].as_ref().is_some_and(|viewer| {
                 panes.iter().any(|&(pane, host, surface)| {
@@ -228,16 +278,65 @@ impl LogViews {
             self.open_live(slot);
             self.write_launches(slot);
         }
-        self.close_unread(&before);
+        self.sync_readers();
     }
 
-    /// Every source some viewer reads.
-    fn sources(&self) -> HashSet<LiveLogSource> {
-        self.slots
+    /// Runs exactly the readers the viewers need, and shows what a new viewer
+    /// needs that was already read.
+    fn sync_readers(&mut self) {
+        let wanted: HashSet<ReaderKey> = self
+            .slots
             .iter()
             .flatten()
-            .filter_map(|viewer| viewer.live.active.clone())
-            .collect()
+            .flat_map(|viewer| [viewer.log.whole(), viewer.log.shown()])
+            .flatten()
+            .filter(|(source, _)| !self.starting.contains(source))
+            .collect();
+        let commands = &self.commands;
+        self.readers.retain(|key, reader| {
+            let needed = wanted.contains(key);
+            if !needed {
+                send(commands, Command::CloseLiveLog(reader.generation));
+            }
+            needed
+        });
+        for (source, query) in wanted {
+            let key = (source, query);
+            if self.readers.contains_key(&key) {
+                continue;
+            }
+            self.next_generation += 1;
+            let generation = LiveLogGeneration::from_raw(self.next_generation);
+            let (source, query) = key.clone();
+            send(
+                &self.commands,
+                Command::OpenLiveLog {
+                    source,
+                    query: (!query.is_empty()).then_some(query),
+                    generation,
+                },
+            );
+            self.readers.insert(
+                key,
+                Reader {
+                    generation,
+                    log: None,
+                    failure: None,
+                },
+            );
+        }
+    }
+
+    /// Lets go of the readers of `source` that failed, so that it is read anew.
+    fn retry_failed(&mut self, source: &LiveLogSource) {
+        let commands = &self.commands;
+        self.readers.retain(|(read, _), reader| {
+            let retried = read == source && reader.failure.is_some();
+            if retried {
+                send(commands, Command::CloseLiveLog(reader.generation));
+            }
+            !retried
+        });
     }
 
     /// Points a viewer at its host's live log and shows all of it.
@@ -250,155 +349,78 @@ impl LogViews {
         viewer.report.clear();
         viewer.follow = true;
         let source = viewer.live_source();
-        viewer.live.activate(source.clone());
-        if self.subscribe(slot, &source) {
-            return;
-        }
+        viewer.log.open(source.clone());
+        self.retry_failed(&source);
+        self.sync_readers();
         self.render(slot);
-        if self.starting.contains(&source) {
-            self.deferred.insert(source);
-        } else {
-            self.request_reader(source);
-        }
-    }
-
-    /// Gives a viewer the content of the reader its source already has, instead
-    /// of restarting that reader for every viewer on it. Says whether it could:
-    /// without another viewer holding the content there is nothing to copy.
-    fn subscribe(&mut self, slot: usize, source: &LiveLogSource) -> bool {
-        if !self.readers.contains_key(source) {
-            return false;
-        }
-        let Some(holder) = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|&(other, _)| other != slot)
-            .find_map(|(_, viewer)| {
-                viewer
-                    .as_ref()
-                    .filter(|viewer| viewer.live.active.as_ref() == Some(source))
-            })
-        else {
-            return false;
-        };
-        let history = holder.live.history.clone();
-        let truncated = holder.live.source_truncated;
-        if let Some(viewer) = self.slots[slot].as_mut() {
-            viewer.live.history = history;
-            viewer.live.source_truncated = truncated;
-            viewer.live.pending_lines = 0;
-        }
-        self.render(slot);
-        true
-    }
-
-    /// Asks the backend to read `source` from the start, replacing any reader
-    /// it had. The new generation is what makes the replaced one's late
-    /// updates recognizable.
-    fn request_reader(&mut self, source: LiveLogSource) {
-        self.next_generation += 1;
-        let generation = LiveLogGeneration::from_raw(self.next_generation);
-        self.readers.insert(source.clone(), generation);
-        send(&self.commands, Command::OpenLiveLog { source, generation });
-    }
-
-    /// Opens the live log of a source whose viewers were opened while it was
-    /// starting, now that its capture holds the run.
-    fn open_deferred(&mut self, source: &LiveLogSource) {
-        if self.deferred.remove(source)
-            && self
-                .slots
-                .iter()
-                .flatten()
-                .any(|viewer| viewer.live.active.as_ref() == Some(source))
-        {
-            self.request_reader(source.clone());
-        }
     }
 
     /// Starts every viewer on `source` over, as a server that is beginning a
-    /// new run begins a new console. Nothing is read back: the run has not
-    /// written anything yet, so its lines reach the viewers as they are
-    /// produced, including a viewer opened before the run settles.
+    /// new run begins a new console. The log is not read until the run exists,
+    /// because what it holds until then is the run before.
     pub(super) fn reopen(&mut self, source: &LiveLogSource) {
         self.starting.insert(source.clone());
-        for slot in 0..self.slots.len() {
-            let Some(viewer) = self.slots[slot].as_mut() else {
-                continue;
-            };
-            if viewer.live.active.as_ref() == Some(source) {
-                viewer.live.deactivate();
-                viewer.live.activate(source.clone());
-                viewer.follow = true;
-                self.render(slot);
-            }
-        }
-    }
-
-    /// Ends the wait for a started run's first line: from here on its
-    /// capture holds the run, so a viewer opened later may read it.
-    ///
-    /// A wait that ends before any line arrived leaves the viewers on the
-    /// source empty, so the capture is read for all of them.
-    pub(super) fn settle_start(&mut self, source: &LiveLogSource) {
-        if !self.starting.remove(source) {
-            return;
-        }
-        self.deferred.remove(source);
-        if self.sources().contains(source) {
-            self.request_reader(source.clone());
-        }
-    }
-
-    /// Takes one update for every viewer on its source.
-    pub(super) fn apply(
-        &mut self,
-        update: &LiveLogUpdate,
-        changes: &mut HashMap<usize, LiveLogChange>,
-    ) {
-        // A reader that was replaced or closed can still deliver one last
-        // update; it must not reach a viewer of the reader that took its place.
-        if update
-            .generation
-            .is_some_and(|generation| self.readers.get(&update.source) != Some(&generation))
-        {
-            return;
-        }
-        if self.starting.contains(&update.source) {
-            // A whole-source update can only be a snapshot taken before the
-            // run began, which is the output being left behind.
-            if update.reset {
-                return;
-            }
-            if !update.lines.is_empty() {
-                self.starting.remove(&update.source);
-                self.open_deferred(&update.source);
-            }
-        }
+        let mut reopened = Vec::new();
         for (slot, viewer) in self.slots.iter_mut().enumerate() {
-            let Some(viewer) = viewer else { continue };
-            if viewer.live.active.as_ref() != Some(&update.source) {
-                continue;
+            if let Some(viewer) = viewer
+                && viewer.log.source.as_ref() == Some(source)
+            {
+                viewer.log.open(source.clone());
+                viewer.follow = true;
+                reopened.push(slot);
             }
-            let change = viewer.live.apply(update.clone());
-            let entry = changes.entry(slot).or_insert(LiveLogChange::Nothing);
-            *entry = entry.max(change);
         }
+        // Closes the readers of the run before, whose rows would be drawn again.
+        self.sync_readers();
+        for slot in reopened {
+            self.render(slot);
+        }
+    }
+
+    /// Ends the wait for a started run: from here on the log holds the run, or
+    /// no run is coming.
+    pub(super) fn settle_start(&mut self, source: &LiveLogSource) {
+        if self.starting.remove(source) {
+            self.sync_readers();
+        }
+    }
+
+    /// Takes how far a reader got, noting the viewers it concerns.
+    pub(super) fn apply(&mut self, update: LiveLogUpdate, changed: &mut HashSet<usize>) {
+        // A reader that was closed can still deliver one last update; it must
+        // not reach a viewer of the reader that took its place.
+        let Some((key, reader)) = self
+            .readers
+            .iter_mut()
+            .find(|(_, reader)| reader.generation == update.generation)
+        else {
+            return;
+        };
+        match update.log {
+            Ok(log) => {
+                reader.log = Some(log);
+                reader.failure = None;
+            }
+            Err(failure) => reader.failure = Some(failure),
+        }
+        changed.extend(
+            self.slots
+                .iter()
+                .enumerate()
+                .filter(|(_, viewer)| {
+                    viewer.as_ref().is_some_and(|viewer| {
+                        viewer.log.source.as_ref() == Some(&key.0)
+                            && (key.1.is_empty() || viewer.log.query == key.1)
+                    })
+                })
+                .map(|(slot, _)| slot),
+        );
     }
 
     /// Draws what one poll's updates did to each viewer.
-    pub(super) fn settle(&mut self, changes: HashMap<usize, LiveLogChange>) {
-        for (slot, change) in changes {
-            if self.slots.get(slot).and_then(Option::as_ref).is_none() {
-                continue;
-            }
-            // New records are drawn whether or not the viewer follows: following
-            // decides only where the view scrolls to, and a viewer that is not
-            // following counts what arrived below its position as unseen.
-            if change != LiveLogChange::Nothing {
-                self.draw(slot, change == LiveLogChange::Grew);
-            }
+    pub(super) fn settle(&mut self, changed: &HashSet<usize>) {
+        for slot in changed {
+            self.render(*slot);
         }
     }
 
@@ -410,100 +432,103 @@ impl LogViews {
     }
 
     /// Writes one viewer into its row.
+    ///
+    /// New rows are shown whether or not the viewer follows: following decides
+    /// only where the view scrolls to, and a viewer that is not following
+    /// counts what arrived below its position as unseen.
     fn render(&mut self, slot: usize) {
-        self.draw(slot, false);
-    }
-
-    /// Writes one viewer into its row. `grown` says the source grew, so a viewer
-    /// that is not following counts the rows that appeared as unseen.
-    fn draw(&mut self, slot: usize, grown: bool) {
         let Some(viewer) = self.slots.get_mut(slot).and_then(Option::as_mut) else {
             return;
         };
-        let follow = viewer.follow;
-        let state = &mut viewer.live;
-        if follow {
-            // A following view is always at the newest output.
-            state.pending_lines = 0;
-        }
-        let presentation = build_log_presentation(state);
-        let status = if state.search_query.is_empty() {
-            lookup_args(
-                "gui-retained-log-records",
-                [("count", Arg::from(state.history.len()))],
-            )
-        } else {
-            lookup_args(
-                "gui-live-log-search-matches",
-                [("count", Arg::from(presentation.match_count))],
-            )
+        let log = &mut viewer.log;
+        let of = |key: Option<ReaderKey>| {
+            key.and_then(|key| self.readers.get(&key))
+                .and_then(|reader| reader.log.as_ref())
         };
-        let change = sync_log_chunks(&state.chunks, presentation.chunks);
-        let chunks_changed = change.is_some();
-        if let Some(change) = change {
-            if grown && !follow {
+        let failure = [log.whole(), log.shown()]
+            .into_iter()
+            .flatten()
+            .find_map(|key| self.readers.get(&key)?.failure.as_deref());
+        let whole = of(log.whole());
+        let shown = of(log.shown());
+        let mut row = self.model.row_data(slot).unwrap_or_default();
+        if viewer.follow {
+            // A following view is always at the newest output.
+            log.pending_lines = 0;
+        }
+        if let Some(index) = shown {
+            let before = log.rows.row_count();
+            let showed = log.rows.index();
+            let change = log.rows.show(index, log.filter);
+            let added = change
+                .rows
+                .saturating_sub(before.saturating_sub(change.dropped));
+            let other_log = showed.is_none_or(|showed| !showed.is_same_log(index));
+            if other_log {
+                log.pending_lines = 0;
+                log.caught_up = false;
+                row.openings = row.openings.wrapping_add(1);
+            } else if !change.reset && log.caught_up && !viewer.follow {
                 // Counted from the rows, because that is what the pane shows:
                 // a filter or search hides lines, and a stack trace is one
                 // record of many rows.
-                state.pending_lines = state.pending_lines.saturating_add(change.new_rows());
+                log.pending_lines = log.pending_lines.saturating_add(added);
             }
-            // Rows are addressed by index. A selection among the rows that
-            // were kept moves up with them; one that touches a row that was
-            // dropped or changed would highlight different text than was
-            // selected, so it goes.
-            state.selection = state.selection.and_then(|selection| {
-                let (start, end) = selection.ordered();
-                let kept = start.row >= change.dropped_front
-                    && end.row - change.dropped_front < change.first_changed;
-                kept.then(|| LogSelection {
-                    anchor: SelectionPoint {
-                        row: selection.anchor.row - change.dropped_front,
-                        ..selection.anchor
-                    },
-                    focus: SelectionPoint {
-                        row: selection.focus.row - change.dropped_front,
-                        ..selection.focus
-                    },
-                })
-            });
+            log.caught_up |= index.is_complete();
+            log.selection = log.selection.and_then(|selection| selection.after(change));
+            if change.reset || change.dropped > 0 || change.rows != before || change.kept < before {
+                row.dropped_rows = row.dropped_rows.wrapping_add(to_i32(change.dropped));
+                row.revision = row.revision.wrapping_add(1);
+            }
         }
-        let mut row = self.model.row_data(slot).unwrap_or_default();
         row.mode = viewer.mode.id().into();
         row.file = viewer.file.as_str().into();
         row.files = viewer.files.clone();
         row.report = viewer.report.as_str().into();
-        row.chunks = ModelRc::from(Rc::clone(&state.chunks));
-        row.has_content = !state.history.is_empty();
-        row.status = status.into();
-        row.history_truncated = state.source_truncated || state.history.history_truncated();
-        row.pending_lines = to_i32(state.pending_lines);
-        row.content_columns = to_i32(presentation.content_columns.min(100_000));
-        row.query = state.search_query.as_str().into();
+        row.chunks = ModelRc::from(Rc::clone(&log.rows));
+        row.has_content = whole.is_some_and(|index| !index.is_empty());
+        row.status = shown
+            .map(|index| record_status(&log.query, index))
+            .unwrap_or_default()
+            .into();
+        row.failure = failure.unwrap_or_default().into();
+        row.reading = failure.is_none()
+            && log.source.is_some()
+            && [whole, shown]
+                .into_iter()
+                .any(|index| index.is_none_or(|index| !index.is_complete()))
+            && !log
+                .source
+                .as_ref()
+                .is_some_and(|source| self.starting.contains(source));
+        row.progress = if row.reading {
+            reading_progress(shown).into()
+        } else {
+            SharedString::default()
+        };
+        row.output_removed = whole.is_some_and(|index| index.output_removed());
+        row.pending_lines = to_i32(log.pending_lines);
+        row.content_columns = to_i32(log.rows.columns().min(100_000));
+        row.query = log.query.as_str().into();
+        row.narrowed = !log.query.is_empty() || log.filter != LogFilter::all();
         row.wrap_lines = viewer.wrap;
         row.follow = viewer.follow;
-        row.trace_enabled = state.filter.is_enabled(LogLevel::Trace);
-        row.debug_enabled = state.filter.is_enabled(LogLevel::Debug);
-        row.info_enabled = state.filter.is_enabled(LogLevel::Info);
-        row.warn_enabled = state.filter.is_enabled(LogLevel::Warn);
-        row.error_enabled = state.filter.is_enabled(LogLevel::Error);
-        row.fatal_enabled = state.filter.is_enabled(LogLevel::Fatal);
-        row.other_enabled = state.filter.is_enabled(LogLevel::Other);
-        let mut counts = [0_usize; 7];
-        for record in state.history.records() {
-            counts[level_slot(record.level)] += 1;
-        }
-        let [trace, debug, info, warn, error, fatal, other] = counts.map(to_i32);
-        row.trace_count = trace;
-        row.debug_count = debug;
-        row.info_count = info;
-        row.warn_count = warn;
-        row.error_count = error;
-        row.fatal_count = fatal;
-        row.other_count = other;
-        if chunks_changed {
-            row.revision = row.revision.saturating_add(1);
-        }
-        write_selection(state, &mut row);
+        row.trace_enabled = log.filter.is_enabled(LogLevel::Trace);
+        row.debug_enabled = log.filter.is_enabled(LogLevel::Debug);
+        row.info_enabled = log.filter.is_enabled(LogLevel::Info);
+        row.warn_enabled = log.filter.is_enabled(LogLevel::Warn);
+        row.error_enabled = log.filter.is_enabled(LogLevel::Error);
+        row.fatal_enabled = log.filter.is_enabled(LogLevel::Fatal);
+        row.other_enabled = log.filter.is_enabled(LogLevel::Other);
+        let count = |level| whole.map_or(0, |index| count_i32(index.records(level)));
+        row.trace_count = count(LogLevel::Trace);
+        row.debug_count = count(LogLevel::Debug);
+        row.info_count = count(LogLevel::Info);
+        row.warn_count = count(LogLevel::Warn);
+        row.error_count = count(LogLevel::Error);
+        row.fatal_count = count(LogLevel::Fatal);
+        row.other_count = count(LogLevel::Other);
+        write_selection(log, &mut row);
         self.model.set_row_data(slot, row);
     }
 
@@ -512,7 +537,7 @@ impl LogViews {
         let Some(viewer) = self.slots.get(slot).and_then(Option::as_ref) else {
             return;
         };
-        self.update_row(slot, |row| write_selection(&viewer.live, row));
+        self.update_row(slot, |row| write_selection(&viewer.log, row));
     }
 
     /// Records which launches a client is running alongside its first, and
@@ -543,13 +568,10 @@ impl LogViews {
             return;
         }
         viewer.launch = launch;
-        let live = viewer.mode == LogMode::Live;
-        let before = self.sources();
-        if live {
+        if viewer.mode == LogMode::Live {
             self.open_live(slot);
         }
         self.write_launches(slot);
-        self.close_unread(&before);
     }
 
     /// Writes the launches a viewer can follow, and the one it follows, into
@@ -574,7 +596,6 @@ impl LogViews {
             self.open_live(slot);
             return;
         }
-        let before = self.sources();
         let Some(viewer) = self.slots[slot].as_mut() else {
             return;
         };
@@ -582,31 +603,18 @@ impl LogViews {
         viewer.file.clear();
         viewer.report.clear();
         viewer.files = ModelRc::default();
-        viewer.live.deactivate();
-        viewer.live.history.clear();
-        viewer.live.search_query.clear();
-        viewer.live.selection = None;
+        viewer.log.close();
         let scope = viewer.scope();
         self.render(slot);
-        self.close_unread(&before);
+        self.sync_readers();
         if let Some(kind) = mode.listing().and_then(backend::parse_diagnostic_kind) {
             send(&self.commands, Command::LoadDiagnostics { scope, kind });
-        }
-    }
-
-    /// Stops reading every source that was in `before` and no viewer reads now.
-    fn close_unread(&mut self, before: &HashSet<LiveLogSource>) {
-        let after = self.sources();
-        for source in before.difference(&after) {
-            self.readers.remove(source);
-            send(&self.commands, Command::CloseLiveLog(source.clone()));
         }
     }
 
     /// Opens one saved file in a pane's viewer: a log through the filtered
     /// view the live log uses, a crash report as a plain document.
     pub(super) fn open_file(&mut self, pane: PaneId, name: &str) {
-        let before = self.sources();
         let Some((slot, viewer)) = self.viewer_mut(pane) else {
             return;
         };
@@ -619,16 +627,13 @@ impl LogViews {
                     scope,
                     name: name.to_owned(),
                 };
-                viewer.live.activate(source.clone());
-                // A saved log does not grow, so there is nothing to follow.
-                // The view still opens at the end, which is where a log is
-                // read from.
+                viewer.log.open(source.clone());
+                // A saved log is read rather than watched. The view still
+                // opens at the end, which is where a log is read from.
                 viewer.follow = false;
-                // A saved file is read afresh on every open, because the file
-                // may have grown since another pane read it.
+                self.retry_failed(&source);
+                self.sync_readers();
                 self.render(slot);
-                self.close_unread(&before);
-                self.request_reader(source);
             }
             LogMode::Crashes => {
                 viewer.report.clear();
@@ -749,21 +754,32 @@ impl LogViews {
     pub(super) fn set_level(&mut self, pane: PaneId, level: &str, enabled: bool) {
         self.with_viewer(pane, |viewer| {
             if level == "all" {
-                viewer.live.filter.set_all(enabled);
+                viewer.log.filter.set_all(enabled);
             } else if let Some(level) = parse_log_level_name(level) {
-                viewer.live.filter.set(level, enabled);
+                viewer.log.filter.set(level, enabled);
             }
             // The rows shown changed, so the count of unseen ones no longer
             // refers to them.
-            viewer.live.pending_lines = 0;
+            viewer.log.pending_lines = 0;
         });
     }
 
+    /// Narrows a pane's rows to the records that hold `query`. The rows before
+    /// it stay until the first part of the log was searched.
     pub(super) fn search(&mut self, pane: PaneId, query: &str) {
-        self.with_viewer(pane, |viewer| {
-            query.clone_into(&mut viewer.live.search_query);
-            viewer.live.pending_lines = 0;
-        });
+        let Some((slot, viewer)) = self.viewer_mut(pane) else {
+            return;
+        };
+        let Some(source) = viewer.log.source.clone() else {
+            return;
+        };
+        if viewer.log.query != query {
+            query.clone_into(&mut viewer.log.query);
+            viewer.log.pending_lines = 0;
+        }
+        self.retry_failed(&source);
+        self.sync_readers();
+        self.render(slot);
     }
 
     pub(super) fn set_wrap(&mut self, pane: PaneId, wrap: bool) {
@@ -777,37 +793,103 @@ impl LogViews {
         self.with_viewer(pane, |viewer| viewer.follow = follow);
     }
 
-    pub(super) fn text(&self, pane: PaneId) -> Option<String> {
-        let slot = self.slot(pane)?;
-        self.slots[slot]
-            .as_ref()
-            .map(|viewer| viewer.live.history.text())
-    }
-
-    pub(super) fn selected_text(&self, pane: PaneId) -> Option<String> {
-        let slot = self.slot(pane)?;
-        self.slots[slot].as_ref()?.live.selected_text()
+    /// Copies part of a pane's log, which the backend reads from disk.
+    fn copy(&self, pane: PaneId, part: CopiedPart) {
+        let Some(log) = self
+            .slot(pane)
+            .and_then(|slot| self.slots[slot].as_ref())
+            .map(|viewer| &viewer.log)
+        else {
+            return;
+        };
+        // A log still being read would be copied only in part.
+        let complete = |key: Option<ReaderKey>| {
+            let index = self.readers.get(&key?)?.log.clone()?;
+            index.is_complete().then_some(index)
+        };
+        let (index, what) = match part {
+            CopiedPart::Whole => (
+                complete(log.whole()),
+                Some(LogCopy::Shown(LogFilter::all())),
+            ),
+            CopiedPart::Shown => (complete(log.shown()), Some(LogCopy::Shown(log.filter))),
+            CopiedPart::Selection => (
+                log.rows.index(),
+                log.selection
+                    .filter(|selection| !selection.is_empty())
+                    .map(|selection| selection.copy(log.filter)),
+            ),
+        };
+        if let (Some(log), Some(what)) = (index, what) {
+            send(&self.commands, Command::CopyLog { log, what });
+        }
     }
 
     pub(super) fn select_at(&mut self, pane: PaneId, row: usize, column: usize, extend: bool) {
-        if let Some((slot, viewer)) = self.viewer_mut(pane) {
-            viewer.live.select_at(row, column, extend);
-            self.render_selection(slot);
-        }
+        self.select(pane, |log| {
+            let extending = log.selection.filter(|_| extend);
+            LogSelection::at(&log.rows, row, column, extending).or(log.selection)
+        });
     }
 
     pub(super) fn select_word_at(&mut self, pane: PaneId, row: usize, column: usize) {
-        if let Some((slot, viewer)) = self.viewer_mut(pane) {
-            viewer.live.select_word_at(row, column);
-            self.render_selection(slot);
-        }
+        self.select(pane, |log| {
+            LogSelection::word_at(&log.rows, row, column).or(log.selection)
+        });
     }
 
     pub(super) fn select_all(&mut self, pane: PaneId) {
+        self.select(pane, |log| LogSelection::all(&log.rows));
+    }
+
+    fn select(&mut self, pane: PaneId, choose: impl FnOnce(&ShownLog) -> Option<LogSelection>) {
         if let Some((slot, viewer)) = self.viewer_mut(pane) {
-            viewer.live.select_all();
+            viewer.log.selection = choose(&viewer.log);
             self.render_selection(slot);
         }
+    }
+}
+
+/// Which part of a log to copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopiedPart {
+    Whole,
+    /// The rows the filters and the search leave.
+    Shown,
+    Selection,
+}
+
+/// How many records are shown, in the words of a search while there is one.
+fn record_status(query: &str, index: &LogIndex) -> String {
+    let count = usize::try_from(index.record_count()).unwrap_or(usize::MAX);
+    let id = if query.is_empty() {
+        "gui-log-records"
+    } else {
+        "gui-log-search-matches"
+    };
+    lookup_args(id, [("count", Arg::from(count))])
+}
+
+/// How far the rows a viewer shows were read. A search reads the log anew.
+fn reading_progress(index: Option<&Arc<LogIndex>>) -> String {
+    let percent = index.map_or(0, |index| index.percent_read());
+    lookup_args("gui-log-reading", [("percent", Arg::from(percent))])
+}
+
+fn count_i32(count: u64) -> i32 {
+    i32::try_from(count).unwrap_or(i32::MAX)
+}
+
+fn parse_log_level_name(value: &str) -> Option<LogLevel> {
+    match value {
+        "trace" => Some(LogLevel::Trace),
+        "debug" => Some(LogLevel::Debug),
+        "info" => Some(LogLevel::Info),
+        "warn" => Some(LogLevel::Warn),
+        "error" => Some(LogLevel::Error),
+        "fatal" => Some(LogLevel::Fatal),
+        "other" => Some(LogLevel::Other),
+        _ => None,
     }
 }
 
@@ -844,8 +926,8 @@ fn launch_rows(
 
 /// Writes a selection in reading order, bumping the revision rows react to:
 /// a selection is a call on a text item rather than a binding.
-fn write_selection(state: &LiveViewerState, row: &mut LogView) {
-    if let Some(selection) = state.selection.filter(|selection| !selection.is_empty()) {
+fn write_selection(log: &ShownLog, row: &mut LogView) {
+    if let Some(selection) = log.selection.filter(|selection| !selection.is_empty()) {
         let (start, end) = selection.ordered();
         row.selection_start_row = to_i32(start.row);
         row.selection_start_offset = to_i32(start.offset);
@@ -860,19 +942,6 @@ fn write_selection(state: &LiveViewerState, row: &mut LogView) {
         row.has_selection = false;
     }
     row.selection_revision = row.selection_revision.saturating_add(1);
-}
-
-/// Where a level's count sits among the seven.
-const fn level_slot(level: LogLevel) -> usize {
-    match level {
-        LogLevel::Trace => 0,
-        LogLevel::Debug => 1,
-        LogLevel::Info => 2,
-        LogLevel::Warn => 3,
-        LogLevel::Error => 4,
-        LogLevel::Fatal => 5,
-        LogLevel::Other => 6,
-    }
 }
 
 /// The pane callbacks of every log viewer.
@@ -935,19 +1004,21 @@ pub(super) fn register(ui: &AppWindow, views: &Rc<std::cell::RefCell<LogViews>>)
         }
     });
     let state = Rc::clone(views);
-    let weak = ui.as_weak();
     ui.on_log_copy(move |id| {
-        let text = pane(id).and_then(|id| state.borrow().text(id));
-        if let (Some(ui), Some(text)) = (weak.upgrade(), text) {
-            super::copy_to_clipboard(&ui, text);
+        if let Some(id) = pane(id) {
+            state.borrow().copy(id, CopiedPart::Whole);
         }
     });
     let state = Rc::clone(views);
-    let weak = ui.as_weak();
+    ui.on_log_copy_shown(move |id| {
+        if let Some(id) = pane(id) {
+            state.borrow().copy(id, CopiedPart::Shown);
+        }
+    });
+    let state = Rc::clone(views);
     ui.on_log_copy_selection(move |id| {
-        let text = pane(id).and_then(|id| state.borrow().selected_text(id));
-        if let (Some(ui), Some(text)) = (weak.upgrade(), text) {
-            ui.invoke_copy_text(SharedString::from(text));
+        if let Some(id) = pane(id) {
+            state.borrow().copy(id, CopiedPart::Selection);
         }
     });
     let state = Rc::clone(views);
@@ -975,16 +1046,53 @@ pub(super) fn register(ui: &AppWindow, views: &Rc<std::cell::RefCell<LogViews>>)
 }
 
 #[cfg(test)]
+impl LogViews {
+    /// Reports `log` as the reader of all of `source` does.
+    pub(super) fn report(&mut self, source: &LiveLogSource, log: Arc<LogIndex>) {
+        let generation = self
+            .readers
+            .get(&(source.clone(), String::new()))
+            .map(|reader| reader.generation);
+        let log = Ok(log);
+        if let Some(generation) = generation {
+            let mut changed = HashSet::new();
+            let source = source.clone();
+            self.apply(
+                LiveLogUpdate {
+                    source,
+                    generation,
+                    log,
+                },
+                &mut changed,
+            );
+            self.settle(&changed);
+        }
+    }
+
+    /// Every row a pane shows.
+    pub(super) fn shown_text(&self, pane: PaneId) -> String {
+        let rows = self
+            .slot(pane)
+            .and_then(|slot| self.slots[slot].as_ref())
+            .map(|viewer| Rc::clone(&viewer.log.rows));
+        rows.map_or_else(String::new, |rows| {
+            let shown: Vec<_> = rows.iter().map(|row| row.text).collect();
+            shown.join("\n")
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used)]
 
     use std::sync::mpsc::Receiver;
 
-    use ephervex_core::live_diagnostics::TailedLine;
+    use ephervex_core::live_diagnostics::WindowChange;
     use ephervex_model::{InstanceId, ServerId};
 
     use super::*;
-    use crate::backend::LiveLogLine;
+    use crate::controller::test_log::TestLog;
 
     fn views() -> (LogViews, Receiver<Command>) {
         let (sender, commands) = std::sync::mpsc::channel();
@@ -1004,32 +1112,83 @@ mod tests {
             .collect()
     }
 
-    fn client_update(instance: InstanceId, text: &str) -> LiveLogUpdate {
-        LiveLogUpdate {
-            source: LiveLogSource::client(instance),
-            generation: None,
-            reset: false,
-            missing: false,
-            source_truncated: false,
-            lines: vec![LiveLogLine::Client(TailedLine {
-                text: text.to_owned(),
-                truncation: None,
-            })],
-        }
+    /// Reports `log` as the reader of `source` for `query` does.
+    fn report(views: &mut LogViews, source: &LiveLogSource, query: &str, log: Arc<LogIndex>) {
+        let generation = generation(views, source, query).expect("the log is being read");
+        deliver(views, source, generation, log);
     }
 
-    fn deliver(views: &mut LogViews, update: &LiveLogUpdate) {
-        let mut changes = HashMap::new();
-        views.apply(update, &mut changes);
-        views.settle(changes);
+    fn generation(
+        views: &LogViews,
+        source: &LiveLogSource,
+        query: &str,
+    ) -> Option<LiveLogGeneration> {
+        views
+            .readers
+            .get(&(source.clone(), query.to_owned()))
+            .map(|reader| reader.generation)
+    }
+
+    fn deliver(
+        views: &mut LogViews,
+        source: &LiveLogSource,
+        generation: LiveLogGeneration,
+        log: Arc<LogIndex>,
+    ) {
+        deliver_report(views, source, generation, Ok(log));
+    }
+
+    fn deliver_report(
+        views: &mut LogViews,
+        source: &LiveLogSource,
+        generation: LiveLogGeneration,
+        log: Result<Arc<LogIndex>, String>,
+    ) {
+        let mut changed = HashSet::new();
+        let source = source.clone();
+        let update = LiveLogUpdate {
+            source,
+            generation,
+            log,
+        };
+        views.apply(update, &mut changed);
+        views.settle(&changed);
+    }
+
+    /// One pane on a client's live log, which holds `lines`.
+    fn client_log(lines: &[String]) -> (LogViews, Receiver<Command>, LiveLogSource, TestLog) {
+        let (mut views, commands) = views();
+        let host = InstanceId::new();
+        let source = LiveLogSource::client(host);
+        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
+        let mut log = TestLog::new(lines);
+        report(&mut views, &source, "", log.read());
+        (views, commands, source, log)
+    }
+
+    /// Writes `lines` to the log and reports it.
+    fn grow(views: &mut LogViews, source: &LiveLogSource, log: &mut TestLog, lines: &[String]) {
+        log.append(lines);
+        report(views, source, "", log.read());
+    }
+
+    fn log_line(level: &str, text: &str) -> String {
+        format!("[12:00:00] [main/{level}]: {text}")
     }
 
     fn sent(commands: &Receiver<Command>) -> Vec<String> {
         commands
             .try_iter()
             .map(|command| match command {
-                Command::OpenLiveLog { source, .. } => format!("open {}", source.kind()),
-                Command::CloseLiveLog(source) => format!("close {}", source.kind()),
+                Command::OpenLiveLog {
+                    source,
+                    query: None,
+                    ..
+                } => format!("open {}", source.kind()),
+                Command::OpenLiveLog { query, .. } => {
+                    format!("search {}", query.unwrap_or_default())
+                }
+                Command::CloseLiveLog(_) => "close".to_owned(),
                 Command::LoadDiagnostics { .. } => "list".to_owned(),
                 _ => "other".to_owned(),
             })
@@ -1040,7 +1199,7 @@ mod tests {
     const B: PaneId = PaneId::from_raw(2);
 
     #[test]
-    fn two_panes_follow_two_hosts_and_each_line_lands_only_in_its_own() {
+    fn two_panes_follow_two_hosts_and_each_log_lands_only_in_its_own() {
         let (mut views, _) = views();
         let (first, second) = (InstanceId::new(), InstanceId::new());
         views.sync(&[
@@ -1048,40 +1207,45 @@ mod tests {
             (B, InstalledHost::Instance(second), Surface::Logs),
         ]);
 
-        deliver(&mut views, &client_update(first, "first client"));
-        deliver(&mut views, &client_update(second, "second client"));
+        let mut log = TestLog::new(&["first client"]);
+        report(&mut views, &LiveLogSource::client(first), "", log.read());
+        let mut log = TestLog::new(&["second client"]);
+        report(&mut views, &LiveLogSource::client(second), "", log.read());
 
         assert_eq!(lines(&views, A), ["first client"]);
         assert_eq!(lines(&views, B), ["second client"]);
     }
 
     #[test]
-    fn two_panes_on_one_host_read_one_stream_with_their_own_filters() {
-        let (mut views, _) = views();
+    fn two_panes_on_one_host_read_one_log_with_their_own_filters() {
+        let (mut views, commands) = views();
         let host = InstanceId::new();
+        let source = LiveLogSource::client(host);
         views.sync(&[
             (A, InstalledHost::Instance(host), Surface::Logs),
             (B, InstalledHost::Instance(host), Surface::Logs),
         ]);
-        deliver(
-            &mut views,
-            &client_update(host, "[12:00:00] [main/INFO]: ready"),
-        );
-        deliver(
-            &mut views,
-            &client_update(host, "[12:00:01] [main/ERROR]: broke"),
-        );
+        assert_eq!(sent(&commands), ["open client"]);
+        let ready = log_line("INFO", "ready");
+        let mut log = TestLog::new(&[ready.clone(), log_line("ERROR", "broke")]);
+        report(&mut views, &source, "", log.read());
 
         views.set_level(A, "info", false);
         views.set_wrap(A, true);
         views.search(B, "ready");
+        assert_eq!(sent(&commands), ["search ready"]);
+        report(&mut views, &source, "ready", log.search("ready"));
 
         assert_eq!(lines(&views, A).len(), 1, "A hides INFO");
         assert!(row(&views, A).wrap_lines);
-        assert_eq!(lines(&views, B), ["[12:00:00] [main/INFO]: ready"]);
+        assert_eq!(lines(&views, B), [ready]);
         assert!(row(&views, B).info_enabled, "B keeps its own levels");
         assert!(!row(&views, B).wrap_lines);
         assert_eq!(row(&views, A).query, "", "A keeps its own search");
+
+        views.search(B, "");
+        assert_eq!(sent(&commands), ["close"], "the search is no longer read");
+        assert_eq!(lines(&views, B).len(), 2, "the whole log is back at once");
     }
 
     #[test]
@@ -1143,61 +1307,22 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_of_the_run_before_is_dropped_while_the_next_run_starts() {
-        let (mut views, _commands) = views();
-        let server = ServerId::new();
-        let host = InstalledHost::Server(server);
-        let source = LiveLogSource::Server(server);
-        views.sync(&[(A, host, Surface::Console)]);
-        views.reopen(&source);
-        let update = crate::backend::LiveLogUpdate {
-            source: source.clone(),
-            generation: None,
-            reset: true,
-            missing: false,
-            source_truncated: false,
-            lines: vec![LiveLogLine::Server(
-                ephervex_server::CapturedLine::from_bytes(
-                    ephervex_server::CaptureStream::Stdout,
-                    b"earlier run",
-                ),
-            )],
-        };
-        let mut changes = HashMap::new();
-        views.apply(&update, &mut changes);
-        views.settle(changes);
-
-        assert!(lines(&views, A).is_empty());
-        assert!(views.starting.contains(&source), "the wait goes on");
-    }
-
-    #[test]
-    fn the_first_line_of_a_starting_run_ends_the_wait_for_its_capture() {
+    fn a_report_on_the_run_before_is_dropped_while_the_next_run_starts() {
         let (mut views, commands) = views();
         let server = ServerId::new();
-        let host = InstalledHost::Server(server);
         let source = LiveLogSource::Server(server);
+        views.sync(&[(A, InstalledHost::Server(server), Surface::Console)]);
+        let before = generation(&views, &source, "").expect("reader");
+        sent(&commands);
         views.reopen(&source);
-        views.sync(&[(A, host, Surface::Console)]);
-        let update = crate::backend::LiveLogUpdate {
-            source,
-            generation: None,
-            reset: false,
-            missing: false,
-            source_truncated: false,
-            lines: vec![LiveLogLine::Server(
-                ephervex_server::CapturedLine::from_bytes(
-                    ephervex_server::CaptureStream::Stdout,
-                    b"ready",
-                ),
-            )],
-        };
-        let mut changes = HashMap::new();
-        views.apply(&update, &mut changes);
-        assert_eq!(sent(&commands), ["open server"]);
+        assert_eq!(sent(&commands), ["close"]);
 
-        views.sync(&[(A, host, Surface::Console), (B, host, Surface::Logs)]);
-        assert!(sent(&commands).is_empty());
+        let mut log = TestLog::new(&["earlier run"]);
+        deliver(&mut views, &source, before, log.read());
+
+        assert!(lines(&views, A).is_empty());
+        assert!(!row(&views, A).reading, "there is nothing to read yet");
+        assert!(views.starting.contains(&source), "the wait goes on");
     }
 
     #[test]
@@ -1216,17 +1341,7 @@ mod tests {
         assert_eq!(views.slot_of(B), -1);
 
         views.sync(&[(A, host, Surface::Mods)]);
-        assert_eq!(sent(&commands), ["close client"]);
-    }
-
-    fn launch_update(instance: InstanceId, launch: &str, text: &str) -> LiveLogUpdate {
-        LiveLogUpdate {
-            source: LiveLogSource::Client {
-                instance,
-                launch: Some(launch.to_owned()),
-            },
-            ..client_update(instance, text)
-        }
+        assert_eq!(sent(&commands), ["close"]);
     }
 
     fn opened(commands: &Receiver<Command>) -> Vec<String> {
@@ -1234,7 +1349,7 @@ mod tests {
             .try_iter()
             .filter_map(|command| match command {
                 Command::OpenLiveLog { source, .. } => Some(format!("open {}", source.id())),
-                Command::CloseLiveLog(source) => Some(format!("close {}", source.id())),
+                Command::CloseLiveLog(_) => Some("close".to_owned()),
                 _ => None,
             })
             .collect()
@@ -1290,10 +1405,22 @@ mod tests {
             "B still reads the first launch's log"
         );
 
-        deliver(&mut views, &client_update(instance, "first client"));
-        deliver(
+        let first = LiveLogSource::client(instance);
+        let second = LiveLogSource::Client {
+            instance,
+            launch: Some("second".to_owned()),
+        };
+        report(
             &mut views,
-            &launch_update(instance, "second", "second client"),
+            &first,
+            "",
+            TestLog::new(&["first client"]).read(),
+        );
+        report(
+            &mut views,
+            &second,
+            "",
+            TestLog::new(&["second client"]).read(),
         );
         assert_eq!(lines(&views, A), ["second client"]);
         assert_eq!(lines(&views, B), ["first client"]);
@@ -1301,7 +1428,7 @@ mod tests {
         views.follow_launch(B, "second");
         assert_eq!(
             opened(&commands),
-            [format!("close {instance}")],
+            ["close"],
             "B joins the reader A has, and nobody reads the first launch now"
         );
         assert_eq!(lines(&views, B), ["second client"]);
@@ -1328,81 +1455,25 @@ mod tests {
         );
     }
 
-    fn log_line(level: &str, text: &str) -> String {
-        format!("[12:00:00] [main/{level}]: {text}")
-    }
-
-    /// An update from the reader the views last asked for, as the backend
-    /// tags it.
-    fn from_reader(views: &LogViews, source: &LiveLogSource, lines: &[String]) -> LiveLogUpdate {
-        LiveLogUpdate {
-            source: source.clone(),
-            generation: views.readers.get(source).copied(),
-            reset: false,
-            missing: false,
-            source_truncated: false,
-            lines: lines
-                .iter()
-                .map(|text| {
-                    LiveLogLine::Client(TailedLine {
-                        text: text.clone(),
-                        truncation: None,
-                    })
-                })
-                .collect(),
-        }
-    }
-
     #[test]
     fn a_pane_opened_on_a_log_that_is_already_read_shows_it_whole_without_a_new_reader() {
-        let (mut views, commands) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        let mut snapshot = from_reader(
-            &views,
-            &source,
-            &[log_line("INFO", "first"), log_line("INFO", "second")],
-        );
-        snapshot.reset = true;
-        deliver(&mut views, &snapshot);
-        let reader = views.readers.get(&source).copied();
+        let (mut views, commands, source, mut log) =
+            client_log(&[log_line("INFO", "first"), log_line("INFO", "second")]);
+        let LiveLogSource::Client { instance, .. } = source else {
+            unreachable!()
+        };
+        let host = InstalledHost::Instance(instance);
         sent(&commands);
 
-        views.sync(&[
-            (A, InstalledHost::Instance(host), Surface::Logs),
-            (B, InstalledHost::Instance(host), Surface::Logs),
-        ]);
+        views.sync(&[(A, host, Surface::Logs), (B, host, Surface::Logs)]);
 
         assert!(sent(&commands).is_empty(), "the reader is not restarted");
-        assert_eq!(views.readers.get(&source).copied(), reader);
         assert_eq!(lines(&views, B), lines(&views, A));
         assert_eq!(lines(&views, B).len(), 2);
 
-        let next = from_reader(&views, &source, &[log_line("INFO", "third")]);
-        deliver(&mut views, &next);
+        grow(&mut views, &source, &mut log, &[log_line("INFO", "third")]);
         assert_eq!(lines(&views, A).len(), 3);
         assert_eq!(lines(&views, B).len(), 3, "every pane receives new records");
-    }
-
-    #[test]
-    fn a_pane_that_joins_before_the_first_snapshot_arrives_receives_it() {
-        let (mut views, commands) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        views.sync(&[
-            (A, InstalledHost::Instance(host), Surface::Logs),
-            (B, InstalledHost::Instance(host), Surface::Logs),
-        ]);
-        assert_eq!(sent(&commands), ["open client"]);
-
-        let mut snapshot = from_reader(&views, &source, &[log_line("INFO", "opened")]);
-        snapshot.reset = true;
-        deliver(&mut views, &snapshot);
-
-        assert_eq!(lines(&views, A).len(), 1);
-        assert_eq!(lines(&views, B).len(), 1);
     }
 
     #[test]
@@ -1410,94 +1481,63 @@ mod tests {
         let (mut views, commands) = views();
         let instance = InstanceId::new();
         let host = InstalledHost::Instance(instance);
-        let source = LiveLogSource::client(instance);
         views.sync(&[(A, host, Surface::Logs), (B, host, Surface::Logs)]);
         sent(&commands);
 
         views.sync(&[(B, host, Surface::Logs)]);
         assert!(sent(&commands).is_empty());
-        assert!(views.readers.contains_key(&source));
 
         views.sync(&[]);
-        assert_eq!(sent(&commands), ["close client"]);
-        assert!(!views.readers.contains_key(&source));
+        assert_eq!(sent(&commands), ["close"]);
+        assert!(views.readers.is_empty());
     }
 
     #[test]
-    fn an_update_from_a_reader_that_was_closed_never_reaches_the_one_that_replaced_it() {
+    fn a_report_from_a_reader_that_was_closed_never_reaches_the_one_that_replaced_it() {
         let (mut views, _) = views();
         let host = InstanceId::new();
         let source = LiveLogSource::client(host);
         let pane = [(A, InstalledHost::Instance(host), Surface::Logs)];
         views.sync(&pane);
-        let retired = from_reader(&views, &source, &[log_line("INFO", "from the old reader")]);
+        let retired = generation(&views, &source, "").expect("reader");
+        let mut log = TestLog::new(&["from the old reader"]);
 
         views.sync(&[]);
+        deliver(&mut views, &source, retired, log.read());
         views.sync(&pane);
-        assert_ne!(
-            views.readers.get(&source).copied(),
-            retired.generation,
-            "a reader asked for again is a new one"
-        );
-        deliver(&mut views, &retired);
-        assert!(lines(&views, A).is_empty(), "the stale update is dropped");
+        deliver(&mut views, &source, retired, log.read());
+        assert!(lines(&views, A).is_empty(), "the stale report is dropped");
 
-        let current = from_reader(&views, &source, &[log_line("INFO", "from the new reader")]);
-        deliver(&mut views, &current);
-        assert_eq!(lines(&views, A), [log_line("INFO", "from the new reader")]);
-    }
-
-    #[test]
-    fn an_update_from_a_reader_that_was_closed_is_dropped_while_nothing_reads_the_source() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        let retired = from_reader(&views, &source, &[log_line("INFO", "late")]);
-        views.sync(&[]);
-
-        let mut changes = HashMap::new();
-        views.apply(&retired, &mut changes);
-
-        assert!(changes.is_empty());
+        let mut log = TestLog::new(&["from the new reader"]);
+        report(&mut views, &source, "", log.read());
+        assert_eq!(lines(&views, A), ["from the new reader"]);
     }
 
     #[test]
     fn new_records_are_drawn_at_once_when_a_pane_is_not_following() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        let mut snapshot = from_reader(&views, &source, &[log_line("INFO", "before")]);
-        snapshot.reset = true;
-        deliver(&mut views, &snapshot);
+        let before = log_line("INFO", "before");
+        let (mut views, _, source, mut log) = client_log(std::slice::from_ref(&before));
         assert_eq!(row(&views, A).pending_lines, 0);
 
         views.set_follow(A, false);
         let revision = row(&views, A).revision;
-        let next = from_reader(
-            &views,
-            &source,
-            &[log_line("INFO", "after"), log_line("WARN", "later")],
-        );
-        deliver(&mut views, &next);
+        let next = [log_line("INFO", "after"), log_line("WARN", "later")];
+        grow(&mut views, &source, &mut log, &next);
 
+        let [after, later] = next;
         assert_eq!(
             lines(&views, A),
-            [
-                log_line("INFO", "before"),
-                log_line("INFO", "after"),
-                log_line("WARN", "later"),
-            ],
+            [before, after, later],
             "the records are in the viewer before it follows again"
         );
         assert!(!row(&views, A).follow);
         assert_eq!(row(&views, A).pending_lines, 2);
         assert!(row(&views, A).revision > revision);
 
-        let more = from_reader(&views, &source, &[log_line("INFO", "and more")]);
-        deliver(&mut views, &more);
+        grow(&mut views, &source, &mut log, &[log_line("INFO", "more")]);
         assert_eq!(row(&views, A).pending_lines, 3, "the count keeps growing");
+        views.search(A, "");
+        assert_eq!(row(&views, A).pending_lines, 3, "nothing else is searched");
 
         views.set_follow(A, true);
         assert_eq!(row(&views, A).pending_lines, 0);
@@ -1505,67 +1545,88 @@ mod tests {
     }
 
     #[test]
-    fn each_level_is_counted_whatever_the_filters_show() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        views.set_level(A, "info", false);
+    fn a_few_lines_before_very_many_warnings_come_back_once_warnings_are_hidden() {
+        const WARNINGS: usize = 20_000;
+        let mut written: Vec<String> = (0..50)
+            .map(|line| log_line("INFO", &line.to_string()))
+            .collect();
+        written.extend((0..WARNINGS).map(|line| log_line("WARN", &line.to_string())));
+        let (mut views, _, source, mut log) = client_log(&written);
+        let shown = |views: &LogViews| {
+            let rows = row(views, A).chunks;
+            let text = |at| rows.row_data(at).map(|row| row.text.to_string());
+            (rows.row_count(), text(0), text(rows.row_count() - 1))
+        };
+        let first = Some(log_line("INFO", "0"));
+        let last = Some(log_line("WARN", &(WARNINGS - 1).to_string()));
+        assert_eq!(shown(&views), (WARNINGS + 50, first.clone(), last.clone()));
 
-        let next = from_reader(
-            &views,
-            &source,
-            &[
-                log_line("INFO", "one"),
-                log_line("INFO", "two"),
-                log_line("WARN", "careful"),
-                log_line("ERROR", "broken"),
-            ],
-        );
-        deliver(&mut views, &next);
+        views.set_level(A, "warn", false);
+        assert_eq!(shown(&views), (50, first, Some(log_line("INFO", "49"))));
 
-        let shown = row(&views, A);
+        // What is written meanwhile goes through the filter too.
+        let more = [log_line("WARN", "hidden"), log_line("INFO", "late")];
+        grow(&mut views, &source, &mut log, &more);
+        assert_eq!(shown(&views).2, Some(log_line("INFO", "late")));
+        assert_eq!(shown(&views).0, 51);
+        let counts = row(&views, A);
         assert_eq!(
-            (shown.info_count, shown.warn_count, shown.error_count),
-            (2, 1, 1),
+            (counts.info_count, counts.warn_count),
+            (51, 20_001),
             "a hidden level still has its count"
         );
-        assert_eq!(shown.debug_count, 0);
+    }
+
+    #[test]
+    fn a_search_covers_the_whole_log_and_keeps_the_rows_until_it_has_read_some() {
+        let mut written = vec![log_line("INFO", "needle at the top")];
+        written.extend((0..5_000).map(|line| log_line("WARN", &line.to_string())));
+        let (mut views, _, source, log) = client_log(&written);
+
+        views.search(A, "needle");
+        assert!(row(&views, A).reading);
+        assert_eq!(lines(&views, A).len(), 5_001);
+        assert_eq!(row(&views, A).status, "", "no match was counted yet");
+
+        report(&mut views, &source, "needle", log.search("needle"));
+        let found = row(&views, A);
+        assert_eq!(lines(&views, A), [log_line("INFO", "needle at the top")]);
+        assert!(!found.reading && found.narrowed);
+        assert_eq!(
+            found.status,
+            lookup_args("gui-log-search-matches", [("count", Arg::from(1))])
+        );
+        assert_eq!(found.warn_count, 5_000, "the levels count the whole log");
     }
 
     #[test]
     fn only_records_the_pane_shows_count_as_new_lines() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
+        let (mut views, _, source, mut log) = client_log(&[]);
         views.set_level(A, "info", false);
         views.set_follow(A, false);
 
-        let next = from_reader(
-            &views,
-            &source,
-            &[log_line("INFO", "hidden"), log_line("ERROR", "shown")],
-        );
-        deliver(&mut views, &next);
+        let next = [
+            log_line("INFO", "hidden"),
+            log_line("ERROR", "boom"),
+            "\tat example.Main.run(Main.java:1)".to_owned(),
+        ];
+        grow(&mut views, &source, &mut log, &next);
 
-        assert_eq!(lines(&views, A), [log_line("ERROR", "shown")]);
-        assert_eq!(row(&views, A).pending_lines, 1);
+        assert_eq!(lines(&views, A).len(), 2, "the error and its trace line");
+        assert_eq!(row(&views, A).pending_lines, 2);
     }
 
     #[test]
     fn one_pane_following_does_not_change_what_another_pane_counts_as_new() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[
-            (A, InstalledHost::Instance(host), Surface::Logs),
-            (B, InstalledHost::Instance(host), Surface::Logs),
-        ]);
+        let (mut views, _, source, mut log) = client_log(&[]);
+        let LiveLogSource::Client { instance, .. } = source else {
+            unreachable!()
+        };
+        let host = InstalledHost::Instance(instance);
+        views.sync(&[(A, host, Surface::Logs), (B, host, Surface::Logs)]);
         views.set_follow(A, false);
 
-        let next = from_reader(&views, &source, &[log_line("INFO", "arrived")]);
-        deliver(&mut views, &next);
+        grow(&mut views, &source, &mut log, &[log_line("INFO", "new")]);
 
         assert_eq!(row(&views, A).pending_lines, 1);
         assert_eq!(row(&views, B).pending_lines, 0);
@@ -1574,110 +1635,121 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_above_new_records_survives_their_arrival() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        let mut snapshot = from_reader(
-            &views,
-            &source,
-            &[log_line("INFO", "one"), log_line("INFO", "two")],
-        );
-        snapshot.reset = true;
-        deliver(&mut views, &snapshot);
+    fn a_selection_above_new_records_survives_their_arrival_and_a_filter_ends_it() {
+        let (mut views, _, source, mut log) =
+            client_log(&[log_line("INFO", "one"), log_line("INFO", "two")]);
         views.set_follow(A, false);
         views.select_at(A, 0, 0, false);
         views.select_at(A, 1, 4, true);
         assert!(row(&views, A).has_selection);
 
-        let next = from_reader(&views, &source, &[log_line("INFO", "three")]);
-        deliver(&mut views, &next);
-
+        grow(&mut views, &source, &mut log, &[log_line("WARN", "three")]);
         assert!(
             row(&views, A).has_selection,
             "records appended below do not move the selected text"
         );
         assert_eq!(lines(&views, A).len(), 3);
+
+        views.set_level(A, "warn", false);
+        assert!(!row(&views, A).has_selection, "the rows are other ones");
     }
 
     #[test]
-    fn a_selection_survives_new_records_pushing_old_ones_out_of_a_full_log() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        let slot = views.slot(A).expect("viewer");
-        // A log at its retention cap drops its oldest record with every new one.
-        views.slots[slot].as_mut().expect("viewer").live.history =
-            ephervex_core::live_diagnostics::RetainedLog::new(3, usize::MAX);
-        let mut snapshot = from_reader(
-            &views,
-            &source,
-            &[
-                log_line("INFO", "one"),
-                log_line("INFO", "two"),
-                log_line("INFO", "three"),
-            ],
-        );
-        snapshot.reset = true;
-        deliver(&mut views, &snapshot);
-        views.set_follow(A, false);
-        views.select_at(A, 1, 0, false);
-        views.select_at(A, 1, 100, true);
-        let selected = views.selected_text(A);
-        assert_eq!(selected.as_deref(), Some(log_line("INFO", "two").as_str()));
+    fn a_selection_moves_up_with_its_rows_when_older_ones_go_away() {
+        let mut log = TestLog::new(&["one", "two", "three"]);
+        let rows = LogRows::default();
+        rows.show(&log.read(), LogFilter::all());
+        let selected = LogSelection::at(&rows, 1, 0, None).expect("a selection");
+        let dropping = |dropped| WindowChange {
+            reset: false,
+            dropped,
+            kept: 3 - dropped,
+            rows: 3 - dropped,
+        };
 
-        let next = from_reader(&views, &source, &[log_line("INFO", "four")]);
-        deliver(&mut views, &next);
+        let moved = selected.after(dropping(1)).expect("still there");
+        assert_eq!(moved.ordered().0.row, 0);
+        assert_eq!(selected.after(dropping(2)), None, "its row went away");
+    }
 
-        assert_eq!(lines(&views, A).len(), 3);
+    #[test]
+    fn each_copy_button_asks_for_the_part_it_names() {
+        let (mut views, commands, _, _log) =
+            client_log(&[log_line("INFO", "one"), log_line("WARN", "two")]);
+        views.set_level(A, "warn", false);
+        views.select_at(A, 0, 0, false);
+        commands.try_iter().for_each(drop);
+
+        views.copy(A, CopiedPart::Selection);
+        assert!(commands.try_recv().is_err(), "a caret selects nothing");
+        views.select_at(A, 0, 10, true);
+        let copied = |part| {
+            views.copy(A, part);
+            match commands.try_recv().expect("a copy") {
+                Command::CopyLog { log, what } => log
+                    .copy(what, usize::MAX, &|_| String::new())
+                    .expect("text"),
+                _ => unreachable!(),
+            }
+        };
+        assert_eq!(copied(CopiedPart::Selection), "[12:00:00]");
+        assert_eq!(copied(CopiedPart::Shown), log_line("INFO", "one"));
         assert_eq!(
-            views.selected_text(A),
-            selected,
-            "the selection moved up with its text"
-        );
-        assert_eq!(row(&views, A).pending_lines, 1);
-
-        let more = from_reader(&views, &source, &[log_line("INFO", "five")]);
-        deliver(&mut views, &more);
-        assert_eq!(
-            views.selected_text(A),
-            None,
-            "the selected record was pushed out"
+            copied(CopiedPart::Whole),
+            format!("{}\n{}", log_line("INFO", "one"), log_line("WARN", "two"))
         );
     }
 
     #[test]
-    fn the_new_line_count_follows_the_rows_a_filtered_stack_trace_adds() {
-        let (mut views, _) = views();
-        let host = InstanceId::new();
-        let source = LiveLogSource::client(host);
-        views.sync(&[(A, InstalledHost::Instance(host), Surface::Logs)]);
-        views.set_level(A, "all", false);
-        views.set_level(A, "error", true);
-        views.set_follow(A, false);
-
-        let trace = from_reader(
-            &views,
-            &source,
-            &[
-                log_line("ERROR", "boom"),
-                "\tat example.Main.run(Main.java:1)".to_owned(),
-                log_line("INFO", "unrelated"),
-            ],
-        );
-        deliver(&mut views, &trace);
-
-        assert_eq!(lines(&views, A).len(), 2, "the error and its trace line");
-        assert_eq!(row(&views, A).pending_lines, 2);
-    }
-
-    #[test]
-    fn a_saved_file_opened_in_a_second_pane_is_read_again() {
+    fn a_log_that_cannot_be_read_says_why_and_is_read_anew_when_opened_again() {
         let (mut views, commands) = views();
-        let host = InstanceId::new();
-        let host = InstalledHost::Instance(host);
+        let instance = InstanceId::new();
+        views.sync(&[(A, InstalledHost::Instance(instance), Surface::Logs)]);
+        views.show(A, LogMode::Files);
+        views.open_file(A, "latest.log");
+        sent(&commands);
+        let source = LiveLogSource::File {
+            scope: DiagnosticScope::Client(instance),
+            name: "latest.log".to_owned(),
+        };
+        let refused = generation(&views, &source, "").expect("reader");
+        deliver_report(&mut views, &source, refused, Err("gone".to_owned()));
+        assert!(!row(&views, A).reading);
+        assert_eq!(row(&views, A).failure, "gone");
+
+        views.open_file(A, "latest.log");
+        assert_eq!(sent(&commands), ["close", "open file"]);
+        assert!(row(&views, A).reading);
+        assert_eq!(row(&views, A).failure, "");
+        let mut log = TestLog::new(&["there"]);
+        report(&mut views, &source, "", log.read());
+        assert_eq!(lines(&views, A), ["there"]);
+
+        // A reader that finds the log readable again takes the failure back.
+        let reading = generation(&views, &source, "").expect("reader");
+        deliver_report(&mut views, &source, reading, Err("locked".to_owned()));
+        assert_eq!(lines(&views, A), ["there"], "what was read stays");
+        report(&mut views, &source, "", log.read());
+        assert_eq!(row(&views, A).failure, "");
+    }
+
+    #[test]
+    fn a_log_is_copied_only_once_all_of_it_was_read() {
+        let (mut views, commands, source, log) = client_log(&[log_line("INFO", "needle")]);
+        views.search(A, "needle");
+        commands.try_iter().for_each(drop);
+        views.copy(A, CopiedPart::Shown);
+        assert!(commands.try_recv().is_err(), "the search found nothing yet");
+        report(&mut views, &source, "needle", log.search("needle"));
+        views.copy(A, CopiedPart::Shown);
+        assert!(matches!(commands.try_recv(), Ok(Command::CopyLog { .. })));
+    }
+
+    #[test]
+    fn a_saved_file_opened_in_two_panes_is_read_once_and_opens_at_its_end() {
+        let (mut views, commands) = views();
+        let instance = InstanceId::new();
+        let host = InstalledHost::Instance(instance);
         views.sync(&[(A, host, Surface::Logs), (B, host, Surface::Logs)]);
         for pane in [A, B] {
             views.show(pane, LogMode::Files);
@@ -1685,13 +1757,23 @@ mod tests {
         sent(&commands);
 
         views.open_file(A, "latest.log");
+        assert!(row(&views, A).reading);
         views.open_file(B, "latest.log");
+        assert_eq!(sent(&commands), ["open file"]);
 
-        assert_eq!(
-            sent(&commands),
-            ["open file", "open file"],
-            "the file may have grown since the other pane read it"
-        );
+        let openings = row(&views, B).openings;
+        let source = LiveLogSource::File {
+            scope: DiagnosticScope::Client(instance),
+            name: "latest.log".to_owned(),
+        };
+        report(&mut views, &source, "", TestLog::new(&["saved"]).read());
+        for pane in [A, B] {
+            let shown = row(&views, pane);
+            assert_eq!(lines(&views, pane), ["saved"]);
+            assert!(!shown.follow && !shown.reading);
+            assert_ne!(shown.openings, openings);
+            assert_eq!(shown.pending_lines, 0, "opening a log is not news");
+        }
     }
 
     #[test]

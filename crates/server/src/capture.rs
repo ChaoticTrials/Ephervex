@@ -296,7 +296,8 @@ const SEGMENT_INSTANT_FORMAT: &str = "%Y%m%dT%H%M%S%.3fZ";
 const SEGMENT_INSTANT_LEN: usize = 20;
 
 /// The creation instant a segment's name carries.
-fn segment_instant(path: &Path) -> Option<DateTime<Utc>> {
+#[must_use]
+pub fn segment_instant(path: &Path) -> Option<DateTime<Utc>> {
     let name = path.file_name()?.to_str()?;
     let stamp = name.strip_prefix("capture-")?.get(..SEGMENT_INSTANT_LEN)?;
     NaiveDateTime::parse_from_str(stamp, SEGMENT_INSTANT_FORMAT)

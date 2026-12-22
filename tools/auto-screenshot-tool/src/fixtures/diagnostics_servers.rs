@@ -418,11 +418,7 @@ fn live_log(text: &str) -> LogView {
         mode: "live".into(),
         chunks: log_chunks(text),
         has_content: !lines.is_empty(),
-        status: lookup_args(
-            "gui-retained-log-records",
-            [("count", Arg::from(lines.len()))],
-        )
-        .into(),
+        status: lookup_args("gui-log-records", [("count", Arg::from(lines.len()))]).into(),
         content_columns: i32::try_from(columns).unwrap_or(80),
         follow: true,
         trace_enabled: true,

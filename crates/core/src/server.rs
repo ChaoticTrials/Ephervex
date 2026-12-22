@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::app::{App, JavaPlanRequest, JavaTarget};
 use crate::instance::validated_entity_name;
+use crate::live_diagnostics::{LogScanner, UnsavedOutput};
 use crate::runner::Hosting;
 use crate::server_pack::{
     ServerArchiveEvidence, ServerArchiveInstall, ServerContentSource, archive_import_source,
@@ -1594,18 +1595,20 @@ impl App {
         Ok(self.java_runtime_failure(host, attempted, lines()).await)
     }
 
-    /// Follows a server's capture from now on, whichever process supervises
-    /// the server. The first poll returns the newest `initial_lines` lines of
-    /// the latest run.
-    pub fn server_capture_tail(
+    /// Reads the captured output of a server's latest run, whichever process
+    /// supervises the server, followed by the lines in `unsaved`. With a
+    /// `query`, covers only the lines that hold it.
+    pub fn server_console_scanner(
         &self,
         id: ServerId,
-        initial_lines: usize,
-    ) -> CoreResult<crate::server_capture::ServerCaptureTail> {
+        unsaved: &UnsavedOutput,
+        query: Option<&str>,
+    ) -> CoreResult<LogScanner> {
         let record = self.server(id)?;
-        Ok(crate::server_capture::ServerCaptureTail::new(
+        Ok(LogScanner::capture(
             self.paths().server_capture_dir(record.id),
-            initial_lines,
+            unsaved.clone(),
+            query,
         ))
     }
 

@@ -17,22 +17,30 @@ files to investigate.
 
 ## Read logs and crash reports
 
-The live view shows recent output. **Log Files** lists files Minecraft wrote;
-**Crash Reports** lists its crash reports. A server's captured output is
-separate from its Minecraft log files. A file view reads a bounded portion,
-so a very large file may be truncated on screen.
+The live view shows the output of the current or latest run. **Log Files** lists
+files Minecraft wrote; **Crash Reports** lists its crash reports. A server's
+captured output is separate from its Minecraft log files. A log is shown from
+its first line to its last, however large it is. Ephervex reads the part in
+view from disk, so a very large log takes a moment to read through when you
+open or search it, and the view shows how far that got.
 
 <Tabs groupId="interface" queryString="interface">
 <TabItem value="gui" label="Desktop" default>
 
 Open a client or server workspace and select **Logs**. Switch between **Live /
 Latest Log** (or **Captured output** on a server), **Log Files**, and **Crash
-Reports**. Select a saved file on the left to read it. Use **Find** to search
-the open file. The live view is a dark console that counts the records of each
-level; choose a level to show only those records, search retained output, or
-copy selected lines. While **Following** is on, the newest line stays in view.
-Scroll up or pause following to read older output, and select **Jump to
-Latest** to return. **Folder** opens the folder for the current view.
+Reports**. Select a saved file on the left to read it. A log is drawn as a dark
+console that counts the records of each level. Choose a level to show or hide
+its records, and use **Find** to show only the records that hold a text. The
+counts, the levels, and the search cover the whole log. While **Following** is
+on, the newest line stays in view. Scroll up or pause following to read older
+output, and select **Jump to Latest** to return. **Folder** opens the folder for
+the current view.
+
+**Copy Selection** copies the lines you selected and **Copy Whole Log** the log
+from its first line. While a level or a search hides some lines, **Copy Shown
+Lines** copies the ones that are left. Both become available once the whole log
+was read. A copy can be up to 32 MiB; for more, open the file from its folder.
 
 <ThemeScreenshot state="client-logs-live" alt="Client Logs tab with a live log, level filters, and search" />
 

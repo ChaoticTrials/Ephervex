@@ -6,7 +6,7 @@ use ephervex_gui::ui::{
 };
 use ephervex_gui::workspace_layout::Surface;
 use ephervex_i18n::{Arg, lookup, lookup_args};
-use slint::{ComponentHandle, Model, SharedString};
+use slint::{Model, SharedString};
 
 use super::java;
 use super::{
@@ -466,22 +466,7 @@ pub(crate) fn client_logs_live(ui: &AppWindow) {
         .map(|chunk| chunk.text.chars().count())
         .max()
         .unwrap_or(80);
-    let records = lookup_args(
-        "gui-retained-log-records",
-        [("count", Arg::from(chunks.len()))],
-    );
-    // A followed log sits at its newest line, which the viewer does once a
-    // new line arrives after its first layout.
-    let weak = ui.as_weak();
-    slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-        if let Some(ui) = weak.upgrade() {
-            let views = ui.get_log_views();
-            if let Some(mut view) = views.row_data(0) {
-                view.revision += 1;
-                views.set_row_data(0, view);
-            }
-        }
-    });
+    let records = lookup_args("gui-log-records", [("count", Arg::from(chunks.len()))]);
     open_surface(
         ui,
         Surface::Logs,

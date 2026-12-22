@@ -1,6 +1,6 @@
 //! Non-blocking bridge from Slint callbacks to `ephervex-core` services.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -17,7 +17,9 @@ use ephervex_core::ImportedPack;
 use ephervex_core::ManagedModInstallation;
 use ephervex_core::ManagedMutationReport;
 use ephervex_core::ServerCommitWarning;
-use ephervex_core::live_diagnostics::TailedLine;
+use ephervex_core::live_diagnostics::{
+    LOG_COPY_BYTES, LogCopy, LogCopyError, LogIndex, LogScanner, UnsavedOutput,
+};
 use ephervex_core::{
     App, AuthEvent, AuthObserver, AuxiliaryKind, CancellationToken, ClientFolder, ClientModOutcome,
     ClientModPlan, ConnectionTarget, CoreError, CoreResult, CrashReview, CredentialOutcome,
@@ -834,15 +836,21 @@ pub enum Command {
         id: ServerId,
         name: String,
     },
-    /// Starts, or restarts from the beginning, one log source. Every view on
-    /// that source receives what it sends, tagged with `generation` so that
-    /// updates from a reader this request replaced can be told apart.
+    /// Reads one log from its beginning and keeps following it. With a query,
+    /// covers only the records that hold it. What it sends carries
+    /// `generation`, which also closes it.
     OpenLiveLog {
         source: LiveLogSource,
+        query: Option<String>,
         generation: LiveLogGeneration,
     },
-    /// Stops following a source no view reads any more.
-    CloseLiveLog(LiveLogSource),
+    /// Stops a reader no view needs any more.
+    CloseLiveLog(LiveLogGeneration),
+    /// Reads text out of a log for the clipboard.
+    CopyLog {
+        log: Arc<LogIndex>,
+        what: LogCopy,
+    },
     SaveServerProperties {
         server: ServerId,
         network: ServerNetworkSettings,
@@ -1010,10 +1018,8 @@ pub enum LiveLogSource {
     Server(ServerId),
     /// One log file, opened from a diagnostics list.
     ///
-    /// A file that has finished being written has no live half, but it is the
-    /// same text carrying the same levels, and it is read for the same reasons.
-    /// Routing it through the retained log is what gives a saved log the level
-    /// filters, the search, and the copy that the live view has.
+    /// It is read the way the live log is, so a saved log has the same level
+    /// filters, search, and copy, and one still being written keeps growing.
     File {
         scope: DiagnosticScope,
         /// The entry name a listing gave out. Never a path.
@@ -1057,20 +1063,11 @@ impl LiveLogSource {
     }
 }
 
-#[derive(Debug, Clone)]
-pub enum LiveLogLine {
-    Client(TailedLine),
-    Server(ephervex_core::CapturedLine),
-    /// One line of an opened file, whose level is read from the text itself.
-    File(String),
-}
-
 /// Names one reader of a live-log source.
 ///
 /// Each request to read a source carries a new generation, and every update
-/// that reader sends carries it back. A reader that has been replaced or closed
-/// can still deliver one last update, and the generation is what lets the
-/// receiver drop it instead of appending stale or duplicate records.
+/// that reader sends carries it back. A reader that has been closed can still
+/// deliver one last update, which the generation lets the receiver drop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LiveLogGeneration(u64);
 
@@ -1080,16 +1077,13 @@ impl LiveLogGeneration {
     }
 }
 
+/// How far a reader got, which replaces what it sent before, or why it cannot
+/// read the log.
 #[derive(Debug, Clone)]
 pub struct LiveLogUpdate {
     pub source: LiveLogSource,
-    /// The reader that produced this update, or `None` for output a forwarder
-    /// delivers directly, which no reader's replacement can make stale.
-    pub generation: Option<LiveLogGeneration>,
-    pub reset: bool,
-    pub missing: bool,
-    pub source_truncated: bool,
-    pub lines: Vec<LiveLogLine>,
+    pub generation: LiveLogGeneration,
+    pub log: Result<Arc<LogIndex>, String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2299,6 +2293,8 @@ pub enum Event {
     ServerWorkspace(ServerWorkspaceData),
     ServerStatistics(ServerStatisticsData),
     LiveLog(LiveLogUpdate),
+    /// The text [`Command::CopyLog`] read, for the clipboard.
+    LogCopied(String),
     /// The launches a client is running alongside its first, by handle, as
     /// a tail of one of its live logs last saw them.
     ClientLaunches {
@@ -2769,177 +2765,58 @@ pub struct BackendHandle {
     pub events: Receiver<Event>,
 }
 
-/// Which servers this process delivers the output of, and in what order.
+/// The output of each server this process started that its capture could not
+/// save, for the server's Console to show after the saved lines.
 ///
 /// A server is supervised by a runner process of its own, which outlives this
-/// one. While this process is the one that started a run, it also receives the
-/// run's events and delivers its output from them; otherwise the capture
-/// follower is the only source.
+/// one. Its Console reads the capture, whichever process started the server;
+/// only a process that receives the run's events can know what the capture is
+/// missing.
 #[derive(Debug, Clone, Default)]
-pub struct SupervisedServers {
-    /// How many forwarders of this process deliver each server's output.
-    forwarding: Arc<Mutex<HashMap<ServerId, usize>>>,
-    /// The ordering point between each server's capture follower and forwarders.
-    deliveries: Arc<Mutex<HashMap<ServerId, Arc<Mutex<ConsoleDelivery>>>>>,
-}
+pub struct UnsavedOutputs(Arc<Mutex<HashMap<ServerId, UnsavedOutput>>>);
 
-/// Orders the lines a server's Console gets from the capture follower and from
-/// the forwarder of this process, which both carry what the supervisor writes
-/// to the capture before it emits the line.
-///
-/// The follower holds it from reading the capture until its update is sent, and
-/// the forwarder while it sends. A line the forwarder delivers first is in any
-/// snapshot read after it, and one the follower already sent is dropped when
-/// the forwarder reaches it.
-#[derive(Debug, Default)]
-struct ConsoleDelivery {
-    /// The newest lines the follower sent, oldest first, for the forwarder's
-    /// lines to be matched against.
-    sent: VecDeque<ephervex_core::CapturedLine>,
-}
-
-impl ConsoleDelivery {
-    /// Remembers the lines the follower sent, since a forwarder may still hold
-    /// them whether or not it is registered as delivering the server.
-    fn note_sent(&mut self, update: &ephervex_core::CaptureUpdate) {
-        if update.reset {
-            self.sent.clear();
-        }
-        self.sent.extend(update.lines.iter().cloned());
-        let surplus = self.sent.len().saturating_sub(SERVER_CONSOLE_LINES);
-        self.sent.drain(..surplus);
-    }
-
-    /// The forwarded lines the Console does not hold yet.
-    fn without_sent_lines(&mut self, lines: Vec<LiveLogLine>) -> Vec<LiveLogLine> {
-        if self.sent.is_empty() {
-            return lines;
-        }
-        lines
-            .into_iter()
-            .filter(|line| !self.was_sent(line))
-            .collect()
-    }
-
-    /// Whether the follower already sent this forwarded line. Lines arrive in
-    /// capture order, so the first one it did not send is newer than all it did.
-    fn was_sent(&mut self, line: &LiveLogLine) -> bool {
-        let LiveLogLine::Server(line) = line else {
-            return false;
-        };
-        if let Some(index) = self.sent.iter().position(|shown| shown == line) {
-            self.sent.drain(..=index);
-            return true;
-        }
-        // Older than the lines kept: the reset left it out already.
-        if self
-            .sent
-            .front()
-            .is_some_and(|oldest| line.timestamp < oldest.timestamp)
-        {
-            return true;
-        }
-        self.sent.clear();
-        false
-    }
-}
-
-/// Keeps a server marked as forwarded by this process while its forwarder lives.
-#[derive(Debug)]
-struct ForwardingGuard {
-    supervised: SupervisedServers,
-    server: ServerId,
-}
-
-impl Drop for ForwardingGuard {
-    fn drop(&mut self) {
-        if let Ok(mut forwarding) = self.supervised.forwarding.lock()
-            && let Some(count) = forwarding.get_mut(&self.server)
-        {
-            *count -= 1;
-            if *count == 0 {
-                forwarding.remove(&self.server);
-            }
-        }
-    }
-}
-
-impl SupervisedServers {
-    fn forward(&self, server: ServerId) -> ForwardingGuard {
-        if let Ok(mut forwarding) = self.forwarding.lock() {
-            *forwarding.entry(server).or_default() += 1;
-        }
-        ForwardingGuard {
-            supervised: self.clone(),
-            server,
-        }
-    }
-
-    fn delivery(&self, server: ServerId) -> Arc<Mutex<ConsoleDelivery>> {
-        let mut deliveries = self
-            .deliveries
+impl UnsavedOutputs {
+    fn of(&self, server: ServerId) -> UnsavedOutput {
+        let mut outputs = self
+            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(deliveries.entry(server).or_default())
-    }
-
-    /// Whether a forwarder of this process is delivering the server's output.
-    fn forwards(&self, server: ServerId) -> bool {
-        self.forwarding
-            .lock()
-            .is_ok_and(|forwarding| forwarding.contains_key(&server))
+        outputs.entry(server).or_default().clone()
     }
 }
 
-/// A server's events as a forwarder reads them, each one noted as it is taken
-/// off the channel.
-///
-/// Noting belongs to reading rather than to the forwarder's own branches,
-/// because a forwarder takes a burst of output and any other event that lands
-/// in it together, and a `Started` or `Finished` taken that way must count too.
+/// A server's events as a forwarder reads them, each one noted for the
+/// server's Console as it is taken off the channel.
 struct ObservedServerEvents {
     events: ServerEvents,
-    supervised: SupervisedServers,
-    server: ServerId,
-    /// Held while a supervisor of this process runs the server, which is when
-    /// its events are the only thing that delivers the output.
-    forwarding: Option<ForwardingGuard>,
+    unsaved: UnsavedOutput,
+    /// Whether this run sent any event. One that reuses a server that was
+    /// started elsewhere sends none.
+    observed: bool,
 }
 
 impl ObservedServerEvents {
-    const fn new(events: ServerEvents, supervised: SupervisedServers, server: ServerId) -> Self {
+    const fn new(events: ServerEvents, unsaved: UnsavedOutput) -> Self {
         Self {
             events,
-            supervised,
-            server,
-            forwarding: None,
-        }
-    }
-
-    /// Notes one event taken off the channel. A run that reuses a server that
-    /// was started elsewhere emits no event, so it never marks the server.
-    fn observe(&mut self, event: &ServerEvent) {
-        match event {
-            ServerEvent::Preparing { .. } | ServerEvent::Started { .. }
-                if self.forwarding.is_none() =>
-            {
-                self.forwarding = Some(self.supervised.forward(self.server));
-            }
-            ServerEvent::Finished { .. } => self.forwarding = None,
-            _ => {}
+            unsaved,
+            observed: false,
         }
     }
 
     async fn recv(&mut self) -> Option<ServerEvent> {
         let event = self.events.recv().await?;
-        self.observe(&event);
+        self.unsaved.observe(&event);
+        self.observed = true;
         Some(event)
     }
+}
 
-    fn try_recv(&mut self) -> Result<ServerEvent, tokio::sync::mpsc::error::TryRecvError> {
-        let event = self.events.try_recv()?;
-        self.observe(&event);
-        Ok(event)
+impl Drop for ObservedServerEvents {
+    fn drop(&mut self) {
+        if self.observed {
+            self.unsaved.stop_observing();
+        }
     }
 }
 
@@ -3308,20 +3185,12 @@ pub fn spawn() -> BackendHandle {
     let (command_tx, command_rx) = mpsc::channel();
     let (event_tx, event_rx) = mpsc::channel();
     let cancellations = Arc::new(Mutex::new(HashMap::new()));
-    let supervised = SupervisedServers::default();
     let worker_events = event_tx.clone();
     let worker_cancellations = Arc::clone(&cancellations);
-    let worker_supervised = supervised.clone();
     if let Err(error) = thread::Builder::new()
         .name("ephervex-core-worker".to_owned())
         .spawn(move || {
-            run_worker(
-                App::open,
-                command_rx,
-                worker_events,
-                worker_cancellations,
-                worker_supervised,
-            );
+            run_worker(App::open, command_rx, worker_events, worker_cancellations);
         })
     {
         tracing::error!(%error, "could not start the GUI core worker");
@@ -3359,7 +3228,6 @@ fn run_worker(
     commands: Receiver<Command>,
     events: Sender<Event>,
     cancellations: CancellationRegistry,
-    supervised: SupervisedServers,
 ) {
     let _stop_report = WorkerStopReport {
         events: events.clone(),
@@ -3388,11 +3256,9 @@ fn run_worker(
         send_error(&events, &error);
     }
     send_snapshot(&mut app, &events);
-    // One tail per client log being read, each stopped on its own, so two
-    // views can follow two clients at once.
-    let mut client_tails: HashMap<ClientLogKey, Arc<AtomicBool>> = HashMap::new();
-    // The same for the servers whose console is open.
-    let mut server_tails: HashMap<ServerId, Arc<AtomicBool>> = HashMap::new();
+    // Every log being read, each stopped on its own.
+    let mut log_readers: LogReaders = HashMap::new();
+    let unsaved = UnsavedOutputs::default();
     let refreshed_mods: RefreshedHosts = Arc::new(Mutex::new(HashSet::new()));
     let changing: ChangingHosts = Arc::new(Mutex::new(HashMap::new()));
     let launches: RunningLaunches = Arc::new(Mutex::new(HashMap::new()));
@@ -4007,7 +3873,7 @@ fn run_worker(
                             LaunchTracking {
                                 cancellations: Arc::clone(&cancellations),
                                 launches: Arc::clone(&launches),
-                                supervised: supervised.clone(),
+                                unsaved: unsaved.clone(),
                             },
                             ConnectRun {
                                 client,
@@ -4039,7 +3905,7 @@ fn run_worker(
                                 &app,
                                 &events,
                                 &changing,
-                                &supervised,
+                                &unsaved,
                                 &cancellations,
                                 server,
                             );
@@ -4076,7 +3942,7 @@ fn run_worker(
                     LaunchTracking {
                         cancellations: Arc::clone(&cancellations),
                         launches: Arc::clone(&launches),
-                        supervised: supervised.clone(),
+                        unsaved: unsaved.clone(),
                     },
                     ConnectRun {
                         client,
@@ -6052,14 +5918,7 @@ fn run_worker(
                 }
             }
             Command::StartServer(server) => {
-                start_server(
-                    &app,
-                    &events,
-                    &changing,
-                    &supervised,
-                    &cancellations,
-                    server,
-                );
+                start_server(&app, &events, &changing, &unsaved, &cancellations, server);
             }
             Command::StopServer(server) => {
                 spawn_server_control(app.paths().clone(), &events, server, ServerControl::Stop);
@@ -6106,7 +5965,7 @@ fn run_worker(
                             LaunchTracking {
                                 cancellations: Arc::clone(&cancellations),
                                 launches: Arc::clone(&launches),
-                                supervised: supervised.clone(),
+                                unsaved: unsaved.clone(),
                             },
                             ClientRestart {
                                 instance,
@@ -6716,29 +6575,24 @@ fn run_worker(
                     &refreshed_mods,
                 );
             }
-            Command::OpenLiveLog { source, generation } => {
-                open_live_log(
-                    &app,
+            Command::OpenLiveLog {
+                source,
+                query,
+                generation,
+            } => {
+                let reader = LogReader {
                     source,
+                    query,
                     generation,
-                    &events,
-                    &supervised,
-                    &mut client_tails,
-                    &mut server_tails,
-                );
-            }
-            Command::CloseLiveLog(source) => {
-                let stop = match source {
-                    LiveLogSource::Client { instance, launch } => {
-                        client_tails.remove(&(instance, launch))
-                    }
-                    LiveLogSource::Server(server) => server_tails.remove(&server),
-                    LiveLogSource::File { .. } => None,
                 };
-                if let Some(stop) = stop {
+                open_log(&app, &reader, &unsaved, &events, &mut log_readers);
+            }
+            Command::CloseLiveLog(generation) => {
+                if let Some(stop) = log_readers.remove(&generation) {
                     stop.store(true, Ordering::Relaxed);
                 }
             }
+            Command::CopyLog { log, what } => copy_log(log, what, &events),
             Command::SaveServerProperties {
                 server,
                 network,
@@ -9754,148 +9608,183 @@ fn spawn_server_statistics_request(paths: Paths, events: &Sender<Event>, server:
     });
 }
 
-fn open_live_log(
-    app: &App,
+/// The stop flag of each log reader that is running.
+type LogReaders = HashMap<LiveLogGeneration, Arc<AtomicBool>>;
+
+/// One requested log reader.
+#[derive(Clone)]
+struct LogReader {
     source: LiveLogSource,
+    query: Option<String>,
     generation: LiveLogGeneration,
-    events: &Sender<Event>,
-    supervised: &SupervisedServers,
-    client_tails: &mut HashMap<ClientLogKey, Arc<AtomicBool>>,
-    server_tails: &mut HashMap<ServerId, Arc<AtomicBool>>,
-) {
-    match source.clone() {
-        // A file is read once. There is no tail to follow: a rotated log is
-        // finished, and the one being written to is reachable as the live view.
-        LiveLogSource::File { scope, ref name } => {
-            match app.read_diagnostic(&DiagnosticRequest::new(scope, DiagnosticKind::Log, name)) {
-                Ok(view) => {
-                    let _ = events.send(Event::LiveLog(LiveLogUpdate {
-                        source,
-                        generation: Some(generation),
-                        reset: true,
-                        missing: false,
-                        // A window rather than the whole file, exactly as the
-                        // plain reader took it, and said so for the same reason.
-                        source_truncated: view.truncated,
-                        lines: view
-                            .text
-                            .lines()
-                            .map(|line| LiveLogLine::File(line.to_owned()))
-                            .collect(),
-                    }));
-                }
-                Err(error) => send_error(events, &error),
+}
+
+impl LogReader {
+    fn scanner(&self, app: &App, unsaved: &UnsavedOutputs) -> CoreResult<LogScanner> {
+        let query = self.query.as_deref();
+        match &self.source {
+            LiveLogSource::File { scope, name } => {
+                // A saved log that is gone is a failure, not a log that has
+                // yet to be written.
+                app.diagnostic_path(*scope, DiagnosticKind::Log, name)?;
+                app.log_scanner(*scope, name, query)
             }
-        }
-        LiveLogSource::Server(server) => {
-            follow_server_capture(app, supervised, server, generation, events, server_tails);
-        }
-        LiveLogSource::Client { instance, launch } => {
-            follow_client_log(app, instance, launch, generation, events, client_tails);
+            LiveLogSource::Server(server) => {
+                app.server_console_scanner(*server, &unsaved.of(*server), query)
+            }
+            LiveLogSource::Client { instance, launch } => {
+                app.client_log_scanner(*instance, launch.as_deref(), query)
+            }
         }
     }
 }
 
-/// Which launch's live log of which client a tail follows: `None` is the
-/// client's first launch.
-type ClientLogKey = (InstanceId, Option<String>);
+impl LogReader {
+    fn report(&self, events: &Sender<Event>, log: Result<Arc<LogIndex>, String>) {
+        let _ = events.send(Event::LiveLog(LiveLogUpdate {
+            source: self.source.clone(),
+            generation: self.generation,
+            log,
+        }));
+    }
+}
 
-/// How many polls of a client's live log pass between two looks at which
+/// How long a reader that has read everything waits before it looks again.
+const LOG_POLL: Duration = Duration::from_millis(120);
+
+/// How often a reader reports how far it got while more is waiting.
+const LOG_PROGRESS: Duration = Duration::from_millis(100);
+
+/// How many looks at a client's live log pass between two looks at which
 /// launches the client is running.
 const CLIENT_LAUNCHES_POLLS: u32 = 8;
 
-/// Tails the `latest.log` of one launch of a client on a thread of its own
-/// until its stop flag is raised.
-///
-/// While it runs it also reports which launches the client is running
-/// alongside its first, whenever that changes, so a view of the log can offer
-/// each of them.
-fn follow_client_log(
+/// Reads a log on a thread of its own until its stop flag is raised.
+fn open_log(
     app: &App,
-    instance: InstanceId,
-    launch: Option<String>,
-    generation: LiveLogGeneration,
+    reader: &LogReader,
+    unsaved: &UnsavedOutputs,
     events: &Sender<Event>,
-    client_tails: &mut HashMap<ClientLogKey, Arc<AtomicBool>>,
+    readers: &mut LogReaders,
 ) {
-    let mut tail = match app.client_log_tail(instance, launch.as_deref()) {
-        Ok(tail) => tail,
+    let scanner = match reader.scanner(app, unsaved) {
+        Ok(scanner) => scanner,
         Err(error) => {
+            reader.report(events, Err(localized_error(&error)));
             send_error(events, &error);
             return;
         }
     };
-    // Opening a client that already has a tail replaces it, so every view on
-    // it receives the whole log again. The views ask only when none of them
-    // holds the log already.
     let stop = Arc::new(AtomicBool::new(false));
-    if let Some(previous) = client_tails.insert((instance, launch.clone()), Arc::clone(&stop)) {
-        previous.store(true, Ordering::Relaxed);
-    }
-    let source = LiveLogSource::Client { instance, launch };
+    readers.insert(reader.generation, Arc::clone(&stop));
     let paths = app.paths().clone();
-    let events = events.clone();
+    let (thread_reader, thread_events) = (reader.clone(), events.clone());
     if let Err(error) = thread::Builder::new()
-        .name("ephervex-client-log-tail".to_owned())
-        .spawn(move || {
-            let app = match App::open_at(paths) {
-                Ok(app) => app,
-                Err(error) => {
-                    send_error(&events, &error);
-                    return;
-                }
-            };
-            let mut first = true;
-            let mut launches: Option<Vec<String>> = None;
-            let mut polls_since_launches = CLIENT_LAUNCHES_POLLS;
-            while !stop.load(Ordering::Relaxed) {
-                if polls_since_launches >= CLIENT_LAUNCHES_POLLS {
-                    polls_since_launches = 0;
-                    if let Ok(running) = additional_launches(&app, instance)
-                        && launches.as_ref() != Some(&running)
-                    {
-                        let _ = events.send(Event::ClientLaunches {
-                            instance,
-                            launches: running.clone(),
-                        });
-                        launches = Some(running);
-                    }
-                }
-                polls_since_launches += 1;
-                match app.poll_client_log(&mut tail) {
-                    Ok(mut update) => {
-                        if tail_launch_ended(&app, &source)
-                            && let Some(line) = tail.finish_partial_line()
-                        {
-                            update.lines.push(line);
-                        }
-                        let has_update = first
-                            || update.reset
-                            || !update.lines.is_empty()
-                            || update.skipped_bytes > 0;
-                        // Stopped while it polled: its replacement has already
-                        // read the log from the start.
-                        if has_update && !stop.load(Ordering::Relaxed) {
-                            let _ = events.send(Event::LiveLog(LiveLogUpdate {
-                                source: source.clone(),
-                                generation: Some(generation),
-                                reset: first || update.reset,
-                                missing: update.missing,
-                                source_truncated: update.skipped_bytes > 0,
-                                lines: update.lines.into_iter().map(LiveLogLine::Client).collect(),
-                            }));
-                        }
-                        first = false;
-                    }
-                    Err(error) => {
-                        tracing::warn!(%error, "client latest.log tail poll failed");
-                    }
-                }
-                thread::sleep(Duration::from_millis(120));
+        .name("ephervex-log-reader".to_owned())
+        .spawn(move || match App::open_at(paths) {
+            Ok(app) => read_log(&app, &thread_reader, scanner, &stop, &thread_events),
+            Err(error) => {
+                thread_reader.report(&thread_events, Err(localized_error(&error)));
+                send_error(&thread_events, &error);
             }
         })
     {
-        tracing::error!(%error, "could not start the client latest.log tail");
+        tracing::error!(%error, "could not start a log reader");
+        reader.report(events, Err(lookup("error-diagnostics-file-unreadable")));
+    }
+}
+
+/// Reads a log to its end and then follows it, reporting how far it got.
+///
+/// The reader of a client's log also reports which launches the client is
+/// running alongside its first, whenever that changes, so a view of the log
+/// can offer each of them.
+fn read_log(
+    app: &App,
+    reader: &LogReader,
+    mut scanner: LogScanner,
+    stop: &AtomicBool,
+    events: &Sender<Event>,
+) {
+    let mut unreported = true;
+    let mut reported: Option<std::time::Instant> = None;
+    let mut failing = false;
+    let mut launches: Option<Vec<String>> = None;
+    let mut looks = 0;
+    while !stop.load(Ordering::Relaxed) {
+        let behind = match app.advance_log(&mut scanner) {
+            Ok(progress) => {
+                unreported |= progress.changed || failing;
+                failing = false;
+                progress.behind
+            }
+            Err(error) => {
+                if !failing && !stop.load(Ordering::Relaxed) {
+                    tracing::warn!(%error, "a log could not be read");
+                    reader.report(events, Err(localized_error(&error)));
+                }
+                failing = true;
+                false
+            }
+        };
+        let due = !behind || reported.is_none_or(|last| last.elapsed() >= LOG_PROGRESS);
+        if unreported && due && !failing && !stop.load(Ordering::Relaxed) {
+            reader.report(events, Ok(scanner.index()));
+            unreported = false;
+            reported = Some(std::time::Instant::now());
+        }
+        if behind {
+            continue;
+        }
+        if let LiveLogSource::Client { instance, .. } = reader.source
+            && reader.query.is_none()
+            && looks % CLIENT_LAUNCHES_POLLS == 0
+            && let Ok(running) = additional_launches(app, instance)
+            && launches.as_ref() != Some(&running)
+        {
+            let _ = events.send(Event::ClientLaunches {
+                instance,
+                launches: running.clone(),
+            });
+            launches = Some(running);
+        }
+        looks = looks.wrapping_add(1);
+        thread::sleep(LOG_POLL);
+    }
+}
+
+/// Reads text out of a log on a thread of its own, because it can be long.
+fn copy_log(log: Arc<LogIndex>, what: LogCopy, events: &Sender<Event>) {
+    let events = events.clone();
+    if let Err(error) = thread::Builder::new()
+        .name("ephervex-log-copy".to_owned())
+        .spawn(move || {
+            let copied = log.copy(what, LOG_COPY_BYTES, &|bytes| {
+                lookup_args("gui-log-bytes-omitted", [("count", Arg::from(bytes))])
+            });
+            let _ = events.send(match copied {
+                Ok(text) => Event::LogCopied(text),
+                Err(error) => {
+                    tracing::warn!(%error, "a log could not be copied");
+                    Event::Toast {
+                        message: log_copy_error_text(&error),
+                        error: true,
+                    }
+                }
+            });
+        })
+    {
+        tracing::error!(%error, "could not start copying a log");
+    }
+}
+
+fn log_copy_error_text(error: &LogCopyError) -> String {
+    match error {
+        LogCopyError::TooLarge { limit } => lookup_args(
+            error.message_id(),
+            [("limit", Arg::from(limit / (1024 * 1024)))],
+        ),
+        _ => lookup(error.message_id()),
     }
 }
 
@@ -9907,156 +9796,6 @@ fn additional_launches(app: &App, instance: InstanceId) -> ephervex_core::CoreRe
         .into_iter()
         .filter_map(|launch| launch.id)
         .collect())
-}
-
-/// Whether the launch whose live log `source` is has ended, so a last line
-/// it left unterminated is complete.
-fn tail_launch_ended(app: &App, source: &LiveLogSource) -> bool {
-    let LiveLogSource::Client { instance, launch } = source else {
-        return false;
-    };
-    app.running_launches(*instance).is_ok_and(|running| {
-        !running
-            .iter()
-            .any(|running| running.id.as_deref() == launch.as_deref())
-    })
-}
-
-/// The most lines a server Console is opened with.
-const SERVER_CONSOLE_LINES: usize = 2_000;
-
-/// Follows one server's capture on a thread of its own until its stop flag is
-/// raised, whichever process supervises the server.
-///
-/// While a forwarder of this process delivers the server's output the capture
-/// is still read, so the position stays current, but nothing is sent: the
-/// forwarder already did.
-fn follow_server_capture(
-    app: &App,
-    supervised: &SupervisedServers,
-    server: ServerId,
-    generation: LiveLogGeneration,
-    events: &Sender<Event>,
-    server_tails: &mut HashMap<ServerId, Arc<AtomicBool>>,
-) {
-    let mut tail = match app.server_capture_tail(server, SERVER_CONSOLE_LINES) {
-        Ok(tail) => tail,
-        Err(error) => {
-            send_error(events, &error);
-            return;
-        }
-    };
-    // Opening a server that already has a tail replaces it, so every view on
-    // it receives the whole run again. The views ask only when none of them
-    // holds the console already.
-    let stop = Arc::new(AtomicBool::new(false));
-    if let Some(previous) = server_tails.insert(server, Arc::clone(&stop)) {
-        previous.store(true, Ordering::Relaxed);
-    }
-    let supervised = supervised.clone();
-    let delivery = supervised.delivery(server);
-    let events = events.clone();
-    if let Err(error) = thread::Builder::new()
-        .name("ephervex-server-capture-tail".to_owned())
-        .spawn(move || {
-            let mut first = true;
-            let mut was_forwarding = false;
-            let mut failing = false;
-            while !stop.load(Ordering::Relaxed) {
-                // Held until the update is sent, so a forwarder's lines come
-                // either before this read or after the snapshot it sent.
-                let Some(mut delivery) = lock_delivery_unless_stopped(&delivery, &stop) else {
-                    break;
-                };
-                // Read on both sides of the poll, so a forwarder that began
-                // meanwhile is not sent its own lines a second time.
-                let forwarding_before = supervised.forwards(server);
-                match tail.poll() {
-                    Ok(update) => {
-                        failing = false;
-                        let forwarding = forwarding_before || supervised.forwards(server);
-                        let update = if first {
-                            Some(update)
-                        } else {
-                            unforwarded_capture_update(update, forwarding, was_forwarding)
-                        };
-                        was_forwarding = forwarding;
-                        first = false;
-                        if let Some(update) = update {
-                            send_followed_capture(
-                                &events,
-                                &mut delivery,
-                                server,
-                                Some(generation),
-                                update,
-                            );
-                        }
-                    }
-                    Err(error) => {
-                        if !failing {
-                            tracing::warn!(%error, %server, "server capture poll failed");
-                        }
-                        failing = true;
-                    }
-                }
-                drop(delivery);
-                thread::sleep(Duration::from_millis(120));
-            }
-        })
-    {
-        tracing::error!(%error, "could not start the server capture tail");
-    }
-}
-
-/// Takes the server's delivery lock for a capture follower, unless the follower
-/// was stopped while it waited.
-///
-/// A replacement follower raises the stop flag before it starts, so a stopped
-/// one that gets the lock after the replacement's snapshot must not poll from
-/// its stale position and send what that snapshot already holds.
-fn lock_delivery_unless_stopped<'a>(
-    delivery: &'a Mutex<ConsoleDelivery>,
-    stop: &AtomicBool,
-) -> Option<std::sync::MutexGuard<'a, ConsoleDelivery>> {
-    let guard = delivery
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    (!stop.load(Ordering::Relaxed)).then_some(guard)
-}
-
-/// Sends what the capture follower read, remembering it for the forwarder of
-/// this process to skip.
-fn send_followed_capture(
-    events: &Sender<Event>,
-    delivery: &mut ConsoleDelivery,
-    server: ServerId,
-    generation: Option<LiveLogGeneration>,
-    update: ephervex_core::CaptureUpdate,
-) {
-    delivery.note_sent(&update);
-    let _ = events.send(Event::LiveLog(LiveLogUpdate {
-        source: LiveLogSource::Server(server),
-        generation,
-        reset: update.reset,
-        missing: false,
-        source_truncated: update.truncated,
-        lines: update.lines.into_iter().map(LiveLogLine::Server).collect(),
-    }));
-}
-
-/// The part of a capture update that no forwarder of this process delivers.
-///
-/// Right after a forwarder ends, lines it delivered may still be unread, so
-/// only a new run, which it never saw, is sent.
-fn unforwarded_capture_update(
-    update: ephervex_core::CaptureUpdate,
-    forwarding: bool,
-    was_forwarding: bool,
-) -> Option<ephervex_core::CaptureUpdate> {
-    if forwarding || update.is_empty() || (was_forwarding && !update.reset) {
-        return None;
-    }
-    Some(update)
 }
 
 fn send_diagnostics(
@@ -10204,7 +9943,7 @@ fn start_server(
     app: &App,
     events: &Sender<Event>,
     changing: &ChangingHosts,
-    supervised: &SupervisedServers,
+    unsaved: &UnsavedOutputs,
     cancellations: &CancellationRegistry,
     server: ServerId,
 ) {
@@ -10221,7 +9960,7 @@ fn start_server(
     spawn_server(
         app.paths().clone(),
         events,
-        supervised.clone(),
+        unsaved.clone(),
         Arc::clone(cancellations),
         server,
         entity,
@@ -10576,7 +10315,7 @@ fn recorded_game_is(paths: &Paths, instance: InstanceId, pid: u32) -> bool {
 struct LaunchTracking {
     cancellations: CancellationRegistry,
     launches: RunningLaunches,
-    supervised: SupervisedServers,
+    unsaved: UnsavedOutputs,
 }
 
 /// One client restart, as its thread needs it.
@@ -10886,7 +10625,7 @@ fn forward_launch_event(
 fn spawn_server(
     paths: Paths,
     events: &Sender<Event>,
-    supervised: SupervisedServers,
+    unsaved: UnsavedOutputs,
     cancellations: CancellationRegistry,
     server: ServerId,
     entity: String,
@@ -10915,38 +10654,18 @@ fn spawn_server(
             let forwarded_cancellations = Arc::clone(&cancellations);
             let forwarded_token = cancel.clone();
             runtime.block_on(async move {
-                let delivery = supervised.delivery(server);
-                let mut receiver = ObservedServerEvents::new(receiver, supervised, server);
+                let mut receiver = ObservedServerEvents::new(receiver, unsaved.of(server));
                 let forward = tokio::spawn(async move {
                     while let Some(event) = receiver.recv().await {
-                        if let ServerEvent::Output(line) = event {
-                            forward_output_batch(
-                                line,
-                                || receiver.try_recv().ok(),
-                                |lines| send_server_lines(&event_sender, &delivery, server, lines),
-                                |other| {
-                                    forward_server_event(
-                                        &event_sender,
-                                        &entity_for_events,
-                                        &paths_for_events,
-                                        &forwarded_operation,
-                                        Some((&forwarded_cancellations, &forwarded_token)),
-                                        server,
-                                        other,
-                                    );
-                                },
-                            );
-                        } else {
-                            forward_server_event(
-                                &event_sender,
-                                &entity_for_events,
-                                &paths_for_events,
-                                &forwarded_operation,
-                                Some((&forwarded_cancellations, &forwarded_token)),
-                                server,
-                                event,
-                            );
-                        }
+                        forward_server_event(
+                            &event_sender,
+                            &entity_for_events,
+                            &paths_for_events,
+                            &forwarded_operation,
+                            Some((&forwarded_cancellations, &forwarded_token)),
+                            server,
+                            event,
+                        );
                     }
                 });
                 let result = app
@@ -11049,67 +10768,6 @@ fn release_server_cancellation(
     }
 }
 
-/// Forwards the output line that woke a forwarder together with the lines
-/// already queued behind it. A batch is delivered before any other event that
-/// follows it, so a consumer sees the events in the order the supervisor
-/// emitted them.
-fn forward_output_batch(
-    first: ephervex_core::CapturedLine,
-    mut next: impl FnMut() -> Option<ServerEvent>,
-    mut deliver: impl FnMut(Vec<LiveLogLine>),
-    mut forward_other: impl FnMut(ServerEvent),
-) {
-    const BATCH_LINES: usize = 256;
-    let mut lines = vec![LiveLogLine::Server(first)];
-    while lines.len() < BATCH_LINES {
-        match next() {
-            Some(ServerEvent::Output(line)) => lines.push(LiveLogLine::Server(line)),
-            Some(other) => {
-                deliver(std::mem::take(&mut lines));
-                forward_other(other);
-            }
-            None => break,
-        }
-    }
-    if !lines.is_empty() {
-        deliver(lines);
-    }
-}
-
-fn send_server_lines(
-    events: &Sender<Event>,
-    delivery: &Mutex<ConsoleDelivery>,
-    server: ServerId,
-    lines: Vec<LiveLogLine>,
-) {
-    let mut delivery = delivery
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let lines = delivery.without_sent_lines(lines);
-    if lines.is_empty() {
-        return;
-    }
-    let _ = events.send(Event::LiveLog(LiveLogUpdate {
-        source: LiveLogSource::Server(server),
-        generation: None,
-        reset: false,
-        missing: false,
-        source_truncated: false,
-        lines,
-    }));
-}
-
-fn send_server_truncation(events: &Sender<Event>, server: ServerId) {
-    let _ = events.send(Event::LiveLog(LiveLogUpdate {
-        source: LiveLogSource::Server(server),
-        generation: None,
-        reset: false,
-        missing: false,
-        source_truncated: true,
-        lines: Vec::new(),
-    }));
-}
-
 /// Reports one server event. `cancellation` is the token that ends this start
 /// while it prepares, where the start can be canceled at all.
 fn forward_server_event(
@@ -11185,16 +10843,6 @@ fn forward_server_event(
                 server,
                 event: ServerToolEvent::Started,
             });
-        }
-        // Pruning only earlier runs leaves the run the Console shows whole.
-        ServerEvent::CapturePruned(prune) => {
-            if prune.current_run_pruned {
-                send_server_truncation(events, server);
-            }
-        }
-        // The Console shows a gap where lines were skipped.
-        ServerEvent::CaptureUnavailable { .. } | ServerEvent::OutputDropped { .. } => {
-            send_server_truncation(events, server);
         }
         ServerEvent::Warning(warning) => {
             let _ = events.send(Event::Toast {
@@ -11370,17 +11018,6 @@ fn finish_connected_server_events(
     }
 }
 
-/// Linked runs finish through their observer, independently of the client.
-fn forward_connect_server_event(
-    events: &Sender<Event>,
-    paths: &Paths,
-    row: &ConnectedServerRow,
-    server: ServerId,
-    event: ServerEvent,
-) {
-    forward_connect_server_event_explained(events, paths, row, server, event, None);
-}
-
 /// Why a server a Launch & Connect run started stopped, when its runtime could
 /// not load its code. Read only for a failed exit.
 ///
@@ -11413,8 +11050,10 @@ async fn connect_server_java_failure(
     .flatten()
 }
 
-/// [`forward_connect_server_event`] with the explanation of a runtime that
-/// could not load the server's code, which replaces the plain failure.
+/// Linked runs finish through their observer, independently of the client.
+///
+/// `java_failure` explains a runtime that could not load the server's code,
+/// which replaces the plain failure.
 fn forward_connect_server_event_explained(
     events: &Sender<Event>,
     paths: &Paths,
@@ -11485,7 +11124,7 @@ fn spawn_connect(paths: Paths, events: &Sender<Event>, tracking: LaunchTracking,
     let LaunchTracking {
         cancellations,
         launches,
-        supervised,
+        unsaved,
     } = tracking;
     let ConnectRun {
         client,
@@ -11570,55 +11209,22 @@ fn spawn_connect(paths: Paths, events: &Sender<Event>, tracking: LaunchTracking,
                     cancel.clone(),
                 ));
                 let forwarded_row = Arc::clone(&server_row);
-                let delivery = supervised.delivery(server);
                 let mut server_events =
-                    ObservedServerEvents::new(server_events, supervised, server);
+                    ObservedServerEvents::new(server_events, unsaved.of(server));
                 let server_forward = tokio::spawn(async move {
                     while let Some(event) = server_events.recv().await {
                         // The end of the run waits until its failure is
                         // explained; it is the last event a run sends.
-                        let mut finished = Vec::new();
-                        if let ServerEvent::Output(line) = event {
-                            forward_output_batch(
-                                line,
-                                || server_events.try_recv().ok(),
-                                |lines| {
-                                    send_server_lines(
-                                        &server_event_sender,
-                                        &delivery,
-                                        server,
-                                        lines,
-                                    );
-                                },
-                                |other| {
-                                    if matches!(other, ServerEvent::Finished { .. }) {
-                                        finished.push(other);
-                                    } else {
-                                        forward_connect_server_event(
-                                            &server_event_sender,
-                                            &server_paths,
-                                            &forwarded_row,
-                                            server,
-                                            other,
-                                        );
-                                    }
-                                },
-                            );
-                        } else {
-                            finished.push(event);
-                        }
-                        for event in finished {
-                            let java_failure =
-                                connect_server_java_failure(&server_paths, server, &event).await;
-                            forward_connect_server_event_explained(
-                                &server_event_sender,
-                                &server_paths,
-                                &forwarded_row,
-                                server,
-                                event,
-                                java_failure,
-                            );
-                        }
+                        let java_failure =
+                            connect_server_java_failure(&server_paths, server, &event).await;
+                        forward_connect_server_event_explained(
+                            &server_event_sender,
+                            &server_paths,
+                            &forwarded_row,
+                            server,
+                            event,
+                            java_failure,
+                        );
                     }
                     finish_connected_server_events(&server_event_sender, &forwarded_row, server);
                 });
@@ -18936,7 +18542,6 @@ mod tests {
             command_rx,
             events,
             Arc::new(Mutex::new(HashMap::new())),
-            SupervisedServers::default(),
         );
 
         let event = received.try_recv().expect("an event");
@@ -18958,7 +18563,6 @@ mod tests {
                 command_rx,
                 events,
                 Arc::new(Mutex::new(HashMap::new())),
-                SupervisedServers::default(),
             );
         }));
 
@@ -19795,7 +19399,6 @@ mod tests {
                 command_rx,
                 events,
                 Arc::new(Mutex::new(HashMap::new())),
-                SupervisedServers::default(),
             );
         });
 
@@ -19883,63 +19486,156 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_live_console_is_marked_truncated_only_when_pruning_reached_the_run_it_shows() {
-        let root = tempfile::tempdir().expect("root");
-        let paths = Paths::rooted_at(root.path());
-        let (events, received) = std::sync::mpsc::channel();
-        let server = ServerId::new();
+    /// Forwards an event that needs no explanation.
+    fn forward_connect_server_event(
+        events: &Sender<Event>,
+        paths: &Paths,
+        row: &ConnectedServerRow,
+        server: ServerId,
+        event: ServerEvent,
+    ) {
+        forward_connect_server_event_explained(events, paths, row, server, event, None);
+    }
 
-        for (current_run_pruned, truncated) in [(false, false), (true, true)] {
-            forward_server_event(
-                &events,
-                "server",
-                &paths,
-                &Mutex::new(None),
-                None,
-                server,
-                ServerEvent::CapturePruned(ephervex_server::CapturePrune {
-                    retention: ephervex_server::CaptureRetention::default(),
-                    current_run_pruned,
-                }),
-            );
-            let updates: Vec<_> = received
-                .try_iter()
-                .filter_map(|event| match event {
-                    Event::LiveLog(update) => Some(update),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(updates.len(), usize::from(truncated));
-            assert!(updates.iter().all(|update| update.source_truncated));
+    /// The next report of a reader that `accepts` it.
+    fn next_log(events: &Receiver<Event>, accepts: impl Fn(&LogIndex) -> bool) -> Arc<LogIndex> {
+        loop {
+            if let Ok(log) = next_report(events).log
+                && accepts(&log)
+            {
+                return log;
+            }
+        }
+    }
+
+    fn next_report(events: &Receiver<Event>) -> LiveLogUpdate {
+        loop {
+            let event = events
+                .recv_timeout(Duration::from_secs(30))
+                .expect("a report");
+            if let Event::LiveLog(update) = event {
+                return update;
+            }
+        }
+    }
+
+    fn output_event(text: &str) -> ServerEvent {
+        ServerEvent::Output(ephervex_server::CapturedLine::from_bytes(
+            ephervex_server::CaptureStream::Stdout,
+            text.as_bytes(),
+        ))
+    }
+
+    #[test]
+    fn a_log_is_read_whole_and_followed_until_its_reader_is_closed() {
+        let root = tempfile::tempdir().expect("root");
+        let app = App::open_at(Paths::rooted_at(root.path())).expect("app");
+        let directory = app.paths().launcher_logs_dir();
+        std::fs::create_dir_all(&directory).expect("directory");
+        let path = directory.join("saved.log");
+        std::fs::write(&path, "one\ntwo\n").expect("write");
+        let (events, received) = mpsc::channel();
+        let mut readers = LogReaders::new();
+        let generation = LiveLogGeneration::from_raw(7);
+        let reader = |name: &str, query: Option<&str>| LogReader {
+            source: LiveLogSource::File {
+                scope: DiagnosticScope::Launcher,
+                name: name.to_owned(),
+            },
+            query: query.map(str::to_owned),
+            generation,
+        };
+        let unsaved = UnsavedOutputs::default();
+
+        open_log(
+            &app,
+            &reader("gone.log", None),
+            &unsaved,
+            &events,
+            &mut readers,
+        );
+        assert!(readers.is_empty(), "there is no such log to read");
+        let refused = next_report(&received);
+        assert_eq!(refused.generation, generation);
+        let failure = refused.log.expect_err("no such log");
+        assert!(failure.starts_with(&lookup("error-diagnostics-file-missing")));
+        assert!(matches!(
+            received.try_recv(),
+            Ok(Event::Toast { error: true, .. })
+        ));
+
+        open_log(
+            &app,
+            &reader("saved.log", Some("t")),
+            &unsaved,
+            &events,
+            &mut readers,
+        );
+        let log = next_log(&received, LogIndex::is_complete);
+        assert_eq!(log.record_count(), 1, "only two holds the query");
+        std::fs::write(&path, "one\ntwo\nthree\n").expect("grow");
+        next_log(&received, |log| log.record_count() == 2);
+
+        // A log that cannot be read says so once, and goes on when it can.
+        let aside = directory.join("aside.log");
+        std::fs::rename(&path, &aside).expect("rename");
+        std::os::unix::fs::symlink(&aside, &path).expect("link");
+        while next_report(&received).log.is_ok() {}
+        std::fs::remove_file(&path).expect("remove");
+        std::fs::rename(&aside, &path).expect("rename back");
+        let log = next_report(&received).log.expect("readable again");
+        assert_eq!(log.record_count(), 2);
+
+        readers[&generation].store(true, Ordering::Relaxed);
+        drop(events);
+        while received.recv_timeout(Duration::from_secs(30)).is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn output_a_capture_could_not_save_still_reaches_the_console() {
+        let root = tempfile::tempdir().expect("root");
+        let app = App::open_at(Paths::rooted_at(root.path())).expect("app");
+        let server = app
+            .create_server(
+                NewServer::new("Repro server", "1.20.1", LoaderSelection::vanilla()),
+                &ServerCreateOptions::default(),
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("server")
+            .record;
+        let unsaved = UnsavedOutputs::default();
+        let (observer, events) = ServerObserver::channel();
+        let mut forwarded = ObservedServerEvents::new(events, unsaved.of(server.id));
+        observer.emit(ServerEvent::Preparing {
+            operation: ephervex_model::OperationId::new(),
+        });
+        observer.emit(output_event("lost"));
+        observer.emit(ServerEvent::CaptureUnavailable {
+            detail: "disk full".to_owned(),
+        });
+        drop(observer);
+        while forwarded.recv().await.is_some() {}
+
+        let (events, received) = mpsc::channel();
+        let mut readers = LogReaders::new();
+        let reader = LogReader {
+            source: LiveLogSource::Server(server.id),
+            query: None,
+            generation: LiveLogGeneration::from_raw(1),
+        };
+        open_log(&app, &reader, &unsaved, &events, &mut readers);
+        assert_eq!(next_log(&received, |log| !log.is_empty()).record_count(), 1);
+        for stop in readers.values() {
+            stop.store(true, Ordering::Relaxed);
         }
     }
 
     #[test]
-    fn skipped_server_output_marks_the_console_as_missing_lines() {
-        let root = tempfile::tempdir().expect("root");
-        let paths = Paths::rooted_at(root.path());
-        let (events, received) = std::sync::mpsc::channel();
-
-        forward_server_event(
-            &events,
-            "server",
-            &paths,
-            &Mutex::new(None),
-            None,
-            ServerId::new(),
-            ServerEvent::OutputDropped { lines: 3 },
-        );
-
-        let updates: Vec<_> = received
-            .try_iter()
-            .filter_map(|event| match event {
-                Event::LiveLog(update) => Some(update),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(updates.len(), 1);
-        assert!(updates[0].source_truncated);
+    fn a_copy_that_is_too_large_says_how_to_make_it_smaller() {
+        let limit = LOG_COPY_BYTES;
+        let text = log_copy_error_text(&LogCopyError::TooLarge { limit });
+        assert!(text.contains("32 MiB"), "{text}");
     }
 
     #[test]
@@ -20460,413 +20156,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn queued_output_is_delivered_before_the_restart_that_follows_it() {
-        fn line(text: &str) -> ephervex_core::CapturedLine {
-            ephervex_server::CapturedLine::from_bytes(
-                ephervex_server::CaptureStream::Stdout,
-                text.as_bytes(),
-            )
-        }
-        let mut queued = std::collections::VecDeque::from([
-            ServerEvent::Output(line("old tail")),
-            ServerEvent::Restarting,
-            ServerEvent::Output(line("new head")),
-        ]);
-        let delivered = std::cell::RefCell::new(Vec::<String>::new());
-
-        forward_output_batch(
-            line("old first"),
-            || queued.pop_front(),
-            |lines| {
-                let texts: Vec<String> = lines
-                    .into_iter()
-                    .map(|line| match line {
-                        LiveLogLine::Server(line) => line.text,
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                delivered.borrow_mut().push(texts.join("+"));
-            },
-            |event| {
-                assert!(matches!(event, ServerEvent::Restarting));
-                delivered.borrow_mut().push("restarting".to_owned());
-            },
-        );
-
-        assert_eq!(
-            *delivered.borrow(),
-            ["old first+old tail", "restarting", "new head"]
-        );
-    }
-
-    /// A burst of output takes whatever lands with it off the channel in one
-    /// read, and those events are the run's start and end as much as any.
-    #[tokio::test]
-    async fn events_taken_with_a_burst_of_output_still_count() {
-        fn captured_line(text: &str) -> ephervex_core::CapturedLine {
-            ephervex_server::CapturedLine::from_bytes(
-                ephervex_server::CaptureStream::Stdout,
-                text.as_bytes(),
-            )
-        }
-
-        let supervised = SupervisedServers::default();
-        let server = ServerId::new();
-        let (observer, events) = ServerObserver::channel();
-        let mut events = ObservedServerEvents::new(events, supervised.clone(), server);
-
-        observer.emit(ServerEvent::Output(captured_line("loading")));
-        observer.emit(ServerEvent::Started { pid: 1 });
-        observer.emit(ServerEvent::Output(captured_line("saving")));
-        observer.emit(ServerEvent::Finished { exit: None });
-
-        events.recv().await.expect("the first event");
-        assert!(matches!(
-            events.try_recv().expect("started"),
-            ServerEvent::Started { .. }
-        ));
-        assert!(supervised.forwards(server), "a start taken in a burst");
-        events.try_recv().expect("output");
-        events.try_recv().expect("finished");
-        assert!(!supervised.forwards(server), "an end taken in a burst");
-    }
-
-    /// The console of a server this process does not run follows the capture
-    /// itself, so it has to know when a supervisor of this process delivers the
-    /// output through its events instead.
-    #[test]
-    fn a_server_is_forwarded_for_from_its_preparation_to_the_end_of_its_run() {
-        let supervised = SupervisedServers::default();
-        let server = ServerId::new();
-        let other = ServerId::new();
-        let (observer, events) = ServerObserver::channel();
-        let mut events = ObservedServerEvents::new(events, supervised.clone(), server);
-        assert!(!supervised.forwards(server));
-
-        observer.emit(ServerEvent::Preparing {
-            operation: ephervex_model::OperationId::new(),
-        });
-        events.try_recv().expect("preparing");
-        assert!(supervised.forwards(server));
-        assert!(!supervised.forwards(other));
-
-        observer.emit(ServerEvent::Started { pid: 1 });
-        events.try_recv().expect("started");
-        observer.emit(ServerEvent::Finished { exit: None });
-        events.try_recv().expect("finished");
-        assert!(!supervised.forwards(server));
-    }
-
-    #[test]
-    fn a_reader_that_goes_away_mid_run_stops_the_server_being_forwarded_for() {
-        let supervised = SupervisedServers::default();
-        let server = ServerId::new();
-        let (observer, events) = ServerObserver::channel();
-        let mut events = ObservedServerEvents::new(events, supervised.clone(), server);
-        observer.emit(ServerEvent::Started { pid: 1 });
-        events.try_recv().expect("started");
-        assert!(supervised.forwards(server));
-
-        drop(events);
-        assert!(!supervised.forwards(server));
-    }
-
-    /// A launch that reuses a server another process supervises emits no
-    /// event for it, so that server's console keeps following its capture.
-    #[test]
-    fn a_server_whose_run_emits_no_events_is_not_forwarded_for() {
-        let supervised = SupervisedServers::default();
-        let server = ServerId::new();
-        let (_observer, events) = ServerObserver::channel();
-        let mut events = ObservedServerEvents::new(events, supervised.clone(), server);
-
-        assert!(events.try_recv().is_err());
-        assert!(!supervised.forwards(server));
-    }
-
-    fn capture_update(lines: usize, reset: bool, truncated: bool) -> ephervex_core::CaptureUpdate {
-        ephervex_core::CaptureUpdate {
-            lines: (0..lines)
-                .map(|index| {
-                    ephervex_server::CapturedLine::from_bytes(
-                        ephervex_server::CaptureStream::Stdout,
-                        index.to_string().as_bytes(),
-                    )
-                })
-                .collect(),
-            reset,
-            truncated,
-        }
-    }
-
-    #[test]
-    fn capture_lines_are_sent_only_when_no_forwarder_of_this_process_delivers_them() {
-        let lines = || capture_update(2, false, false);
-        assert!(unforwarded_capture_update(lines(), false, false).is_some());
-        assert!(
-            unforwarded_capture_update(lines(), true, false).is_none(),
-            "the forwarder already delivers these"
-        );
-        assert!(
-            unforwarded_capture_update(capture_update(2, true, false), true, true).is_none(),
-            "a run the forwarder started is not sent a second time"
-        );
-        assert!(
-            unforwarded_capture_update(capture_update(0, false, false), false, false).is_none()
-        );
-        assert!(
-            unforwarded_capture_update(capture_update(0, false, true), false, false).is_some(),
-            "a gap is worth reporting"
-        );
-    }
-
-    #[test]
-    fn only_a_new_run_is_sent_right_after_a_forwarder_ends() {
-        assert!(
-            unforwarded_capture_update(capture_update(2, false, true), false, true).is_none(),
-            "the forwarder delivered the tail of its run"
-        );
-        assert!(
-            unforwarded_capture_update(capture_update(2, true, false), false, true).is_some(),
-            "a run another process started is new to the console"
-        );
-    }
-
-    /// What a Console shows after the updates it received, as `reset` and
-    /// `lines` define it.
-    fn console_text(events: &Receiver<Event>) -> Vec<String> {
-        let mut shown = Vec::new();
-        while let Ok(event) = events.try_recv() {
-            let Event::LiveLog(update) = event else {
-                continue;
-            };
-            if update.reset {
-                shown.clear();
-            }
-            for line in update.lines {
-                let LiveLogLine::Server(line) = line else {
-                    unreachable!("a server source carries server lines");
-                };
-                shown.push(line.text);
-            }
-        }
-        shown
-    }
-
-    /// Writes lines through the supervisor's own capture, returning them as the
-    /// supervisor emits them and the capture directory a follower reads.
-    struct SupervisorCapture {
-        directory: tempfile::TempDir,
-        capture: ephervex_server::OutputCapture,
-    }
-
-    impl SupervisorCapture {
-        fn new() -> Self {
-            let directory = tempfile::tempdir().expect("capture directory");
-            let capture = ephervex_server::OutputCapture::new(directory.path());
-            Self { directory, capture }
-        }
-
-        fn write(&mut self, text: &str) -> LiveLogLine {
-            LiveLogLine::Server(
-                self.capture
-                    .push(ephervex_server::CaptureStream::Stdout, text.as_bytes()),
-            )
-        }
-
-        /// The snapshot a follower reads from the files.
-        fn snapshot(&self) -> ephervex_core::CaptureUpdate {
-            let mut segments: Vec<_> = std::fs::read_dir(self.directory.path())
-                .expect("capture directory")
-                .map(|entry| entry.expect("entry").path())
-                .filter(|path| {
-                    path.extension()
-                        .is_some_and(|extension| extension == "jsonl")
-                })
-                .collect();
-            segments.sort();
-            let lines = segments
-                .iter()
-                .flat_map(|path| {
-                    std::fs::read_to_string(path)
-                        .expect("segment")
-                        .lines()
-                        .map(|line| serde_json::from_str(line).expect("captured line"))
-                        .collect::<Vec<ephervex_core::CapturedLine>>()
-                })
-                .collect();
-            ephervex_core::CaptureUpdate {
-                lines,
-                reset: true,
-                truncated: false,
-            }
-        }
-    }
-
-    fn captured_line_of(line: &LiveLogLine) -> ephervex_core::CapturedLine {
-        match line {
-            LiveLogLine::Server(line) => line.clone(),
-            _ => unreachable!("a supervisor writes server lines"),
-        }
-    }
-
-    #[test]
-    fn a_line_in_the_console_snapshot_is_not_shown_again_when_the_forwarder_delivers_it() {
-        let (events, received) = mpsc::channel();
-        let server = ServerId::new();
-        let delivery = Mutex::new(ConsoleDelivery::default());
-        let mut supervisor = SupervisorCapture::new();
-        let one = supervisor.write("one");
-        let two = supervisor.write("two");
-
-        // The Console opens after both lines were written and before the
-        // forwarder, which still holds them, has delivered either.
-        send_followed_capture(
-            &events,
-            &mut delivery.lock().expect("delivery"),
-            server,
-            None,
-            supervisor.snapshot(),
-        );
-        send_server_lines(&events, &delivery, server, vec![one, two]);
-        let three = supervisor.write("three");
-        send_server_lines(&events, &delivery, server, vec![three]);
-
-        assert_eq!(console_text(&received), ["one", "two", "three"]);
-    }
-
-    #[test]
-    fn a_line_the_forwarder_delivered_before_the_console_snapshot_is_shown_once() {
-        let (events, received) = mpsc::channel();
-        let server = ServerId::new();
-        let delivery = Mutex::new(ConsoleDelivery::default());
-        let mut supervisor = SupervisorCapture::new();
-        let one = supervisor.write("one");
-        send_server_lines(&events, &delivery, server, vec![one]);
-
-        // The snapshot is read after the delivery, so the reset that replaces
-        // the history still carries the delivered line.
-        let two = supervisor.write("two");
-        send_followed_capture(
-            &events,
-            &mut delivery.lock().expect("delivery"),
-            server,
-            None,
-            supervisor.snapshot(),
-        );
-        send_server_lines(&events, &delivery, server, vec![two]);
-
-        assert_eq!(console_text(&received), ["one", "two"]);
-    }
-
-    #[test]
-    fn forwarded_lines_beyond_a_dropped_one_are_matched_against_the_snapshot() {
-        let (events, received) = mpsc::channel();
-        let server = ServerId::new();
-        let delivery = Mutex::new(ConsoleDelivery::default());
-        let mut supervisor = SupervisorCapture::new();
-        let one = supervisor.write("one");
-        let _dropped_from_the_stream = supervisor.write("two");
-        let three = supervisor.write("three");
-        send_followed_capture(
-            &events,
-            &mut delivery.lock().expect("delivery"),
-            server,
-            None,
-            supervisor.snapshot(),
-        );
-        send_server_lines(&events, &delivery, server, vec![one, three]);
-        let four = supervisor.write("four");
-        send_server_lines(&events, &delivery, server, vec![four]);
-
-        assert_eq!(console_text(&received), ["one", "two", "three", "four"]);
-    }
-
-    #[test]
-    fn lines_the_follower_sent_after_the_snapshot_are_not_shown_again_by_a_late_forwarder() {
-        let (events, received) = mpsc::channel();
-        let server = ServerId::new();
-        let delivery = Mutex::new(ConsoleDelivery::default());
-        let mut supervisor = SupervisorCapture::new();
-        let one = supervisor.write("one");
-        send_followed_capture(
-            &events,
-            &mut delivery.lock().expect("delivery"),
-            server,
-            None,
-            supervisor.snapshot(),
-        );
-        // The forwarder finished its run after the snapshot was read, so it is
-        // no longer registered, and still has the burst it took before then.
-        let two = supervisor.write("two");
-        send_followed_capture(
-            &events,
-            &mut delivery.lock().expect("delivery"),
-            server,
-            None,
-            ephervex_core::CaptureUpdate {
-                lines: vec![captured_line_of(&two)],
-                reset: false,
-                truncated: false,
-            },
-        );
-        send_server_lines(&events, &delivery, server, vec![one, two]);
-
-        assert_eq!(console_text(&received), ["one", "two"]);
-    }
-
-    #[test]
-    fn a_forwarded_line_older_than_the_bounded_snapshot_is_not_shown_after_it() {
-        let (events, received) = mpsc::channel();
-        let server = ServerId::new();
-        let delivery = Mutex::new(ConsoleDelivery::default());
-        let mut supervisor = SupervisorCapture::new();
-        let old = supervisor.write("older than the window");
-        let kept = supervisor.write("kept");
-        let mut snapshot = supervisor.snapshot();
-        snapshot.lines.remove(0);
-        snapshot.truncated = true;
-        send_followed_capture(
-            &events,
-            &mut delivery.lock().expect("delivery"),
-            server,
-            None,
-            snapshot,
-        );
-        send_server_lines(&events, &delivery, server, vec![old, kept]);
-        let next = supervisor.write("next");
-        send_server_lines(&events, &delivery, server, vec![next]);
-
-        assert_eq!(console_text(&received), ["kept", "next"]);
-    }
-
-    #[test]
-    fn a_capture_follower_stopped_while_waiting_for_the_delivery_lock_does_not_proceed() {
-        let delivery = Arc::new(Mutex::new(ConsoleDelivery::default()));
-        let stop = Arc::new(AtomicBool::new(false));
-
-        // The replacement follower holds the lock to send its snapshot, after
-        // raising the stop flag of the follower waiting for it.
-        let replacement = delivery.lock().expect("delivery");
-        let stale = {
-            let delivery = Arc::clone(&delivery);
-            let stop = Arc::clone(&stop);
-            thread::spawn(move || lock_delivery_unless_stopped(&delivery, &stop).is_some())
-        };
-        stop.store(true, Ordering::Relaxed);
-        drop(replacement);
-
-        assert!(
-            !stale.join().expect("follower thread"),
-            "a stopped follower must not poll or send after its replacement"
-        );
-        assert!(
-            lock_delivery_unless_stopped(&delivery, &AtomicBool::new(false)).is_some(),
-            "a running follower still takes the lock"
-        );
-    }
-
     /// Runs a supervised child that never logs that it finished starting and
     /// exits with code 0 on either `stop` or `quit`: stopped through the
     /// control channel, or ended by a console line nobody sent as a stop.
@@ -21152,7 +20441,7 @@ mod tests {
             LaunchTracking {
                 cancellations: Arc::clone(&cancellations),
                 launches: Arc::clone(&launches),
-                supervised: SupervisedServers::default(),
+                unsaved: UnsavedOutputs::default(),
             },
             client.id,
         );

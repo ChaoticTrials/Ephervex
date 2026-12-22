@@ -83,7 +83,6 @@ pub mod runner;
 pub mod running;
 pub mod seasonal_theme;
 pub mod server;
-mod server_capture;
 #[cfg(test)]
 mod server_catalog_install;
 pub mod server_pack;
@@ -133,7 +132,7 @@ pub use diagnosis::{
     ModCounts, ProposedChange,
 };
 pub use diagnostics::{
-    ClientLogTail, DEFAULT_DIAGNOSTIC_BYTES, DiagnosticCatalog, DiagnosticRequest, DiagnosticScope,
+    DEFAULT_DIAGNOSTIC_BYTES, DiagnosticCatalog, DiagnosticRequest, DiagnosticScope,
     DiagnosticSearch, DiagnosticSection,
 };
 pub use disk_usage::{
@@ -234,7 +233,6 @@ pub use server::{
     ServerCreateOptions, ServerNetworkChange, ServerPersistenceHealth, ServerStatus,
     stoppable_for_deletion,
 };
-pub use server_capture::{CaptureUpdate, ServerCaptureTail};
 pub use server_pack::{
     IdentificationOutcome, ServerArchiveConflict, ServerArchiveEvidence, ServerContentSource,
     ServerPackOutcome, read_server_archive_evidence,

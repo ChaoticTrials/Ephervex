@@ -463,10 +463,12 @@ so every pane on a host reads the same state. A host's lifecycle state is drawn
 in the same tone wherever it is shown: changing or needing a look, running,
 failed, or settled. What a single pane is looking at
 stays with the pane: each Logs or Console pane has its own log viewer, and the
-worker follows each client's log for as long as a pane reads it. Panes on the
-same log share one reader: the first pane asks the worker to open it, a pane
-that joins takes the content the others already hold, and the reader closes
-when the last pane leaves. Every request for a reader carries a generation that
+worker reads each log for as long as a pane shows it. Panes on the same log
+share one reader: the first pane asks the worker to open it, a pane that joins
+takes the index it already built, and the reader closes when the last pane
+leaves. A search is a second reader of the same log, shared the same way.
+Readers report an index of the log (ADR 0016), and each viewer reads the rows
+it draws from disk through it. Every request for a reader carries a generation that
 its updates return, so an update from a reader that was replaced or closed is
 dropped. Following decides only where a pane scrolls to: new records are drawn
 either way, and a pane that is not following counts the ones below its position.
@@ -500,7 +502,7 @@ refused with a message naming the change in progress.
 The server Overview opens the actual game directory containing
 `server.properties`. Its folder shortcuts use core's existing folder resolver
 for mod configuration, Minecraft logs, crash reports, mods, and the server root
-containing Ephervex metadata. Retained Ephervex stdout/stderr capture has its own
+containing Ephervex metadata. The stdout/stderr Ephervex captured has its own
 core folder action because it lives in the shared state directory. Missing logs
 and crash reports are reported as unavailable; opening them does not create
 empty directories. Arbitrary file editing stays in the user's desktop tools.
@@ -557,7 +559,7 @@ run failures by server ID, alongside the existing host restart state. All views
 of a server share those guards and status. Snapshot values remain the baseline
 for runtime ownership, and completion releases controls even when setup or a
 control request fails. Failed status describes a run observed by this desktop
-session; retained output and Minecraft crash reports remain available after
+session; captured output and Minecraft crash reports remain available after
 reopening Ephervex. Starting and Running describe process preparation and a
 spawned Java child, respectively, not whether Minecraft accepts connections.
 A start refused before any process exists because Minecraft EULA consent is
@@ -975,8 +977,8 @@ stops its server gracefully, and a second request kills it. The desktop
 application starts every server detached (ADR 0054).
 
 Launcher capture is separate from Minecraft's own `server/logs/` and
-`server/crash-reports/`. A bounded memory ring feeds frontends while rotated
-JSON Lines segments provide durable combined output. Retention and write
+`server/crash-reports/`. Rotated JSON Lines segments hold the combined output,
+and frontends read the latest run from them whole (ADR 0014). Retention and write
 failures are observable events; pipe draining continues when durable capture
 is unavailable. Deleting a host's files removes its captures, and so does
 dropping the record of a temporary host whose files the OS cleared. Forgetting a
@@ -2042,15 +2044,22 @@ scope (instance id | server id | launcher)
    │                          crash reports carry a best-effort summary
    ▼
 entry name
-   ├── open / refresh         bounded window, tail for logs, head for reports
-   ├── search                 over the window's text; never writes
+   ├── read a log             an index of the whole file, rows read on demand
+   ├── search a log           over the whole file; never writes
+   ├── open a window          bounded, tail for logs, head for reports
    ├── copy path              resolved, contained, never joined by a frontend
    └── open folder            the same folder actions instance management uses
 ```
 
-Reads are bounded by a byte budget and a hard ceiling. A window reports the
-file's size, how much it covered, whether it was truncated, and whether bytes
-had to be replaced to make text of them. A file that rotated, was truncated, or
+The desktop log viewer shows whole files. `live_diagnostics` in `ephervex-core`
+reads a log in bounded steps into an index of positions and level counts, and
+gives each viewer the rows in view, keeping at most 256 KiB or 2,000 rows of
+text for it. The view is positioned by row rather than by distance, because a
+pixel position cannot tell rows apart in a log of millions of lines.
+
+Every other read is a window, bounded by a byte budget and a hard ceiling. A
+window reports the file's size, how much it covered, whether it was truncated,
+and whether bytes had to be replaced to make text of them. A file that rotated, was truncated, or
 was replaced between two reads yields a new window or a typed "no longer there",
 never a stale or partial value presented as current.
 

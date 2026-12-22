@@ -1,13 +1,14 @@
-// The Logs and Console surfaces: the live log viewer, retained files, and the crash notice.
+// The Logs and Console surfaces: the log viewer, the list of saved files, and the crash notice.
 
-import { ListView, ScrollView } from "std-widgets.slint";
-import { AppButton, FilterChip, IconButton, KeyboardFocus, TextField } from "../components/controls.slint";
+import { ScrollView } from "std-widgets.slint";
+import { AppButton, FilterChip, KeyboardFocus, TextField } from "../components/controls.slint";
 import { Plate } from "../components/surface.slint";
 import { PopupMenu } from "../components/menus.slint";
 import { BodyText } from "../components/text.slint";
 import { GuiI18n } from "../globals.slint";
 import { DiagnosticRow, LogChunk } from "../models.slint";
 import { Theme } from "../theme.slint";
+import { LogOutput } from "log-output.slint";
 
 // One log level in the toolbar: its name and how many records have it. It
 // takes the level's own fill while it is shown and sits back while it is not.
@@ -49,7 +50,13 @@ export component LiveLogViewer inherits Rectangle {
     in property <[LogChunk]> chunks;
     in property <bool> has-content;
     in property <string> status;
-    in property <bool> history-truncated;
+    // The log is still being read, and how far that got.
+    in property <bool> reading;
+    in property <string> progress;
+    // Why the log cannot be read, or empty.
+    in property <string> failure;
+    // Part of the output is missing, because it was deleted or never saved.
+    in property <bool> output-removed;
     in property <int> pending-lines;
     in property <int> content-columns: 80;
     in property <length> font-size: Theme.label-size;
@@ -75,6 +82,10 @@ export component LiveLogViewer inherits Rectangle {
     in property <int> fatal-count;
     in property <int> other-count;
     in property <int> revision;
+    in property <int> openings;
+    in property <int> dropped-rows;
+    // A search or a level filter leaves some records out.
+    in property <bool> narrowed;
     // The selection, in reading order, as byte offsets into each end's own
     // row. -1 means nothing is selected. Offsets rather than columns
     // because that is what a text item takes, and a column is only a byte
@@ -88,49 +99,18 @@ export component LiveLogViewer inherits Rectangle {
     callback set-level(string, bool);
     callback search(string);
     callback copy();
+    callback copy-shown();
     callback copy-selection();
     callback select-at(int, int, bool);
     callback select-word-at(int, int);
     callback select-all();
     callback follow-changed(bool);
     callback wrap-changed(bool);
-    // Ten characters wide divided by ten. Exact in a fixed-width family,
-    // which is what lets a column be worked out from a pointer position.
-    private property <length> advance: probe.preferred-width / 10;
-    // Every row is one physical line, so they are all this tall, which is
-    // what lets the row under the pointer be counted rather than searched
-    // for.
-    private property <length> row-height: probe.preferred-height + 8px;
-    // Beyond any log's end. The list settles it on the real last row, which its
-    // content height cannot: that is stale for new rows and a guess for wrapped ones.
-    private property <length> past-the-end: -100000000px;
-    // True for a moment after rows arrive or following resumes, while the list is
-    // still laying them out. Only then is a change of its height a reason to go
-    // back to the end, or a scrolled-up wrapped log could never stay where it was put.
-    private property <bool> settling;
-    // Counts the times the settling ended, which is what tells the list to make its
-    // last move to the end.
-    private property <int> settled;
+    // A log that was not read to its end would be copied only in part.
+    private property <bool> copyable: !root.reading && root.failure == "";
+    private property <string> copy-hint: root.reading ? GuiI18n.text("gui-hint-copy-log-reading") : GuiI18n.text("gui-hint-copy-log-unreadable");
     // The toolbars sit on the page; the output below them is the dark console.
     background: transparent;
-
-    // Measured, never drawn. A hidden text still reports the size it would
-    // take, which is the only way to learn a font's advance, and a
-    // fixed-width family makes that one number true of every character.
-    probe := Text { visible: false; width: 0px; height: 0px; text: "0000000000"; font-family: Theme.mono-family; font-size: root.font-size; }
-
-    // Ends the settling, which is what a line that replaces the oldest one needs:
-    // it changes no height, so nothing else says its layout is done. Here, not
-    // beside the list, so it outlives the rows going away.
-    settle-end := Timer {
-        interval: 50ms;
-        running: false;
-        triggered => {
-            self.running = false;
-            root.settling = false;
-            root.settled += 1;
-        }
-    }
 
     menu := PopupMenu {
         entries: [
@@ -189,7 +169,7 @@ export component LiveLogViewer inherits Rectangle {
                     horizontal-stretch: 0;
                     property <string> query: root.query;
                     changed query => { search-field.text = self.query; }
-                    search-field := TextField { placeholder: GuiI18n.text("gui-search-retained-logs"); input-type: InputType.search; width: 230px; init => { self.text = root.query; } accepted => { root.search(self.text); } accessible-label: GuiI18n.text("gui-search-retained-logs"); }
+                    search-field := TextField { placeholder: GuiI18n.text("gui-search-log"); input-type: InputType.search; width: 230px; init => { self.text = root.query; } accepted => { root.search(self.text); } accessible-label: GuiI18n.text("gui-search-log"); }
                     AppButton { text: GuiI18n.text("gui-find"); clicked => { root.search(search-field.text); } }
                 }
                 FilterChip { text: GuiI18n.text("gui-wrap-lines"); accessible-name: GuiI18n.text("gui-wrap-lines"); selected: root.wrap-lines; clicked => { root.wrap-changed(!root.wrap-lines); } }
@@ -201,7 +181,8 @@ export component LiveLogViewer inherits Rectangle {
                     clicked => { root.follow-changed(!root.follow); }
                 }
                 AppButton { text: GuiI18n.text("gui-copy-selection"); enabled: root.has-selection; hint: GuiI18n.text("gui-hint-copy-selection"); clicked => { root.copy-selection(); } }
-                AppButton { text: GuiI18n.text("gui-copy-retained"); enabled: root.has-content; hint: GuiI18n.text("gui-hint-copy-retained"); clicked => { root.copy(); } }
+                if root.narrowed : AppButton { text: GuiI18n.text("gui-copy-shown-lines"); enabled: root.copyable && root.chunks.length > 0; hint: root.copyable ? GuiI18n.text("gui-hint-copy-shown-lines") : root.copy-hint; clicked => { root.copy-shown(); } }
+                AppButton { text: GuiI18n.text("gui-copy-whole-log"); enabled: root.copyable && root.has-content; hint: root.copyable ? GuiI18n.text("gui-hint-copy-whole-log") : root.copy-hint; clicked => { root.copy(); } }
                 Rectangle { horizontal-stretch: 1; }
                 // Output that arrived below the view while it is not following. Pressing it
                 // resumes following, which takes the view to the newest output.
@@ -218,209 +199,55 @@ export component LiveLogViewer inherits Rectangle {
             background: Theme.terminal;
             clip: true;
             VerticalLayout {
-        if root.status != "" || root.history-truncated : Rectangle {
+        if root.status != "" || root.output-removed || root.reading || (root.failure != "" && root.chunks.length > 0) : Rectangle {
             height: 28px;
             background: transparent;
             HorizontalLayout {
                 padding-left: 10px; padding-right: 10px; spacing: 12px;
                 BodyText { text: root.status; color: Theme.on-terminal-muted; font-size: Theme.caption-size; }
-                if root.history-truncated : BodyText { text: GuiI18n.text("gui-retained-history-truncated"); color: Theme.warning.brighter(1.2); font-size: Theme.caption-size; }
+                if root.reading && root.chunks.length > 0 : BodyText { text: root.progress; color: Theme.on-terminal; font-size: Theme.caption-size; }
+                if root.failure != "" && root.chunks.length > 0 : BodyText { text: root.failure; color: Theme.terminal-error; font-size: Theme.caption-size; }
+                if root.output-removed : BodyText { text: GuiI18n.text("gui-log-output-removed"); color: Theme.warning.brighter(1.2); font-size: Theme.caption-size; }
                 Rectangle { horizontal-stretch: 1; }
             }
         }
-        if root.chunks.length == 0 : Rectangle { background: transparent; VerticalLayout { alignment: center; spacing: 6px; Text { text: GuiI18n.text("gui-no-log-output"); color: Theme.on-terminal; font-size: Theme.heading-size; horizontal-alignment: center; } BodyText { text: GuiI18n.text("gui-no-log-output-detail"); color: Theme.on-terminal-muted; horizontal-alignment: center; } } }
-        if root.chunks.length > 0 : Rectangle {
-          keys := FocusScope {
-            key-pressed(event) => {
-                if event.modifiers.control && event.text == "c" {
-                    root.copy-selection();
-                    return accept;
-                }
-                if event.modifiers.control && event.text == "a" {
-                    root.select-all();
-                    return accept;
-                }
-                return reject;
+        if root.chunks.length == 0 : Rectangle {
+            background: transparent;
+            // Lines the filters or the search hide are not a log without any.
+            private property <bool> all-hidden: root.has-content && root.narrowed;
+            VerticalLayout {
+                alignment: center;
+                spacing: 6px;
+                Text { text: root.failure != "" ? GuiI18n.text("gui-log-unreadable") : root.reading ? root.progress : all-hidden ? GuiI18n.text("gui-log-nothing-shown") : GuiI18n.text("gui-no-log-output"); color: Theme.on-terminal; font-size: Theme.heading-size; horizontal-alignment: center; }
+                if !root.reading : BodyText { text: root.failure != "" ? root.failure : all-hidden ? GuiI18n.text("gui-log-nothing-shown-detail") : GuiI18n.text("gui-no-log-output-detail"); color: Theme.on-terminal-muted; horizontal-alignment: center; }
             }
-          }
-          output := ListView {
-            // Measured from the font rather than estimated from its size:
-            // the widest line has to be reachable exactly, not
-            // approximately.
-            content-width: root.wrap-lines ? self.visible-width : max(self.visible-width, root.content-columns * root.advance + 24px);
-            // A bar the user can find. Wrapped text has nowhere to go
-            // sideways, so the bar is gone rather than idle.
-            horizontal-scrollbar-policy: root.wrap-lines ? ScrollBarPolicy.always-off : ScrollBarPolicy.always-on;
-            private property <int> observed-revision: root.revision;
-            changed observed-revision => {
-                if root.follow {
-                    self.content-y = root.past-the-end;
-                    root.settling = true;
-                    settle-end.running = true;
-                    settle-end.restart();
-                }
-            }
-            // The height follows the layout of the rows, and the move above needs the
-            // height they lead to: it can run first and stop short. This runs once it
-            // is known, again for as long as the estimate keeps moving.
-            private property <length> observed-content-height: self.content-height;
-            changed observed-content-height => {
-                if root.follow && root.settling {
-                    self.content-y = root.past-the-end;
+        }
+        if root.chunks.length > 0 : LogOutput {
+            vertical-stretch: 1;
+            rows: root.chunks;
+            revision: root.revision;
+            openings: root.openings;
+            dropped-rows: root.dropped-rows;
+            reading: root.reading;
+            follow: root.follow;
+            wrap-lines: root.wrap-lines;
+            content-columns: root.content-columns;
+            font-size: root.font-size;
+            selection-start-row: root.selection-start-row;
+            selection-start-offset: root.selection-start-offset;
+            selection-end-row: root.selection-end-row;
+            selection-end-offset: root.selection-end-offset;
+            selection-revision: root.selection-revision;
+            select-at(row, column, extend) => { root.select-at(row, column, extend); }
+            select-word-at(row, column) => { root.select-word-at(row, column); }
+            select-all => { root.select-all(); }
+            copy-selection => { root.copy-selection(); }
+            menu-at(x, y) => { menu.show-at-window(x, y); }
+            resume-following => {
+                if !root.follow {
+                    root.follow-changed(true);
                 }
             }
-            private property <int> observed-settled: root.settled;
-            changed observed-settled => {
-                if root.follow {
-                    self.content-y = root.past-the-end;
-                }
-            }
-            // Resuming following does not change any row, because the rows that
-            // arrived meanwhile are already drawn, so the view is taken to the end here.
-            private property <bool> observed-follow: root.follow;
-            changed observed-follow => {
-                if root.follow {
-                    self.content-y = root.past-the-end;
-                    root.settling = true;
-                    settle-end.running = true;
-                    settle-end.restart();
-                }
-            }
-            for chunk[row] in root.chunks : Rectangle {
-                width: output.content-width;
-                // One line tall, except when wrapping turns one line into
-                // several: a row shorter than its own text overlaps the row
-                // under it.
-                height: root.wrap-lines ? chunk-input.preferred-height + 8px : root.row-height;
-                // An error stands out as a whole line, not only in its color.
-                background: chunk.level == "error" || chunk.level == "fatal" ? Theme.terminal-error.with-alpha(0.14) : transparent;
-                accessible-role: text-input;
-                accessible-read-only: true;
-                accessible-value: chunk.text;
-                // The whole line when this row is inside the selection,
-                // and the part on the right side of the boundary when it
-                // is the first of it. An offset past the end of the text
-                // is clamped by the text item, so one very large number
-                // stands for "to the end of this line".
-                private property <int> selection-from: row == root.selection-start-row ? root.selection-start-offset : 0;
-                private property <int> selection-to: row == root.selection-end-row ? root.selection-end-offset : 2147483647;
-                private property <bool> selected: root.selection-start-row >= 0 && row >= root.selection-start-row && row <= root.selection-end-row;
-                // A selection is applied rather than bound, because a text
-                // item takes it as a call. Applied on init as well as on
-                // change, because the list is virtualized: a row scrolled
-                // into view is built after the selection was made and would
-                // otherwise come back empty-handed.
-                function apply-selection() {
-                    if self.selected {
-                        chunk-input.set-selection-offsets(self.selection-from, self.selection-to);
-                    } else {
-                        chunk-input.set-selection-offsets(0, 0);
-                    }
-                }
-                private property <int> observed-selection: root.selection-revision;
-                changed observed-selection => { self.apply-selection(); }
-                init => { self.apply-selection(); }
-                chunk-input := TextInput {
-                    x: 10px; y: 4px;
-                    width: root.wrap-lines ? output.visible-width - 20px : max(output.visible-width - 20px, self.preferred-width);
-                    height: self.preferred-height;
-                    text: chunk.text;
-                    color: chunk.level == "error" || chunk.level == "fatal" ? Theme.terminal-error : chunk.level == "warn" ? Theme.warning.brighter(1.2) : chunk.level == "debug" || chunk.level == "trace" ? Theme.on-terminal-muted : Theme.on-terminal;
-                    selection-background-color: Theme.accent;
-                    selection-foreground-color: Theme.background;
-                    read-only: true;
-                    single-line: false;
-                    wrap: root.wrap-lines ? word-wrap : no-wrap;
-                    font-family: Theme.mono-family;
-                    font-size: root.font-size;
-                    accessible-label: GuiI18n.text("gui-log-output-block");
-                }
-                // Declared last, so it takes the pointer before the text
-                // item can start a selection of its own. A text item's
-                // selection cannot leave the element it belongs to, which
-                // is the whole reason a drag never used to reach the next
-                // line.
-                //
-                // With every row one line of the same height, the row under
-                // the pointer is this row plus a count of row heights. No
-                // geometry is queried and no absolute position is needed,
-                // which is what keeps this correct inside a virtualized
-                // list.
-                //
-                // Wrapped lines are the documented exception: they are not
-                // uniform in height, so a drag then selects within its own
-                // row. Shift-clicking still reaches across rows, because
-                // that lands on a real row's own area and needs no
-                // arithmetic.
-                select := TouchArea {
-                    mouse-cursor: text;
-                    pointer-event(event) => {
-                        if event.button == PointerEventButton.right {
-                            // The selection stays as it is, so the menu can
-                            // copy what the pointer is over.
-                            if event.kind == PointerEventKind.down {
-                                menu.show-at-window(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
-                            }
-                        } else if event.kind == PointerEventKind.down {
-                            keys.focus();
-                            root.select-at(row, self.column-at(self.mouse-x), event.modifiers.shift);
-                        }
-                    }
-                    // Runs after the press that opened it, so it replaces
-                    // the caret that press placed rather than fighting it.
-                    double-clicked => {
-                        root.select-word-at(row, self.column-at(self.mouse-x));
-                    }
-                    moved => {
-                        if self.pressed {
-                            root.select-at(self.row-at(self.mouse-y), self.column-at(self.mouse-x), true);
-                            // Dragging past an edge keeps going. Stepped by
-                            // one row per movement rather than animated, so
-                            // the selection and the view stay in step.
-                            if self.absolute-position.y + self.mouse-y < output.absolute-position.y {
-                                output.content-y = min(0px, output.content-y + root.row-height);
-                            } else if self.absolute-position.y + self.mouse-y > output.absolute-position.y + output.visible-height {
-                                output.content-y = max(min(0px, output.visible-height - output.content-height), output.content-y - root.row-height);
-                            }
-                        }
-                    }
-                    // Rounded, not truncated: a caret sits between two
-                    // characters, so the column the pointer means is the
-                    // nearest gap rather than the one it has fully passed.
-                    // Truncating puts the boundary a whole character behind
-                    // the pointer, which reads as the wrong character being
-                    // highlighted.
-                    function column-at(x: length) -> int {
-                        return Math.max(0, Math.round((x - 10px) / root.advance));
-                    }
-                    function row-at(y: length) -> int {
-                        if root.wrap-lines {
-                            return row;
-                        }
-                        return Math.clamp(row + Math.floor(y / root.row-height), 0, root.chunks.length - 1);
-                    }
-                }
-            }
-          }
-          // The bottom is where a log is read from, and scrolling up is how
-          // it is left. Following only moves the view when the next line
-          // arrives, which is no help at all on a log that has stopped, so
-          // this moves it now and resumes following in one press.
-          //
-          // Shown only when there is somewhere to go: a view already at the
-          // end would offer a button that does nothing.
-          if output.content-y > output.visible-height - output.content-height + 2px : IconButton {
-              x: parent.width - self.width - 18px;
-              y: parent.height - self.height - 14px;
-              icon: @image-url("../../../../assets/icons/jump-to-end.svg");
-              accessible-name: GuiI18n.text("gui-jump-latest");
-              clicked => {
-                  output.content-y = root.past-the-end;
-                  if !root.follow {
-                      root.follow-changed(true);
-                  }
-              }
-          }
         }
             }
         }

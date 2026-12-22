@@ -545,9 +545,8 @@ mod tests {
         assert!(texts.contains(&"from-stdout") && texts.contains(&"from-stderr"));
         assert!(hosted.lock_state().is_none(), "the instance is free again");
         assert_eq!(hosted.host.await.expect("host task"), 0);
-        let mut tail = crate::server_capture::ServerCaptureTail::new(hosted.capture.clone(), 50);
-        let captured = tail.poll().expect("capture").lines;
-        assert!(captured.iter().any(|line| line.text == "from-stdout"));
+        let captured = crate::live_diagnostics::tests::captured_rows(&hosted.capture);
+        assert!(captured.iter().any(|line| line == "from-stdout"));
     }
 
     #[tokio::test]

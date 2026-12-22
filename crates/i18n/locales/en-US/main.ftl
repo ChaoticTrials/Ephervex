@@ -2920,10 +2920,8 @@ gui-runtime = Runtime
 gui-network = Network
 gui-relationship = Relationship
 gui-view-logs = View Logs
-gui-bounded-output = { $value } | bounded retained output
 gui-kill = Kill...
 gui-server-console = Server Console
-gui-server-console-detail = Output is streamed through the core supervisor and bounded to the retained capture window.
 gui-enter-server-command = Enter server command...
 gui-start-server-command = Start the server to send commands
 gui-send = Send
@@ -3094,7 +3092,7 @@ gui-overview-memory = Memory
 gui-overview-problem = Needs fix
 gui-overview-warning = Warning
 gui-no-file-open = No file open
-gui-no-file-open-detail = Choose a log or crash report. Ephervex reads a bounded, safe text window through diagnostics services.
+gui-no-file-open-detail = Choose a log or crash report. A log opens at its end.
 gui-copy-path = Copy Path
 gui-filter-all-levels = Show all log levels
 gui-filter-info = Show INFO records
@@ -3109,26 +3107,36 @@ gui-wrap-lines = Wrap Lines
 gui-following = Following
 gui-pause-following = Pause following new output
 gui-jump-latest = Jump to Latest
-gui-copy-retained = Copy Retained
+# Copies every line of the log, whatever the filters and the search show.
+gui-copy-whole-log = Copy Whole Log
+# Copies the lines that the level filters and the search leave.
+gui-copy-shown-lines = Copy Shown Lines
 gui-copy-selection = Copy Selection
-gui-search-retained-logs = Search all retained logs...
+gui-search-log = Search the whole log...
 gui-new-log-lines = { $count ->
     [one] 1 new line
    *[other] { $count } new lines
 }
-gui-retained-history-truncated = Older output is outside this retained view.
+gui-log-output-removed = Some output of this run is missing. It was deleted to limit disk use, or could not be saved.
+# Shown while a large log is being read or searched; $percent is how much of it was read.
+gui-log-reading = Reading the log... { $percent }%
+gui-log-unreadable = This log could not be read
+gui-log-nothing-shown = No matching lines
+gui-log-nothing-shown-detail = The log has lines, but none match the chosen levels and search.
 gui-no-log-output = No output yet
 gui-no-log-output-detail = Ephervex will show new output here as it is written.
 gui-log-output-block = Read-only log output
 gui-log-bytes-omitted = [... { $count } bytes omitted]
-gui-retained-log-records = { $count ->
-    [one] 1 retained record
-   *[other] { $count } retained records
+gui-log-records = { $count ->
+    [one] 1 record
+   *[other] { $count } records
 }
-gui-live-log-search-matches = { $count ->
-    [one] 1 match in retained output
-   *[other] { $count } matches in retained output
+gui-log-search-matches = { $count ->
+    [one] 1 match
+   *[other] { $count } matches
 }
+error-log-copy-too-large = There is too much text to copy at once. Narrow the log with the level filters or a search, or select fewer lines, to stay under { $limit } MiB.
+error-log-copy-unreadable = The log could not be read, so nothing was copied. Its file may have been moved or deleted.
 gui-live-latest-log = Live / Latest Log
 # The live log choice for a client's first launch, shown while it runs more than one.
 gui-log-first-launch = First launch
@@ -3624,7 +3632,10 @@ gui-hint-choose-build = Choose a build first.
 gui-hint-build-already-current = That build is already in use.
 gui-hint-choose-log-file = Choose a log file first.
 gui-hint-copy-selection = Select some text first.
-gui-hint-copy-retained = There is nothing to copy yet.
+gui-hint-copy-whole-log = There is nothing to copy yet.
+gui-hint-copy-shown-lines = No lines are shown.
+gui-hint-copy-log-reading = Wait until the whole log was read.
+gui-hint-copy-log-unreadable = The log could not be read.
 gui-hint-no-suggested-mods = No mods are suggested for disabling.
 gui-hint-no-unsaved-changes = There are no unsaved changes.
 gui-hint-nothing-to-save = There are no changes to save, or a value has to be corrected first.
@@ -4253,7 +4264,7 @@ gui-server-files-detail = Edit server.properties and arbitrary server files with
 gui-server-log-locations-detail = Minecraft logs and crash reports are available after the server writes them. Ephervex captured output is stored separately.
 gui-server-captured-output = Captured output
 gui-server-console-busy = Console input is busy. Wait for the current server operation to finish.
-gui-server-console-unsupervised = Console input requires a running server with a live Ephervex control channel. Ephervex cannot take control of an orphaned process. Retained output is still available.
+gui-server-console-unsupervised = Console input requires a running server with a live Ephervex control channel. Ephervex cannot take control of an orphaned process. Its captured output is still available.
 gui-server-console-starting = Console input becomes available once the server is running.
 gui-server-console-stopped = The server is not running. Console input is available while it runs.
 gui-state-stopping = Stopping

@@ -811,10 +811,9 @@ mod tests {
             .expect("console");
         assert_eq!(response, ControlResponse::Accepted);
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let mut tail = crate::server_capture::ServerCaptureTail::new(capture, 100);
             loop {
-                let update = tail.poll().expect("capture poll");
-                if update.lines.iter().any(|line| line.text == "echo after") {
+                let rows = crate::live_diagnostics::tests::captured_rows(&capture);
+                if rows.iter().any(|line| line == "echo after") {
                     return;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;

@@ -1883,7 +1883,7 @@ enum ServerCommand {
         /// The console line, as typed into the server console.
         command: String,
     },
-    /// Show retained combined launcher output.
+    /// Show the last lines of the server's combined output.
     Output {
         /// The server whose output to show.
         id: ServerId,

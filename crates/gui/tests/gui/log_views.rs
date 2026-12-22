@@ -20,7 +20,8 @@ use i_slint_backend_testing::{
 };
 use slint::platform::{PointerEventButton, WindowEvent};
 use slint::{
-    ComponentHandle, LogicalPosition, Model, ModelRc, PhysicalSize, SharedString, VecModel,
+    ComponentHandle, LogicalPosition, Model, ModelRc, ModelTracker, PhysicalSize, SharedString,
+    VecModel,
 };
 
 #[test]
@@ -42,6 +43,7 @@ fn a_log_scrolled_up_offers_a_way_back_to_the_bottom() {
         view.follow = false;
     });
     settle(&ui);
+    scroll_up_by_wheel(&ui, false);
 
     let jump = ElementHandle::find_by_accessible_label(&ui, &lookup("gui-jump-latest"))
         .find(|element| element.size().width > 0.0)
@@ -83,6 +85,7 @@ fn resuming_following_takes_a_log_scrolled_up_to_its_end() {
         view.follow = false;
     });
     settle(&ui);
+    scroll_up_by_wheel(&ui, false);
     assert!(
         !shows_line(&ui, "line 399"),
         "the log starts away from its end"
@@ -122,17 +125,7 @@ fn a_log_scrolled_up_keeps_its_place_while_old_rows_leave_the_front() {
         view.follow = false;
     });
     settle(&ui);
-    let first = console_rows(&ui).first().expect("a row is built").clone();
-    let anchor = LogicalPosition::new(
-        first.absolute_position().x + 60.0,
-        first.absolute_position().y + 20.0,
-    );
-    ui.window().dispatch_event(WindowEvent::PointerScrolled {
-        position: anchor,
-        delta_x: 0.0,
-        delta_y: -1500.0,
-    });
-    settle(&ui);
+    scroll_up_by_wheel(&ui, false);
     let position_of = |ui: &AppWindow, text: &str| {
         console_rows(ui)
             .iter()
@@ -142,26 +135,19 @@ fn a_log_scrolled_up_keeps_its_place_while_old_rows_leave_the_front() {
             })
             .map(|row| row.absolute_position().y)
     };
-    let (_, watched) = console_rows(&ui)
-        .iter()
-        .filter_map(ElementHandle::accessible_value)
-        .enumerate()
-        .nth(3)
-        .expect("a row is on screen after scrolling");
-    let watched = watched
-        .rsplit(": ")
-        .next()
-        .expect("a line label")
-        .to_owned();
+    let watched = format!("line {}", line_of(&console_rows(&ui)[3]));
     let before = position_of(&ui, &watched).expect("the watched line is on screen");
-    assert_ne!(watched, "line 3", "the log was scrolled away from its top");
 
-    // The retained log is full: the oldest rows leave as new ones arrive.
+    // The oldest output is deleted as new output arrives.
     rows.remove(0);
     rows.remove(0);
     rows.push(LogChunk {
         text: "[12:00:01] [Server thread/INFO]: newest".into(),
         level: "info".into(),
+    });
+    update_view(&ui, |view| {
+        view.dropped_rows += 2;
+        view.revision += 1;
     });
     settle(&ui);
 
@@ -237,7 +223,10 @@ impl GrowingLog {
         });
         settle(ui);
         // The first rows are announced like every later change.
-        Self::announce(ui);
+        Self::announce(ui, 0);
+        if !follow {
+            scroll_up_by_wheel(ui, false);
+        }
         Self {
             rows,
             next: Cell::new(count),
@@ -248,7 +237,7 @@ impl GrowingLog {
     /// view's row, with its revision moved on.
     fn append(&self, ui: &AppWindow, wrap: bool) {
         self.rows.push(self.take_next(wrap));
-        Self::announce(ui);
+        Self::announce(ui, 0);
     }
 
     fn take_next(&self, wrap: bool) -> LogChunk {
@@ -257,12 +246,12 @@ impl GrowingLog {
         numbered_chunk(index, wrap)
     }
 
-    /// A line that arrives once the retained history is full: the oldest row
-    /// leaves as the new one is added, so the row count does not change.
+    /// A line that arrives as the oldest one is deleted, so the row count does
+    /// not change.
     fn roll(&self, ui: &AppWindow, wrap: bool) {
         self.rows.remove(0);
         self.rows.push(self.take_next(wrap));
-        Self::announce(ui);
+        Self::announce(ui, 1);
     }
 
     /// Like `roll`, but the clock moves on by `wait` and the view is drawn once,
@@ -270,18 +259,18 @@ impl GrowingLog {
     fn roll_within(&self, ui: &AppWindow, wrap: bool, wait: u64) {
         self.rows.remove(0);
         self.rows.push(self.take_next(wrap));
-        let views = ui.get_log_views();
-        let mut view = views.row_data(0).expect("the viewer's row");
-        view.revision += 1;
-        views.set_row_data(0, view);
+        update_view(ui, |view| {
+            view.dropped_rows += 1;
+            view.revision += 1;
+        });
         wait_and_settle(ui, wait);
     }
 
-    fn announce(ui: &AppWindow) {
-        let views = ui.get_log_views();
-        let mut view = views.row_data(0).expect("the viewer's row");
-        view.revision += 1;
-        views.set_row_data(0, view);
+    fn announce(ui: &AppWindow, dropped: i32) {
+        update_view(ui, |view| {
+            view.dropped_rows += dropped;
+            view.revision += 1;
+        });
         settle(ui);
         // Long enough for what the viewer does once the rows are laid out.
         i_slint_backend_testing::mock_elapsed_time(std::time::Duration::from_millis(100));
@@ -291,6 +280,15 @@ impl GrowingLog {
     fn newest(&self) -> String {
         format!("line {}", self.next.get() - 1)
     }
+}
+
+/// Changes the view's row in place, as the controller does, which keeps the
+/// viewer and where it is scrolled to.
+fn update_view(ui: &AppWindow, change: impl FnOnce(&mut LogView)) {
+    let views = ui.get_log_views();
+    let mut view = views.row_data(0).expect("the viewer's row");
+    change(&mut view);
+    views.set_row_data(0, view);
 }
 
 fn wait_and_settle(ui: &AppWindow, milliseconds: u64) {
@@ -313,13 +311,7 @@ fn numbered_chunk(index: usize, wrap: bool) -> LogChunk {
 /// The row ending in `text` is on screen and nothing of it is cut off by the
 /// edge of the output.
 fn row_is_fully_visible(ui: &AppWindow, text: &str) -> bool {
-    let viewport = ElementHandle::find_by_element_type_name(ui, "ListView")
-        .next()
-        .expect("the log's list");
-    let (top, bottom) = (
-        viewport.absolute_position().y,
-        viewport.absolute_position().y + viewport.size().height,
-    );
+    let (top, bottom) = output_edges(ui);
     console_rows(ui)
         .iter()
         .find(|row| {
@@ -330,6 +322,25 @@ fn row_is_fully_visible(ui: &AppWindow, text: &str) -> bool {
             let y = row.absolute_position().y;
             y >= top - 0.5 && y + row.size().height <= bottom + 0.5
         })
+}
+
+/// The output itself, whatever is drawn around it.
+fn output(ui: &AppWindow) -> ElementHandle {
+    ElementHandle::find_by_element_type_name(ui, "LogOutput")
+        .find(|element| element.size().width > 0.0)
+        .expect("the log's output")
+}
+
+/// Where the part of the output that shows rows begins and ends.
+fn output_edges(ui: &AppWindow) -> (f32, f32) {
+    let output = output(ui);
+    let wraps = ui
+        .get_log_views()
+        .row_data(0)
+        .is_some_and(|view| view.wrap_lines);
+    let bar = if wraps { 0.0 } else { 12.0 };
+    let top = output.absolute_position().y;
+    (top, top + output.size().height - bar)
 }
 
 fn a_followed_log_ends_on_its_newest_line_as_each_line_arrives(wrap: bool) {
@@ -445,26 +456,30 @@ fn scrolling_up_a_followed_log_keeps_the_place_the_user_chose(wrap: bool, over_s
 
 /// Six wheel notches up, over the rows or over the scrollbar strip.
 fn scroll_up_by_wheel(ui: &AppWindow, over_scrollbar: bool) {
-    let list = ElementHandle::find_by_element_type_name(ui, "ListView")
-        .next()
-        .expect("the log's list");
-    let anchor = LogicalPosition::new(
-        list.absolute_position().x
-            + if over_scrollbar {
-                list.size().width - 6.0
-            } else {
-                100.0
-            },
-        list.absolute_position().y + list.size().height / 2.0,
-    );
+    let output = output(ui);
+    let across = if over_scrollbar {
+        output.size().width - 6.0
+    } else {
+        100.0
+    };
     for _ in 0..6 {
-        ui.window().dispatch_event(WindowEvent::PointerScrolled {
-            position: anchor,
-            delta_x: 0.0,
-            delta_y: 300.0,
-        });
-        settle(ui);
+        scroll(ui, across, 300.0);
     }
+}
+
+/// Turns the wheel by `delta` over the output, `across` from its left edge.
+/// Positive is up.
+fn scroll(ui: &AppWindow, across: f32, delta: f32) {
+    let output = output(ui);
+    ui.window().dispatch_event(WindowEvent::PointerScrolled {
+        position: LogicalPosition::new(
+            output.absolute_position().x + across,
+            output.absolute_position().y + output.size().height / 2.0,
+        ),
+        delta_x: 0.0,
+        delta_y: delta,
+    });
+    settle(ui);
 }
 
 fn assert_stays_where_scrolled(ui: &AppWindow, log: &GrowingLog) {
@@ -522,9 +537,9 @@ fn scrolling_a_followed_wrapped_log_by_its_scrollbar_keeps_the_place_the_user_ch
     scrolling_up_a_followed_log_keeps_the_place_the_user_chose(true, true);
 }
 
-/// A log that has reached its retention limit drops its oldest row for each new
-/// one, so the number of rows stays the same while the lines move.
-fn a_followed_log_at_its_retention_limit_ends_on_its_newest_line(wrap: bool) {
+/// A log whose oldest output is deleted as new output arrives keeps its number
+/// of rows while the lines move.
+fn a_followed_log_losing_its_oldest_lines_ends_on_its_newest_line(wrap: bool) {
     let ui = window();
     let log = GrowingLog::show(&ui, 400, wrap, true);
     for _ in 0..5 {
@@ -564,13 +579,13 @@ fn a_followed_wrapped_log_ends_on_its_newest_line_when_lines_arrive_in_quick_suc
 }
 
 #[test]
-fn a_followed_log_at_its_retention_limit_ends_on_its_newest_line_when_lines_are_short() {
-    a_followed_log_at_its_retention_limit_ends_on_its_newest_line(false);
+fn a_followed_log_losing_its_oldest_lines_ends_on_its_newest_line_when_lines_are_short() {
+    a_followed_log_losing_its_oldest_lines_ends_on_its_newest_line(false);
 }
 
 #[test]
-fn a_followed_wrapped_log_at_its_retention_limit_ends_on_its_newest_line() {
-    a_followed_log_at_its_retention_limit_ends_on_its_newest_line(true);
+fn a_followed_wrapped_log_losing_its_oldest_lines_ends_on_its_newest_line() {
+    a_followed_log_losing_its_oldest_lines_ends_on_its_newest_line(true);
 }
 
 #[test]
@@ -601,6 +616,237 @@ fn jumping_to_the_latest_line_of_a_stopped_log_ends_on_it() {
 #[test]
 fn jumping_to_the_latest_line_of_a_stopped_wrapped_log_ends_on_it() {
     jumping_to_the_latest_line_of_a_stopped_log_ends_on_its_last_line(true);
+}
+
+/// A log with more rows than a pixel position could tell apart.
+struct EndlessRows {
+    count: usize,
+    read: Rc<Cell<usize>>,
+}
+
+impl Model for EndlessRows {
+    type Data = LogChunk;
+
+    fn row_count(&self) -> usize {
+        self.count
+    }
+
+    fn row_data(&self, row: usize) -> Option<LogChunk> {
+        self.read.set(self.read.get() + 1);
+        (row < self.count).then(|| numbered_chunk(row, false))
+    }
+
+    fn model_tracker(&self) -> &dyn ModelTracker {
+        &()
+    }
+}
+
+const ENDLESS: usize = 40_000_000;
+
+/// Shows a log of `count` rows at its end, and counts the rows it reads.
+fn show_endless_log(ui: &AppWindow, count: usize, wrap: bool) -> Rc<Cell<usize>> {
+    let read = Rc::new(Cell::new(0));
+    let rows = EndlessRows {
+        count,
+        read: Rc::clone(&read),
+    };
+    server_logs(ui);
+    set_view(ui, |view| {
+        view.chunks = ModelRc::new(rows);
+        view.has_content = true;
+        view.follow = false;
+        view.wrap_lines = wrap;
+    });
+    settle(ui);
+    read
+}
+
+fn shown_lines(ui: &AppWindow) -> Vec<i32> {
+    console_rows(ui).iter().map(line_of).collect()
+}
+
+/// The rows in view stand right under one another, each on its own line.
+fn assert_rows_are_consecutive(ui: &AppWindow) {
+    let rows = console_rows(ui);
+    assert!(rows.len() > 10, "the output is full of rows");
+    for pair in rows.windows(2) {
+        assert_eq!(line_of(&pair[1]), line_of(&pair[0]) + 1);
+        let below = pair[1].absolute_position().y - pair[0].absolute_position().y;
+        assert!((below - pair[0].size().height - 8.0).abs() < 1.0, "{below}");
+    }
+}
+
+fn a_log_of_any_size_shows_its_first_and_its_last_line(wrap: bool) {
+    let last = i32::try_from(ENDLESS).expect("a row number") - 1;
+    let ui = window();
+    let read = show_endless_log(&ui, ENDLESS, wrap);
+    assert_eq!(shown_lines(&ui).last(), Some(&last));
+    assert_rows_are_consecutive(&ui);
+
+    // One notch at a time moves by whole rows even this far down.
+    let before = shown_lines(&ui)[0];
+    scroll(&ui, 100.0, 60.0);
+    let after = shown_lines(&ui)[0];
+    assert!(after < before && before - after < 5, "{before} to {after}");
+    assert_rows_are_consecutive(&ui);
+
+    let row = console_rows(&ui).remove(3);
+    press(&ui, center(&row));
+    release(&ui, center(&row));
+    key(&ui, &SharedString::from(slint::platform::Key::Home));
+    settle(&ui);
+    assert_eq!(shown_lines(&ui)[0], 0);
+    assert_rows_are_consecutive(&ui);
+    scroll(&ui, 100.0, 60.0);
+    assert_eq!(shown_lines(&ui)[0], 0, "there is nothing above the first");
+
+    scroll(&ui, 100.0, -60.0);
+    assert!((1..5).contains(&shown_lines(&ui)[0]));
+    key(&ui, &SharedString::from(slint::platform::Key::End));
+    settle(&ui);
+    assert_eq!(shown_lines(&ui).last(), Some(&last));
+    assert!(read.get() < 20_000, "{} rows were read", read.get());
+}
+
+#[test]
+fn a_log_of_any_size_shows_every_line_from_its_first_to_its_last() {
+    a_log_of_any_size_shows_its_first_and_its_last_line(false);
+}
+
+#[test]
+fn a_wrapped_log_of_any_size_shows_every_line_from_its_first_to_its_last() {
+    a_log_of_any_size_shows_its_first_and_its_last_line(true);
+}
+
+/// Row numbers this large are only right if none is rounded on the way.
+#[test]
+fn the_last_line_is_drawn_and_selected_exactly_whatever_the_number_of_lines() {
+    let ui = window();
+    let points: Rc<RefCell<Vec<i32>>> = Rc::default();
+    let record = Rc::clone(&points);
+    ui.on_log_select_at(move |_, row, _, _| record.borrow_mut().push(row));
+    for count in (ENDLESS..ENDLESS + 5).chain(2_000_000_001..2_000_000_006) {
+        show_endless_log(&ui, count, false);
+        let last = i32::try_from(count).expect("a row number") - 1;
+        assert_eq!(shown_lines(&ui).last(), Some(&last), "of {count}");
+        assert_rows_are_consecutive(&ui);
+
+        points.borrow_mut().clear();
+        let rows = console_rows(&ui);
+        drag(&ui, &rows[rows.len() - 4], &rows[rows.len() - 1]);
+        let points = points.borrow();
+        assert_eq!(points.first(), Some(&(last - 3)));
+        assert_eq!(points.last(), Some(&last));
+    }
+}
+
+#[test]
+fn the_scrollbar_reaches_the_first_the_middle_and_the_last_line() {
+    let ui = window();
+    show_endless_log(&ui, ENDLESS, false);
+    let (top, bottom) = output_edges(&ui);
+    let output = output(&ui);
+    let x = output.absolute_position().x + output.size().width - 6.0;
+    let last = i32::try_from(ENDLESS).expect("a row number") - 1;
+
+    press(&ui, LogicalPosition::new(x, bottom - 2.0));
+    for (y, expected) in [
+        (top - 50.0, 0),
+        (f32::midpoint(top, bottom), last / 2),
+        (bottom + 50.0, last),
+    ] {
+        let position = LogicalPosition::new(x, y);
+        ui.window()
+            .dispatch_event(WindowEvent::PointerMoved { position });
+        settle(&ui);
+        let lines = shown_lines(&ui);
+        let nearest = if expected == last {
+            lines[lines.len() - 1]
+        } else {
+            lines[0]
+        };
+        assert!(
+            (nearest - expected).abs() < last / 10,
+            "{nearest} for {expected}"
+        );
+        if expected != last / 2 {
+            assert_eq!(nearest, expected);
+        }
+    }
+}
+
+/// A wrapped log scrolls by what its rows really measure, so going up and back
+/// down ends where it began.
+#[test]
+fn scrolling_a_wrapped_log_up_and_down_again_returns_to_the_same_place() {
+    let ui = window();
+    GrowingLog::show(&ui, 400, true, false);
+    let place = |ui: &AppWindow| {
+        let row = console_rows(ui).remove(1);
+        (line_of(&row), row.absolute_position().y)
+    };
+    let before = place(&ui);
+    for delta in [300.0, 300.0, 70.0, -300.0, -70.0, -300.0] {
+        scroll(&ui, 100.0, delta);
+    }
+    let after = place(&ui);
+    assert_eq!(after.0, before.0);
+    assert!((after.1 - before.1).abs() < 1.0, "{before:?} to {after:?}");
+}
+
+/// While a saved log is still being read its rows keep arriving at the end,
+/// and the view stays on the newest unless it was scrolled away.
+#[test]
+fn a_log_still_being_read_stays_at_its_end_unless_it_was_scrolled() {
+    let ui = window();
+    let log = GrowingLog::show(&ui, 100, false, true);
+    update_view(&ui, |view| {
+        view.follow = false;
+        view.reading = true;
+    });
+    log.append(&ui, false);
+    assert!(row_is_fully_visible(&ui, &log.newest()));
+
+    scroll_up_by_wheel(&ui, false);
+    let shown = shown_lines(&ui);
+    log.append(&ui, false);
+    assert_eq!(shown_lines(&ui), shown);
+}
+
+#[test]
+fn a_log_without_matching_lines_says_so_and_a_log_being_read_says_how_far_it_got() {
+    let ui = window();
+    server_logs(&ui);
+    set_view(&ui, |view| {
+        view.has_content = true;
+        view.narrowed = true;
+    });
+    settle(&ui);
+    let shows = |ui: &AppWindow, text: &str| {
+        ElementHandle::find_by_accessible_label(ui, text).any(|element| element.size().width > 0.0)
+    };
+    assert!(shows(&ui, &lookup("gui-log-nothing-shown")));
+
+    let progress = lookup_args("gui-log-reading", [("percent", Arg::from(40))]);
+    let text = progress.clone();
+    set_view(&ui, |view| {
+        view.reading = true;
+        view.progress = text.into();
+    });
+    settle(&ui);
+    assert!(shows(&ui, &progress));
+    let copy = ElementHandle::find_by_accessible_label(&ui, &lookup("gui-copy-whole-log"))
+        .next()
+        .expect("the button");
+    assert_eq!(copy.accessible_enabled(), Some(false), "only part was read");
+
+    set_view(&ui, |view| {
+        view.reading = false;
+        view.failure = "That file is no longer there.".into();
+    });
+    settle(&ui);
+    assert!(shows(&ui, &lookup("gui-log-unreadable")));
+    assert!(shows(&ui, "That file is no longer there."));
 }
 
 /// The three ways one entity's logs are read, on one tab.
@@ -719,7 +965,7 @@ fn saved_logs_are_searched_from_the_header_like_crash_reports() {
     });
     settle(&ui);
     assert_eq!(fields(&ui, "gui-search-open-log"), 1);
-    assert_eq!(fields(&ui, "gui-search-retained-logs"), 0);
+    assert_eq!(fields(&ui, "gui-search-log"), 0);
     ElementHandle::find_by_accessible_label(&ui, &lookup("gui-search-open-log"))
         .find(|element| element.accessible_role() == Some(AccessibleRole::TextInput))
         .expect("the search field")
@@ -734,7 +980,7 @@ fn saved_logs_are_searched_from_the_header_like_crash_reports() {
     set_view(&ui, |view| view.mode = "live".into());
     settle(&ui);
     assert_eq!(fields(&ui, "gui-search-open-log"), 0);
-    assert_eq!(fields(&ui, "gui-search-retained-logs"), 1);
+    assert_eq!(fields(&ui, "gui-search-log"), 1);
 }
 
 /// The live log's Find stays a button beside its search field rather than
@@ -750,10 +996,9 @@ fn the_live_log_find_button_keeps_its_own_width() {
             set_view(&ui, |view| view.mode = "live".into());
         }
         settle(&ui);
-        let field =
-            ElementHandle::find_by_accessible_label(&ui, &lookup("gui-search-retained-logs"))
-                .find(|element| element.accessible_role() == Some(AccessibleRole::TextInput))
-                .expect("the search field");
+        let field = ElementHandle::find_by_accessible_label(&ui, &lookup("gui-search-log"))
+            .find(|element| element.accessible_role() == Some(AccessibleRole::TextInput))
+            .expect("the search field");
         let find = ElementHandle::find_by_accessible_label(&ui, &lookup("gui-find"))
             .find(|element| element.size().width > 0.0)
             .expect("a Find button");
@@ -789,16 +1034,21 @@ fn a_drag_from_one_console_line_reaches_the_lines_below_it() {
         rows.len() > 4,
         "the console has to have rows to drag across"
     );
+    let pressed = line_of(&rows[1]);
     drag(&ui, &rows[1], &rows[4]);
 
     let points = points.borrow();
     let (first_row, _, extend) = *points.first().expect("the press selects a point");
-    assert_eq!(first_row, 1, "the press lands on the row it was made on");
+    assert_eq!(
+        first_row, pressed,
+        "the press lands on the row it was made on"
+    );
     assert!(!extend, "a press without shift starts a new selection");
 
     let (last_row, _, extend) = *points.last().expect("the drag moves the other end");
     assert_eq!(
-        last_row, 4,
+        last_row,
+        pressed + 3,
         "a drag three rows down must reach three rows down"
     );
     assert!(extend, "a drag moves one end and leaves the anchor alone");
@@ -829,7 +1079,7 @@ fn pressing_a_console_line_selects_at_the_column_under_the_pointer() {
     release(&ui, position);
 
     let (index, column, _) = *points.borrow().first().expect("the press is reported");
-    assert_eq!(index, 2);
+    assert_eq!(index, line_of(row));
     assert!(
         column > 0,
         "a press inside a line must name a column, not the start of it"
@@ -1072,7 +1322,7 @@ fn double_clicking_a_console_line_selects_the_word_under_it() {
 
     let words = words.borrow();
     let (row, column) = *words.last().expect("the double click is reported");
-    assert_eq!(row, 2);
+    assert_eq!(row, line_of(&rows[2]));
     assert!(
         column > 0,
         "the word is taken at the column under the pointer"
@@ -1277,9 +1527,24 @@ fn shows_line(ui: &AppWindow, text: &str) -> bool {
     })
 }
 
-/// The console's rows, in order.
+/// The rows of which anything is in view, in order.
 fn console_rows(ui: &AppWindow) -> Vec<ElementHandle> {
-    ElementHandle::find_by_accessible_label(ui, &lookup("gui-log-output-block")).collect()
+    let (top, bottom) = output_edges(ui);
+    ElementHandle::find_by_accessible_label(ui, &lookup("gui-log-output-block"))
+        .filter(|row| {
+            let y = row.absolute_position().y;
+            row.size().height > 0.0 && y + row.size().height > top + 5.0 && y < bottom - 5.0
+        })
+        .filter(|row| row.accessible_value().is_some_and(|text| !text.is_empty()))
+        .collect()
+}
+
+/// The number of the line a row shows, which is also its place in the log.
+fn line_of(row: &ElementHandle) -> i32 {
+    let text = row.accessible_value().expect("a row has text");
+    let (_, number) = text.rsplit_once("line ").expect("a numbered line");
+    let digits: String = number.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().expect("a number")
 }
 
 fn drag(ui: &AppWindow, from: &ElementHandle, to: &ElementHandle) {
@@ -1319,8 +1584,6 @@ fn server_console(ui: &AppWindow) {
     set_view(ui, |view| {
         view.chunks = chunks(40);
         view.has_content = true;
-        // Not following, so the first row built is the log's first row and a
-        // row's place on screen is its index.
         view.follow = false;
     });
 }
@@ -1585,11 +1848,11 @@ fn a_narrow_pane_keeps_the_log_toolbar_controls_apart() {
         (left, left + element.size().width)
     };
     let selection = place("gui-copy-selection");
-    let retained = place("gui-copy-retained");
+    let whole = place("gui-copy-whole-log");
     assert!(
-        selection.1 <= retained.0 + 0.5,
-        "Copy selection ends at {}, Copy retained starts at {}",
+        selection.1 <= whole.0 + 0.5,
+        "Copy selection ends at {}, Copy whole log starts at {}",
         selection.1,
-        retained.0
+        whole.0
     );
 }

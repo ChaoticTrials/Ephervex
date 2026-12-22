@@ -1,0 +1,467 @@
+// The rows of a log, however many there are.
+
+import { IconButton } from "../components/controls.slint";
+import { GuiI18n } from "../globals.slint";
+import { LogChunk } from "../models.slint";
+import { Theme } from "../theme.slint";
+
+// A bar along one edge that shows which part of the content is in view.
+component LogScrollBar inherits Rectangle {
+    in property <bool> vertical;
+    // The part of the content in view, and how far through the rest the view
+    // is, both from 0 to 1.
+    in property <float> page;
+    in property <float> position;
+    callback moved-to(float);
+    private property <length> length: root.vertical ? root.height : root.width;
+    private property <length> thumb: Math.clamp(root.length * root.page, min(root.length, 28px), root.length);
+    private property <length> travel: root.length - root.thumb;
+    private property <length> thumb-at: root.travel * Math.clamp(root.position, 0, 1);
+    // Where on the thumb it was taken, so it does not jump under the pointer.
+    private property <length> grip;
+    visible: root.page < 1;
+    background: Theme.on-terminal.with-alpha(0.06);
+    Rectangle {
+        x: root.vertical ? 2px : root.thumb-at;
+        y: root.vertical ? root.thumb-at : 2px;
+        width: root.vertical ? root.width - 4px : root.thumb;
+        height: root.vertical ? root.thumb : root.height - 4px;
+        border-radius: min(self.width, self.height) / 2;
+        background: Theme.on-terminal-muted.with-alpha(area.pressed || area.has-hover ? 0.9 : 0.6);
+    }
+    area := TouchArea {
+        private property <length> at: root.vertical ? self.mouse-y : self.mouse-x;
+        function move() {
+            if root.travel > 0px {
+                root.moved-to(Math.clamp((self.at - root.grip) / root.travel, 0, 1));
+            }
+        }
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                // A press beside the thumb brings its middle there.
+                root.grip = self.at >= root.thumb-at && self.at <= root.thumb-at + root.thumb ? self.at - root.thumb-at : root.thumb / 2;
+                self.move();
+            }
+        }
+        moved => { self.move(); }
+    }
+}
+
+// Draws the rows in view and no others.
+//
+// The position is a row and how much of it is scrolled away, not a distance
+// from the top: a length cannot tell two pixels apart after a few hundred
+// thousand rows. The view hangs from the row at its top, or stands on the row
+// at its bottom, which is how it stays at the end of a log.
+export component LogOutput inherits Rectangle {
+    in property <[LogChunk]> rows;
+    // Changes with every change to the rows.
+    in property <int> revision;
+    // Changes when the rows become those of another log or search.
+    in property <int> openings;
+    // How many rows went away at the beginning so far.
+    in property <int> dropped-rows;
+    // The log is still being read, so rows arriving at the end are not news.
+    in property <bool> reading;
+    in property <bool> follow;
+    in property <bool> wrap-lines;
+    in property <int> content-columns: 80;
+    in property <length> font-size;
+    in property <int> selection-start-row: -1;
+    in property <int> selection-start-offset;
+    in property <int> selection-end-row: -1;
+    in property <int> selection-end-offset;
+    in property <int> selection-revision;
+    callback select-at(int, int, bool);
+    callback select-word-at(int, int);
+    callback select-all();
+    callback copy-selection();
+    callback menu-at(length, length);
+    callback resume-following();
+
+    // Whether the last row is in view.
+    out property <bool> at-end: root.standing && root.bottom >= root.rows.length;
+
+    // True while the view stands on the row before `bottom`, false while it
+    // hangs from `top`, of which `hidden` is scrolled away.
+    private property <bool> standing: true;
+    private property <int> bottom;
+    private property <int> top;
+    private property <length> hidden;
+    private property <length> across;
+    private property <int> seen-openings;
+    private property <int> seen-dropped;
+    private property <int> seen-rows;
+    private property <bool> seen-reading;
+
+    // Ten characters wide divided by ten. Exact in a fixed-width family,
+    // which is what lets a column be worked out from a pointer position.
+    private property <length> advance: probe.preferred-width / 10;
+    // Every row is one physical line, so they are all this tall unless they
+    // wrap, which is what lets the row under the pointer be counted.
+    private property <length> row-height: max(1px, probe.preferred-height + 8px);
+    private property <length> bar: 12px;
+    private property <length> view-width: max(0px, root.width - root.bar);
+    // Wrapped text has nowhere to go sideways, so its bar is gone.
+    private property <length> view-height: max(0px, root.height - (root.wrap-lines ? 0px : root.bar));
+    // Measured from the font rather than estimated from its size: the widest
+    // line has to be reachable exactly, not approximately.
+    private property <length> content-width: root.wrap-lines ? root.view-width : max(root.view-width, root.content-columns * root.advance + 24px);
+    // min, max, and clamp of the language work in 32-bit floats, which cannot
+    // tell rows apart past 16 million. Row numbers go through these instead.
+    pure function lower(a: int, b: int) -> int { return a < b ? a : b; }
+    pure function higher(a: int, b: int) -> int { return a > b ? a : b; }
+    // Enough rows to fill the view with one cut off at either edge.
+    private property <int> drawn: Math.ceil(root.view-height / root.row-height) + 2;
+    private property <int> first: root.standing ? root.higher(0, root.bottom - root.drawn) : root.top;
+    private property <int> end: root.standing ? root.lower(root.bottom, root.rows.length) : root.rows.length;
+    private property <float> page-rows: root.view-height / root.row-height;
+    private property <int> measured-row;
+
+    clip: true;
+
+    // Measured, never drawn. A hidden text still reports the size it would
+    // take, which is the only way to learn a font's advance, and a
+    // fixed-width family makes that one number true of every character.
+    probe := Text { visible: false; width: 0px; height: 0px; text: "0000000000"; font-family: Theme.mono-family; font-size: root.font-size; }
+    // The same for a wrapped row that is not drawn yet.
+    measure := TextInput {
+        visible: false;
+        accessible-role: none;
+        width: root.view-width - 20px;
+        height: 0px;
+        text: root.wrap-lines ? root.rows[root.measured-row].text : "";
+        read-only: true;
+        single-line: false;
+        wrap: word-wrap;
+        font-family: Theme.mono-family;
+        font-size: root.font-size;
+    }
+
+    function height-of(row: int) -> length {
+        if !root.wrap-lines {
+            return root.row-height;
+        }
+        root.measured-row = row;
+        return measure.preferred-height + 8px;
+    }
+
+    function go-to-end() {
+        root.standing = true;
+        root.bottom = root.rows.length;
+    }
+
+    // Brings `hidden` within the row at the top, one row at a time because
+    // wrapped rows differ in height.
+    function settle-1() {
+        if root.hidden < 0px && root.top > 0 {
+            root.top -= 1;
+            root.hidden += root.height-of(root.top);
+        } else if root.hidden > 0px && root.top < root.rows.length - 1 && root.hidden >= root.height-of(root.top) {
+            root.hidden -= root.height-of(root.top);
+            root.top += 1;
+        }
+    }
+    function settle-4() { root.settle-1(); root.settle-1(); root.settle-1(); root.settle-1(); }
+    function settle-16() { root.settle-4(); root.settle-4(); root.settle-4(); root.settle-4(); }
+    function settle-64() { root.settle-16(); root.settle-16(); root.settle-16(); root.settle-16(); }
+    function settle() {
+        if root.wrap-lines {
+            root.settle-64();
+            root.settle-64();
+        } else {
+            root.top += Math.floor(root.hidden / root.row-height);
+            root.hidden = root.hidden.mod(root.row-height);
+        }
+        if root.top < 0 || (root.top == 0 && root.hidden < 0px) {
+            root.top = 0;
+            root.hidden = 0px;
+        }
+        root.stop-at-end();
+    }
+
+    // Stands the view on the last row where hanging it from the top one would
+    // leave room under the last.
+    function stop-at-end() {
+        if root.standing {
+            return;
+        }
+        if root.top >= root.rows.length {
+            root.go-to-end();
+        } else if root.rows.length - root.top <= root.drawn {
+            if (root.wrap-lines ? column.preferred-height : (root.rows.length - root.top) * root.row-height) - root.hidden <= root.view-height {
+                root.go-to-end();
+            }
+        }
+    }
+
+    // Hangs the view from the row it shows at the top, without moving it.
+    function hang() {
+        if root.standing {
+            root.hidden = max(0px, column.preferred-height - root.view-height);
+            root.top = root.first;
+            root.standing = false;
+        }
+    }
+
+    function scroll-by(distance: length) {
+        if distance == 0px || (distance > 0px && root.at-end) {
+            return;
+        }
+        root.hang();
+        root.hidden += distance;
+        root.settle();
+    }
+
+    function scroll-across(distance: length) {
+        root.across = Math.clamp(root.across + distance, 0px, root.content-width - root.view-width);
+    }
+
+    function go-to-top() {
+        root.standing = false;
+        root.top = 0;
+        root.hidden = 0px;
+        root.stop-at-end();
+    }
+
+    // Keeps the rows in view where they are when others arrive or go away,
+    // unless the view is following the end.
+    function rows-changed() {
+        root.top -= root.dropped-rows - root.seen-dropped;
+        root.bottom -= root.dropped-rows - root.seen-dropped;
+        if root.top < 0 {
+            root.top = 0;
+            root.hidden = 0px;
+        }
+        if root.follow || root.openings != root.seen-openings || ((root.reading || root.seen-reading) && root.standing && root.bottom >= root.seen-rows - (root.dropped-rows - root.seen-dropped)) {
+            root.go-to-end();
+        } else if root.standing {
+            // A view with room left under its last row takes in the next ones.
+            root.bottom = root.lower(root.higher(root.bottom, Math.floor(root.page-rows)), root.rows.length);
+        } else {
+            root.stop-at-end();
+        }
+        root.seen-openings = root.openings;
+        root.seen-dropped = root.dropped-rows;
+        root.seen-rows = root.rows.length;
+        root.seen-reading = root.reading;
+    }
+    private property <int> row-count: root.rows.length;
+    init => { root.go-to-end(); root.seen-dropped = root.dropped-rows; root.rows-changed(); }
+    changed revision => { root.rows-changed(); }
+    changed row-count => { root.rows-changed(); }
+    changed follow => {
+        if root.follow {
+            root.go-to-end();
+        }
+    }
+    changed wrap-lines => { root.hidden = 0px; root.across = 0px; root.stop-at-end(); }
+    changed view-height => { root.stop-at-end(); }
+    changed content-width => { root.scroll-across(0px); }
+
+    keys := FocusScope {
+        key-pressed(event) => {
+            if event.modifiers.control && event.text == "c" {
+                root.copy-selection();
+            } else if event.modifiers.control && event.text == "a" {
+                root.select-all();
+            } else if event.text == Key.Home {
+                root.go-to-top();
+            } else if event.text == Key.End {
+                root.go-to-end();
+            } else if event.text == Key.PageUp {
+                root.scroll-by(root.row-height - root.view-height);
+            } else if event.text == Key.PageDown {
+                root.scroll-by(root.view-height - root.row-height);
+            } else if event.text == Key.UpArrow {
+                root.scroll-by(-root.row-height);
+            } else if event.text == Key.DownArrow {
+                root.scroll-by(root.row-height);
+            } else {
+                return reject;
+            }
+            return accept;
+        }
+    }
+
+    // Takes the wheel from the rows and the bars alike.
+    TouchArea {
+        scroll-event(event) => {
+            if event.delta-x != 0px || event.modifiers.shift {
+                root.scroll-across(-(event.delta-x != 0px ? event.delta-x : event.delta-y));
+            }
+            if event.delta-y != 0px && !event.modifiers.shift {
+                root.scroll-by(-event.delta-y);
+            }
+            return accept;
+        }
+
+        viewport := Rectangle {
+            x: 0px; y: 0px;
+            width: root.view-width;
+            height: root.view-height;
+            clip: true;
+            column := VerticalLayout {
+                x: -root.across;
+                y: root.standing ? min(0px, root.view-height - self.preferred-height) : -root.hidden;
+                width: root.content-width;
+                height: self.preferred-height;
+                alignment: start;
+                for index in root.drawn : Rectangle {
+                    private property <int> at: root.first + index;
+                    private property <bool> shown: self.at < root.end;
+                    private property <LogChunk> chunk: root.rows[self.at];
+                    private property <string> line: self.chunk.text;
+                    visible: self.shown;
+                    // One line tall, except when wrapping turns one line into
+                    // several: a row shorter than its own text overlaps the row
+                    // under it.
+                    height: !self.shown ? 0px : root.wrap-lines ? chunk-input.preferred-height + 8px : root.row-height;
+                    // An error stands out as a whole line, not only in its color.
+                    background: chunk.level == "error" || chunk.level == "fatal" ? Theme.terminal-error.with-alpha(0.14) : transparent;
+                    accessible-role: text-input;
+                    accessible-read-only: true;
+                    accessible-value: self.line;
+                    // The whole line when this row is inside the selection,
+                    // and the part on the right side of the boundary when it
+                    // is the first of it. An offset past the end of the text
+                    // is clamped by the text item, so one very large number
+                    // stands for "to the end of this line".
+                    private property <int> selection-from: self.at == root.selection-start-row ? root.selection-start-offset : 0;
+                    private property <int> selection-to: self.at == root.selection-end-row ? root.selection-end-offset : 2147483647;
+                    private property <bool> selected: root.selection-start-row >= 0 && self.at >= root.selection-start-row && self.at <= root.selection-end-row;
+                    // A selection is applied rather than bound, because a text
+                    // item takes it as a call. Applied again when scrolling
+                    // gives this item another row, which would otherwise keep
+                    // the selection of the one before.
+                    function apply-selection() {
+                        if self.selected {
+                            chunk-input.set-selection-offsets(self.selection-from, self.selection-to);
+                        } else {
+                            chunk-input.set-selection-offsets(0, 0);
+                        }
+                    }
+                    private property <int> observed-selection: root.selection-revision;
+                    changed observed-selection => { self.apply-selection(); }
+                    changed at => { self.apply-selection(); }
+                    changed line => { self.apply-selection(); }
+                    init => { self.apply-selection(); }
+                    chunk-input := TextInput {
+                        x: 10px; y: 4px;
+                        width: root.wrap-lines ? root.view-width - 20px : max(root.view-width - 20px, self.preferred-width);
+                        height: self.preferred-height;
+                        text: line;
+                        color: chunk.level == "error" || chunk.level == "fatal" ? Theme.terminal-error : chunk.level == "warn" ? Theme.warning.brighter(1.2) : chunk.level == "debug" || chunk.level == "trace" ? Theme.on-terminal-muted : Theme.on-terminal;
+                        selection-background-color: Theme.accent;
+                        selection-foreground-color: Theme.background;
+                        read-only: true;
+                        single-line: false;
+                        wrap: root.wrap-lines ? word-wrap : no-wrap;
+                        font-family: Theme.mono-family;
+                        font-size: root.font-size;
+                        accessible-label: GuiI18n.text("gui-log-output-block");
+                    }
+                    // Declared last, so it takes the pointer before the text
+                    // item can start a selection of its own. A text item's
+                    // selection cannot leave the element it belongs to, which
+                    // is why the viewer keeps the selection itself.
+                    //
+                    // With every row one line of the same height, the row under
+                    // the pointer is this row plus a count of row heights.
+                    //
+                    // Wrapped lines are the exception: they are not uniform in
+                    // height, so a drag then selects within its own row.
+                    // Shift-clicking still reaches across rows, because that
+                    // lands on a real row's own area and needs no arithmetic.
+                    select := TouchArea {
+                        mouse-cursor: text;
+                        pointer-event(event) => {
+                            if event.button == PointerEventButton.right {
+                                // The selection stays as it is, so the menu can
+                                // copy what the pointer is over.
+                                if event.kind == PointerEventKind.down {
+                                    root.menu-at(self.absolute-position.x + self.mouse-x, self.absolute-position.y + self.mouse-y);
+                                }
+                            } else if event.kind == PointerEventKind.down {
+                                keys.focus();
+                                root.select-at(at, self.column-at(self.mouse-x), event.modifiers.shift);
+                            }
+                        }
+                        // Runs after the press that opened it, so it replaces
+                        // the caret that press placed rather than fighting it.
+                        double-clicked => {
+                            root.select-word-at(at, self.column-at(self.mouse-x));
+                        }
+                        moved => {
+                            if self.pressed {
+                                root.select-at(self.row-at(self.mouse-y), self.column-at(self.mouse-x), true);
+                                // Dragging past an edge keeps going. Stepped by
+                                // one row per movement rather than animated, so
+                                // the selection and the view stay in step.
+                                if self.absolute-position.y + self.mouse-y < viewport.absolute-position.y {
+                                    root.scroll-by(-root.row-height);
+                                } else if self.absolute-position.y + self.mouse-y > viewport.absolute-position.y + viewport.height {
+                                    root.scroll-by(root.row-height);
+                                }
+                            }
+                        }
+                        // Rounded, not truncated: a caret sits between two
+                        // characters, so the column the pointer means is the
+                        // nearest gap rather than the one it has fully passed.
+                        function column-at(x: length) -> int {
+                            return Math.max(0, Math.round((x - 10px) / root.advance));
+                        }
+                        function row-at(y: length) -> int {
+                            if root.wrap-lines {
+                                return at;
+                            }
+                            return root.lower(root.higher(at + Math.floor(y / root.row-height), 0), root.rows.length - 1);
+                        }
+                    }
+                }
+            }
+        }
+
+        LogScrollBar {
+            vertical: true;
+            x: root.view-width; y: 0px;
+            width: root.bar;
+            height: root.view-height;
+            page: root.rows.length > 0 ? min(1, root.page-rows / root.rows.length) : 1;
+            position: root.at-end ? 1 : ((root.standing ? root.bottom - root.page-rows : root.top + root.hidden / root.row-height)) / max(1, root.rows.length - root.page-rows);
+            moved-to(position) => {
+                if position >= 1 {
+                    root.go-to-end();
+                } else {
+                    root.standing = false;
+                    root.top = Math.floor(position * max(0, root.rows.length - root.page-rows));
+                    root.hidden = 0px;
+                    root.stop-at-end();
+                }
+            }
+        }
+        if !root.wrap-lines : LogScrollBar {
+            x: 0px; y: root.view-height;
+            width: root.view-width;
+            height: root.bar;
+            page: root.view-width / max(1px, root.content-width);
+            position: root.across / max(1px, root.content-width - root.view-width);
+            moved-to(position) => { root.across = position * (root.content-width - root.view-width); }
+        }
+    }
+
+    // The bottom is where a log is read from, and scrolling up is how it is
+    // left. Following only moves the view when the next line arrives, which is
+    // no help on a log that has stopped, so this moves it now and resumes
+    // following in one press. A view already at the end offers no such button.
+    if !root.at-end : IconButton {
+        x: parent.width - self.width - 24px;
+        y: parent.height - self.height - 22px;
+        icon: @image-url("../../../../assets/icons/jump-to-end.svg");
+        accessible-name: GuiI18n.text("gui-jump-latest");
+        clicked => {
+            root.go-to-end();
+            root.resume-following();
+        }
+    }
+}

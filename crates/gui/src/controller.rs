@@ -8,7 +8,6 @@ use std::sync::mpsc::{Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
 use copypasta::{ClipboardContext, ClipboardProvider as _};
-use ephervex_core::live_diagnostics::{LogFilter, LogLevel, RetainedLog};
 use ephervex_core::{
     InstalledHost, OptionalSelection, ProviderFileIdentity, ServerArchiveEvidence, StorageCategory,
     StorageRetention, WindowSize,
@@ -25,8 +24,8 @@ use slint::{
 
 use crate::backend::{
     self, AccountData, ActivityData, ArtifactCacheStatusData, Command, DiagnosticContent,
-    DiagnosticData, Event, IsolationData, JavaData, LiveLogLine, LiveLogSource, LiveLogUpdate,
-    ManagedModData, ModSearchData, ServerPackTarget, ServerWorkspaceData, SettingsData, Snapshot,
+    DiagnosticData, Event, IsolationData, JavaData, LiveLogSource, ManagedModData, ModSearchData,
+    ServerPackTarget, ServerWorkspaceData, SettingsData, Snapshot,
 };
 use crate::binding_capture::{BindingCapture, CapturedInput};
 use crate::file_drop::{FileDrop, FileDrops};
@@ -45,11 +44,10 @@ use crate::settings_drafts::{DraftField, SettingsDrafts, SettingsSave};
 use crate::ui::{
     AccountRow, ActivityRow, AppWindow, BlockedFileRow, DiagnosticRow, DiskUsageRow, GuiI18n,
     HostView, ImpactRow, ImportDuplicateRow, ImportOptionRow, InstanceRow, IsolationCandidateRow,
-    JavaRow, LicenseRow, LinkedTargetRow, LocalModClashRow, LogChunk, MenuRow, ModRow, ModRows,
-    ModSearchRow, ModVersionRow, NameRules, PackContentRow, PendingEntityRow, PromoteServerRow,
-    PropertyRules, RelationRow, RunningRow, ServerPackRules, ServerPropertyGroup,
-    ServerPropertyRow, ServerRow, SnapshotRow, Theme, ThemeSwatch, WindowSizePreview,
-    WorkflowActionRow, WorkspaceSurfaceRow,
+    JavaRow, LicenseRow, LinkedTargetRow, LocalModClashRow, MenuRow, ModRow, ModRows, ModSearchRow,
+    ModVersionRow, NameRules, PackContentRow, PendingEntityRow, PromoteServerRow, PropertyRules,
+    RelationRow, RunningRow, ServerPackRules, ServerPropertyGroup, ServerPropertyRow, ServerRow,
+    SnapshotRow, Theme, ThemeSwatch, WindowSizePreview, WorkflowActionRow, WorkspaceSurfaceRow,
 };
 use crate::window_aspect;
 use crate::workspace_layout::{PaneId, Revealed, Surface, WorkspaceLayout};
@@ -59,6 +57,7 @@ mod home;
 mod importing;
 mod instance_list;
 mod java_runtime;
+mod log_rows;
 mod log_views;
 mod mod_views;
 mod server_list;
@@ -151,513 +150,6 @@ struct CreationTracker {
     next_id: u64,
     keys: HashSet<CreationKey>,
     pending: Vec<PendingCreation>,
-}
-
-/// One end of a selection: a row, and a byte offset into that row's text.
-///
-/// Byte offsets rather than columns, because that is what the text item takes
-/// and because a column is only a byte offset while a line stays ASCII. The
-/// conversion happens once, here, where the row's text is available.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SelectionPoint {
-    row: usize,
-    offset: usize,
-}
-
-/// What is currently selected across the log's rows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LogSelection {
-    /// Where the drag began. Stays put while the other end moves.
-    anchor: SelectionPoint,
-    /// Where the pointer is now.
-    focus: SelectionPoint,
-}
-
-impl LogSelection {
-    /// The two ends in reading order, which is not the order they were made in:
-    /// a drag upwards puts the anchor last.
-    const fn ordered(&self) -> (SelectionPoint, SelectionPoint) {
-        let backwards = self.focus.row < self.anchor.row
-            || (self.focus.row == self.anchor.row && self.focus.offset < self.anchor.offset);
-        if backwards {
-            (self.focus, self.anchor)
-        } else {
-            (self.anchor, self.focus)
-        }
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.anchor.row == self.focus.row && self.anchor.offset == self.focus.offset
-    }
-}
-
-struct LiveViewerState {
-    active: Option<LiveLogSource>,
-    history: RetainedLog,
-    chunks: Rc<VecModel<LogChunk>>,
-    filter: LogFilter,
-    source_truncated: bool,
-    pending_lines: usize,
-    search_query: String,
-    /// What the pointer has selected across rows, if anything.
-    selection: Option<LogSelection>,
-}
-
-impl Default for LiveViewerState {
-    fn default() -> Self {
-        Self {
-            active: None,
-            history: RetainedLog::with_default_limits(),
-            chunks: Rc::new(VecModel::default()),
-            filter: LogFilter::default(),
-            source_truncated: false,
-            pending_lines: 0,
-            search_query: String::new(),
-            selection: None,
-        }
-    }
-}
-
-impl LiveViewerState {
-    fn activate(&mut self, source: LiveLogSource) {
-        if self.active.as_ref() != Some(&source) {
-            self.active = Some(source);
-            self.history.clear();
-            self.source_truncated = false;
-            self.pending_lines = 0;
-            self.search_query.clear();
-            self.selection = None;
-        }
-    }
-
-    /// Moves one end of the selection to a character column on a row.
-    ///
-    /// `extend` keeps the anchor where it is, which is what a shift-click and
-    /// the whole of a drag both do; without it the selection starts over at
-    /// this point.
-    fn select_at(&mut self, row: usize, column: usize, extend: bool) {
-        let Some(text) = self.row_text(row) else {
-            return;
-        };
-        // A column past the end of a short line is the end of that line, which
-        // is what dragging across a ragged block of text does constantly.
-        let offset = text
-            .char_indices()
-            .nth(column)
-            .map_or_else(|| text.len(), |(offset, _)| offset);
-        let focus = SelectionPoint { row, offset };
-        self.selection = Some(match self.selection {
-            Some(existing) if extend => LogSelection {
-                anchor: existing.anchor,
-                focus,
-            },
-            _ => LogSelection {
-                anchor: focus,
-                focus,
-            },
-        });
-    }
-
-    /// Selects the word under a column, the way a double click does.
-    ///
-    /// "Word" is wider than a natural-language one because a log is not prose:
-    /// the things worth grabbing out of one are ids, versions and file names,
-    /// so the run continues through the punctuation those are built from. A
-    /// UUID, a mod version and a jar name each come out whole.
-    fn select_word_at(&mut self, row: usize, column: usize) {
-        let Some(text) = self.row_text(row) else {
-            return;
-        };
-        let offset = text
-            .char_indices()
-            .nth(column)
-            .map_or_else(|| text.len(), |(offset, _)| offset);
-        let Some((start, end)) = word_bounds(&text, offset) else {
-            return;
-        };
-        self.selection = Some(LogSelection {
-            anchor: SelectionPoint { row, offset: start },
-            focus: SelectionPoint { row, offset: end },
-        });
-    }
-
-    /// Selects every row currently shown.
-    fn select_all(&mut self) {
-        let rows = self.chunks.row_count();
-        let Some(last) = rows.checked_sub(1) else {
-            self.selection = None;
-            return;
-        };
-        self.selection = Some(LogSelection {
-            anchor: SelectionPoint { row: 0, offset: 0 },
-            focus: SelectionPoint {
-                row: last,
-                offset: self.row_text(last).map_or(0, |text| text.len()),
-            },
-        });
-    }
-
-    /// The selected text, joined by newlines, with both ends trimmed to their
-    /// own offsets.
-    fn selected_text(&self) -> Option<String> {
-        let selection = self.selection.filter(|selection| !selection.is_empty())?;
-        let (start, end) = selection.ordered();
-        let mut lines = Vec::with_capacity(end.row - start.row + 1);
-        for row in start.row..=end.row {
-            let text = self.row_text(row)?;
-            // Clamped rather than sliced blind: the model can be replaced by an
-            // arriving line between the drag and the copy, and a stale offset
-            // must not be able to panic.
-            let from = if row == start.row {
-                start.offset.min(text.len())
-            } else {
-                0
-            };
-            let to = if row == end.row {
-                end.offset.min(text.len())
-            } else {
-                text.len()
-            };
-            lines.push(text.get(from..to.max(from)).unwrap_or_default().to_owned());
-        }
-        Some(lines.join("\n"))
-    }
-
-    fn row_text(&self, row: usize) -> Option<String> {
-        self.chunks
-            .row_data(row)
-            .map(|chunk| chunk.text.to_string())
-    }
-
-    fn deactivate(&mut self) {
-        self.active = None;
-        self.pending_lines = 0;
-    }
-
-    /// Takes one update, and says what the view has to do about it.
-    fn apply(&mut self, update: LiveLogUpdate) -> LiveLogChange {
-        if self.active.as_ref() != Some(&update.source) {
-            return LiveLogChange::Nothing;
-        }
-        let reset = update.reset;
-        if update.reset {
-            self.history.clear();
-            self.pending_lines = 0;
-            self.source_truncated = false;
-        }
-        self.source_truncated |= update.source_truncated;
-        let added = update.lines.len();
-        for line in update.lines {
-            match line {
-                LiveLogLine::Client(line) => self.history.append_tailed_line(line),
-                LiveLogLine::Server(line) => self.history.append_captured(line),
-                LiveLogLine::File(line) => self.history.append_line(line),
-            }
-        }
-        if reset {
-            // A source's whole content, not growth: this is what a file being
-            // opened looks like, and it has to be drawn whether or not the
-            // view is following. Following decides where a growing log scrolls
-            // to; it does not decide whether a log that just arrived is shown.
-            return LiveLogChange::Reset;
-        }
-        if update.missing || update.source_truncated || added > 0 {
-            return LiveLogChange::Grew;
-        }
-        LiveLogChange::Nothing
-    }
-}
-
-/// What one live-log update means for the view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LiveLogChange {
-    /// Nothing to draw: the update was for a source this view is not on, or it
-    /// carried no lines.
-    Nothing,
-    /// The source grew. Every view redraws; one the user has scrolled away
-    /// from also counts the rows that appeared below its position.
-    Grew,
-    /// A source's whole content arrived. Always drawn.
-    Reset,
-}
-
-impl LiveLogChange {
-    /// Whichever of two outcomes asks for more, because one poll can drain
-    /// several updates and the view is rendered once for all of them.
-    const fn max(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Reset, _) | (_, Self::Reset) => Self::Reset,
-            (Self::Grew, _) | (_, Self::Grew) => Self::Grew,
-            _ => Self::Nothing,
-        }
-    }
-}
-
-fn parse_log_level_name(value: &str) -> Option<LogLevel> {
-    match value {
-        "trace" => Some(LogLevel::Trace),
-        "debug" => Some(LogLevel::Debug),
-        "info" => Some(LogLevel::Info),
-        "warn" => Some(LogLevel::Warn),
-        "error" => Some(LogLevel::Error),
-        "fatal" => Some(LogLevel::Fatal),
-        "other" => Some(LogLevel::Other),
-        _ => None,
-    }
-}
-
-struct LogPresentation {
-    chunks: Vec<LogChunk>,
-    content_columns: usize,
-    match_count: usize,
-}
-
-fn build_log_presentation(state: &LiveViewerState) -> LogPresentation {
-    const CHUNK_BYTES: usize = 32 * 1024;
-
-    let mut chunks = Vec::new();
-    let mut content_columns = 80_usize;
-    let visible_records = if state.search_query.is_empty() {
-        state
-            .history
-            .filtered_records(&state.filter)
-            .collect::<Vec<_>>()
-    } else {
-        state.history.search(&state.search_query)
-    };
-    let match_count = visible_records.len();
-
-    for record in visible_records {
-        let mut text = expand_tabs(&record.text);
-        if let Some(truncation) = record.truncation {
-            text.push('\n');
-            text.push_str(&lookup_args(
-                "gui-log-bytes-omitted",
-                [("count", Arg::from(truncation.omitted_bytes))],
-            ));
-        }
-        content_columns = content_columns.max(
-            text.lines()
-                .map(|line| line.chars().count())
-                .max()
-                .unwrap_or(0),
-        );
-        push_record_chunks(&mut chunks, &text, record.level, CHUNK_BYTES);
-    }
-    LogPresentation {
-        chunks,
-        content_columns,
-        match_count,
-    }
-}
-
-/// One row per physical line.
-///
-/// A record can be a whole stack trace, and a selection that spans rows can
-/// only be reasoned about if every row is one line of the same height: the row
-/// under the pointer is then the pressed row plus a count of line heights, with
-/// no geometry to query. It also keeps the list virtualized over lines rather
-/// than over records, so one enormous record does not become one enormous item.
-///
-/// `max_bytes` still applies, to the single line that exceeds it. A log can
-/// contain a line with no newline in it at all, and that is the case the cap
-/// exists for.
-/// How many columns a tab advances to. Four, like most log viewers.
-const TAB_WIDTH: usize = 4;
-
-/// Replaces tabs with the spaces they stand for.
-///
-/// Two reasons, and either alone would be enough. A tab has no glyph, so a font
-/// draws it as the missing-character box -- which is what FML's mod list, two
-/// tabs deep on every line, turned into. And the console's selection maps a
-/// pointer position to a column by dividing by one character's width, which is
-/// only true while every character occupies one column; a tab occupies as many
-/// as it takes to reach the next stop.
-///
-/// Expanded per line, because a tab stop is counted from the start of the line
-/// and a record can hold many.
-fn expand_tabs(text: &str) -> String {
-    if !text.contains('\t') {
-        return text.to_owned();
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut column = 0;
-    for character in text.chars() {
-        match character {
-            '\t' => {
-                let width = TAB_WIDTH - (column % TAB_WIDTH);
-                out.extend(std::iter::repeat_n(' ', width));
-                column += width;
-            }
-            '\n' => {
-                out.push('\n');
-                column = 0;
-            }
-            other => {
-                out.push(other);
-                column += 1;
-            }
-        }
-    }
-    out
-}
-
-fn push_record_chunks(chunks: &mut Vec<LogChunk>, text: &str, level: LogLevel, max_bytes: usize) {
-    for line in text.split('\n') {
-        let mut rest = line;
-        while rest.len() > max_bytes {
-            let mut split = max_bytes;
-            while !rest.is_char_boundary(split) {
-                split -= 1;
-            }
-            // A `max_bytes` shorter than one character cannot happen with the
-            // cap this is called with, but a zero-length split would loop
-            // forever, so it is taken whole instead.
-            if split == 0 {
-                break;
-            }
-            let (head, tail) = rest.split_at(split);
-            chunks.push(LogChunk {
-                text: head.into(),
-                level: level.as_str().into(),
-            });
-            rest = tail;
-        }
-        chunks.push(LogChunk {
-            text: rest.into(),
-            level: level.as_str().into(),
-        });
-    }
-}
-
-fn same_chunk(left: &LogChunk, right: &LogChunk) -> bool {
-    left.text == right.text && left.level == right.level
-}
-
-/// What bringing the rows to a new set of chunks did to them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ChunkChange {
-    /// Rows removed from the front, which moved every row that is left up by
-    /// as many.
-    dropped_front: usize,
-    /// The first row, counted after the rows were dropped, that is not the
-    /// row it was before. Rows from here on are new or changed.
-    first_changed: usize,
-    /// How many rows there are now.
-    rows: usize,
-}
-
-impl ChunkChange {
-    /// The rows that appeared or changed at the end.
-    const fn new_rows(&self) -> usize {
-        self.rows.saturating_sub(self.first_changed)
-    }
-}
-
-/// Brings the rows to `chunks`, and says what changed, or `None` when nothing
-/// did. Rows before `first_changed` are exactly as they were, apart from
-/// moving up by `dropped_front`, so a selection that stays among them still
-/// names the same text.
-fn sync_log_chunks(model: &VecModel<LogChunk>, chunks: Vec<LogChunk>) -> Option<ChunkChange> {
-    let current = (0..model.row_count())
-        .filter_map(|index| model.row_data(index))
-        .collect::<Vec<_>>();
-    if current.len() == chunks.len()
-        && current
-            .iter()
-            .zip(&chunks)
-            .all(|(left, right)| same_chunk(left, right))
-    {
-        return None;
-    }
-
-    if let Some(first) = chunks.first() {
-        for start in 0..current.len() {
-            if !same_chunk(&current[start], first) {
-                continue;
-            }
-            let overlap = (current.len() - start).min(chunks.len());
-            if current[start..start + overlap]
-                .iter()
-                .zip(&chunks[..overlap])
-                .all(|(left, right)| same_chunk(left, right))
-                && overlap == current.len() - start
-            {
-                for _ in 0..start {
-                    model.remove(0);
-                }
-                for chunk in chunks.into_iter().skip(overlap) {
-                    model.push(chunk);
-                }
-                return Some(ChunkChange {
-                    dropped_front: start,
-                    first_changed: overlap,
-                    rows: model.row_count(),
-                });
-            }
-        }
-    }
-
-    let common_prefix = current
-        .iter()
-        .zip(&chunks)
-        .take_while(|(left, right)| same_chunk(left, right))
-        .count();
-    while model.row_count() > common_prefix {
-        model.remove(model.row_count() - 1);
-    }
-    for chunk in chunks.into_iter().skip(common_prefix) {
-        model.push(chunk);
-    }
-    Some(ChunkChange {
-        dropped_front: 0,
-        first_changed: common_prefix,
-        rows: model.row_count(),
-    })
-}
-
-/// Whether a character belongs to the middle of a log's idea of a word.
-///
-/// Alphanumerics plus the punctuation identifiers are built from, so
-/// `6d000c93-8762-4090-89d8-097277cd6237`, `26.1.2-7.0.3` and
-/// `ftb-library-neoforge-26.1.2.7.jar` are each one word. A path separator is
-/// deliberately not one: a double click inside a path should give a segment,
-/// not the whole line.
-fn is_word_character(character: char) -> bool {
-    character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | '+' | '@' | '#')
-}
-
-/// The byte range of the word containing `offset`.
-///
-/// A click on something that is not a word character takes that one character,
-/// which is what makes a double click on a bracket or a space do something
-/// small and predictable rather than nothing. `None` when there is nothing
-/// under the click at all.
-fn word_bounds(text: &str, offset: usize) -> Option<(usize, usize)> {
-    // A click past the end belongs to the last character, so double-clicking
-    // the empty space after a line still selects its final word.
-    let anchor = if offset >= text.len() {
-        text.char_indices().next_back().map(|(at, _)| at)?
-    } else {
-        offset
-    };
-    let character = text[anchor..].chars().next()?;
-    if !is_word_character(character) {
-        return Some((anchor, anchor + character.len_utf8()));
-    }
-
-    let start = text[..anchor]
-        .char_indices()
-        .rev()
-        .take_while(|(_, character)| is_word_character(*character))
-        .last()
-        .map_or(anchor, |(at, _)| at);
-    let end = text[anchor..]
-        .char_indices()
-        .take_while(|(_, character)| is_word_character(*character))
-        .last()
-        .map_or(anchor, |(at, character)| anchor + at + character.len_utf8());
-    Some((start, end))
 }
 
 /// Pushes the import modal's every visible property from the flow's current
@@ -3048,7 +2540,7 @@ pub fn attach(ui: &AppWindow, keys: &BindingCapture) -> Controller {
         let Some(ui) = weak.upgrade() else {
             return;
         };
-        let mut log_changes = HashMap::new();
+        let mut log_changes = HashSet::new();
         let mut worker_gone = take_worker_stopped();
         loop {
             let event = match poll_receiver.borrow_mut().try_recv() {
@@ -3064,7 +2556,7 @@ pub fn attach(ui: &AppWindow, keys: &BindingCapture) -> Controller {
                     poll_workspace
                         .logs
                         .borrow_mut()
-                        .apply(&update, &mut log_changes);
+                        .apply(update, &mut log_changes);
                 }
                 other => apply_event(
                     &ui,
@@ -3086,7 +2578,7 @@ pub fn attach(ui: &AppWindow, keys: &BindingCapture) -> Controller {
         if worker_gone {
             report_worker_stopped(&ui);
         }
-        poll_workspace.logs.borrow_mut().settle(log_changes);
+        poll_workspace.logs.borrow_mut().settle(&log_changes);
         poll_workspace.publish_home_when_due(&ui);
     });
 
@@ -10022,6 +9514,7 @@ fn apply_event(
         Event::ServerWorkspace(data) => apply_server_workspace(workspace, data),
         Event::ServerStatistics(data) => apply_server_statistics(workspace, &data),
         Event::LiveLog(_) => {}
+        Event::LogCopied(text) => copy_to_clipboard(ui, text),
         Event::ClientLaunches { instance, launches } => workspace
             .logs
             .borrow_mut()
@@ -13373,6 +12866,8 @@ fn to_i32(value: usize) -> i32 {
     i32::try_from(value).unwrap_or(i32::MAX)
 }
 
+#[cfg(test)]
+mod test_log;
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -18403,31 +17898,28 @@ mod tests {
         pane
     }
 
+    /// Has the server's console read a log that holds one line.
     fn deliver_server_line(workspace: &Workspace, server: InstalledHost, text: &str) {
         let InstalledHost::Server(id) = server else {
             unreachable!()
         };
-        let update = LiveLogUpdate {
-            source: LiveLogSource::Server(id),
-            generation: None,
-            reset: false,
-            missing: false,
-            source_truncated: false,
-            lines: vec![backend::LiveLogLine::Server(
-                ephervex_server::CapturedLine::from_bytes(
-                    ephervex_server::CaptureStream::Stdout,
-                    text.as_bytes(),
-                ),
-            )],
-        };
-        let mut logs = workspace.logs.borrow_mut();
-        let mut changes = HashMap::new();
-        logs.apply(&update, &mut changes);
-        logs.settle(changes);
+        let source = LiveLogSource::Server(id);
+        workspace
+            .logs
+            .borrow_mut()
+            .report(&source, test_log::TestLog::new(&[text]).read());
     }
 
     fn console_text(workspace: &Workspace, pane: PaneId) -> String {
-        workspace.logs.borrow().text(pane).unwrap_or_default()
+        workspace.logs.borrow().shown_text(pane)
+    }
+
+    /// Reports the server's run as started, from when its console reads it.
+    fn report_server_started(ui: &AppWindow, workspace: &Workspace, server: InstalledHost) {
+        let InstalledHost::Server(id) = server else {
+            unreachable!()
+        };
+        apply_server_tool_event(ui, workspace, id, backend::ServerToolEvent::Started);
     }
 
     #[test]
@@ -18439,6 +17931,7 @@ mod tests {
         ui.invoke_launch_and_connect(client.id().into(), server.id().into());
         assert_eq!(console_text(&workspace, console), "");
 
+        report_server_started(&ui, &workspace, server);
         deliver_server_line(&workspace, server, "new run");
         let text = console_text(&workspace, console);
         assert!(text.contains("new run") && !text.contains("earlier run"));
@@ -18460,8 +17953,9 @@ mod tests {
                     ..
                 }
             )),
-            "a snapshot taken before the run writes can only be the run before"
+            "what the capture holds before the run exists is the run before"
         );
+        report_server_started(&ui, &workspace, server);
         deliver_server_line(&workspace, server, "new run");
         let pane = workspace
             .state
@@ -18487,12 +17981,9 @@ mod tests {
             .map(|start| start.operation)
             .expect("the pair start is tracked");
 
-        apply_pair_start_settled(&ui, &workspace, &workspace.lifecycle, operation, false);
         commands.try_iter().for_each(drop);
-        workspace
-            .logs
-            .borrow_mut()
-            .sync(&[(PaneId::from_raw(1), server, Surface::Logs)]);
+
+        apply_pair_start_settled(&ui, &workspace, &workspace.lifecycle, operation, false);
 
         assert!(
             commands
@@ -18519,6 +18010,7 @@ mod tests {
         );
         assert_eq!(console_text(&workspace, console), "");
 
+        report_server_started(&ui, &workspace, server);
         deliver_server_line(&workspace, server, "restarted run");
         let text = console_text(&workspace, console);
         assert!(text.contains("restarted run") && !text.contains("earlier run"));
@@ -21655,7 +21147,7 @@ mod tests {
     fn no_control_on_the_console_toolbar_is_pinned_to_a_width() {
         let source = ui_markup();
         let start = source
-            .find("gui-search-retained-logs")
+            .find("gui-search-log")
             .expect("the console toolbar starts at its search field");
         let end = source[start..]
             .find("gui-new-log-lines")
@@ -25443,205 +24935,6 @@ mod tests {
         assert!(production.contains("ui.window().on_close_requested(move || {"));
     }
 
-    /// The selection is addressed in rows and character columns and stored in
-    /// byte offsets, and the two only agree while a line stays ASCII.
-    #[test]
-    fn a_selection_across_rows_copies_exactly_what_it_covers() {
-        let mut state = LiveViewerState::default();
-        state.chunks.set_vec(vec![
-            chunk("first line"),
-            chunk("second line"),
-            chunk("third line"),
-        ]);
-
-        // Drag from the middle of the first row into the middle of the third.
-        state.select_at(0, 6, false);
-        state.select_at(2, 5, true);
-
-        assert_eq!(
-            state.selected_text().as_deref(),
-            Some("line\nsecond line\nthird"),
-            "both ends are trimmed to their own column, everything between is whole"
-        );
-    }
-
-    /// A drag upwards makes the anchor the later of the two ends.
-    #[test]
-    fn a_selection_made_backwards_reads_the_same_as_one_made_forwards() {
-        let mut state = LiveViewerState::default();
-        state
-            .chunks
-            .set_vec(vec![chunk("alpha"), chunk("beta"), chunk("gamma")]);
-
-        state.select_at(2, 3, false);
-        state.select_at(0, 2, true);
-
-        assert_eq!(state.selected_text().as_deref(), Some("pha\nbeta\ngam"));
-        let (start, end) = state.selection.expect("a selection").ordered();
-        assert_eq!((start.row, end.row), (0, 2));
-    }
-
-    /// A column is a count of characters; an offset is a count of bytes.
-    #[test]
-    fn a_column_past_a_multibyte_character_becomes_the_right_byte_offset() {
-        let mut state = LiveViewerState::default();
-        state.chunks.set_vec(vec![chunk("héllo wörld")]);
-
-        state.select_at(0, 0, false);
-        state.select_at(0, 5, true);
-
-        assert_eq!(
-            state.selected_text().as_deref(),
-            Some("héllo"),
-            "five characters, six bytes"
-        );
-    }
-
-    /// Dragging past the end of a short line selects to its end rather than
-    /// nothing, which is what a ragged block of text does constantly.
-    #[test]
-    fn a_column_past_the_end_of_a_line_is_the_end_of_that_line() {
-        let mut state = LiveViewerState::default();
-        state
-            .chunks
-            .set_vec(vec![chunk("short"), chunk("a much longer line")]);
-
-        state.select_at(0, 900, false);
-        assert_eq!(
-            state.selection.expect("a selection").anchor.offset,
-            "short".len()
-        );
-
-        state.select_at(1, 6, true);
-        assert_eq!(state.selected_text().as_deref(), Some("\na much"));
-    }
-
-    #[test]
-    fn selecting_everything_covers_every_row_shown() {
-        let mut state = LiveViewerState::default();
-        state
-            .chunks
-            .set_vec(vec![chunk("one"), chunk("two"), chunk("three")]);
-
-        state.select_all();
-
-        assert_eq!(state.selected_text().as_deref(), Some("one\ntwo\nthree"));
-    }
-
-    #[test]
-    fn a_press_with_no_drag_selects_nothing_to_copy() {
-        let mut state = LiveViewerState::default();
-        state.chunks.set_vec(vec![chunk("one")]);
-
-        state.select_at(0, 2, false);
-
-        assert!(state.selection.expect("a point").is_empty());
-        assert_eq!(state.selected_text(), None);
-    }
-
-    /// A record can be a whole stack trace, and the row arithmetic a drag uses
-    /// is only true if every row is one line.
-    #[test]
-    fn a_multiline_record_becomes_one_row_for_each_of_its_lines() {
-        let mut chunks = Vec::new();
-        push_record_chunks(
-            &mut chunks,
-            "java.lang.Exception: boom\n\tat Foo.bar(Foo.java:1)\n\tat Foo.baz(Foo.java:2)",
-            LogLevel::Error,
-            32 * 1024,
-        );
-
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[1].text, "\tat Foo.bar(Foo.java:1)");
-        assert!(
-            chunks.iter().all(|chunk| !chunk.text.contains('\n')),
-            "a row holding two lines would be two rows tall and break the arithmetic"
-        );
-    }
-
-    /// A log can hold a line with no newline in it at all, which is what the
-    /// byte cap exists for.
-    #[test]
-    fn one_enormous_line_is_still_split_into_bounded_rows() {
-        let mut chunks = Vec::new();
-        push_record_chunks(&mut chunks, &"x".repeat(2_500), LogLevel::Info, 1_000);
-
-        assert_eq!(chunks.len(), 3);
-        assert!(chunks.iter().all(|chunk| chunk.text.len() <= 1_000));
-        assert_eq!(
-            chunks.iter().map(|chunk| chunk.text.len()).sum::<usize>(),
-            2_500,
-            "splitting a line must not lose any of it"
-        );
-    }
-
-    fn chunk(text: &str) -> LogChunk {
-        LogChunk {
-            text: text.into(),
-            level: "info".into(),
-        }
-    }
-
-    /// The thing a log is read for is an id, a version or a file name, and a
-    /// double click has to give one of those whole.
-    #[test]
-    fn a_double_click_takes_the_whole_identifier_under_it() {
-        let line = "instance 6d000c93-8762-4090-89d8-097277cd6237 started";
-        let uuid = line.find("6d00").expect("the id");
-        let (start, end) = word_bounds(line, uuid + 4).expect("a word");
-        assert_eq!(&line[start..end], "6d000c93-8762-4090-89d8-097277cd6237");
-
-        let jar = "mods/ftb-library-neoforge-26.1.2.7.jar";
-        let inside = jar.find("library").expect("inside the name");
-        let (start, end) = word_bounds(jar, inside).expect("a word");
-        assert_eq!(
-            &jar[start..end],
-            "ftb-library-neoforge-26.1.2.7.jar",
-            "a path separator bounds the word, so a click gives one segment"
-        );
-    }
-
-    /// A click on something that is not a word takes exactly that character,
-    /// which is small and predictable rather than nothing at all.
-    #[test]
-    fn a_double_click_off_a_word_takes_one_character() {
-        let line = "LibX 26.1.2 (libx)";
-        let space = line.find(' ').expect("a space");
-        assert_eq!(word_bounds(line, space), Some((space, space + 1)));
-
-        let bracket = line.find('(').expect("a bracket");
-        assert_eq!(word_bounds(line, bracket), Some((bracket, bracket + 1)));
-    }
-
-    #[test]
-    fn a_double_click_past_the_end_of_a_line_still_finds_its_last_word() {
-        let line = "NeoForge 26.1.2.101";
-        let (start, end) = word_bounds(line, line.len() + 40).expect("a word");
-        assert_eq!(&line[start..end], "26.1.2.101");
-
-        assert_eq!(word_bounds("", 0), None, "an empty row has no word");
-    }
-
-    /// Offsets are bytes, and a log is not always ASCII.
-    #[test]
-    fn a_word_containing_multibyte_characters_is_taken_whole() {
-        let line = "mod Ünïcödé-1.0 loaded";
-        let inside = line.find("nïc").expect("inside the word");
-        let (start, end) = word_bounds(line, inside).expect("a word");
-        assert_eq!(&line[start..end], "Ünïcödé-1.0");
-    }
-
-    #[test]
-    fn double_clicking_a_row_selects_that_words_text() {
-        let mut state = LiveViewerState::default();
-        state.chunks.set_vec(vec![chunk("start 26.1.2.101 end")]);
-
-        // The column of the "1" in the version, counted in characters.
-        state.select_word_at(0, 8);
-
-        assert_eq!(state.selected_text().as_deref(), Some("26.1.2.101"));
-    }
-
     /// On X11 the clipboard's owner is the context, and whoever pastes asks it
     /// for the bytes. A context built per copy is gone before anyone can ask,
     /// which does not merely fail to copy -- it empties the clipboard.
@@ -25671,18 +24964,6 @@ mod tests {
         assert!(
             copy.contains("CLIPBOARD.with("),
             "a copy goes through the context the window owns"
-        );
-    }
-
-    /// A tab has no glyph, so a console that passes one through draws the
-    /// missing-character box. FML's mod list is two tabs deep on every line.
-    #[test]
-    fn tabs_become_the_spaces_they_stand_for() {
-        assert_eq!(expand_tabs("\t\tFTB Library"), "        FTB Library");
-        assert_eq!(
-            expand_tabs("no tabs here"),
-            "no tabs here",
-            "text without one is returned untouched"
         );
     }
 
@@ -25728,45 +25009,6 @@ mod tests {
         );
     }
 
-    /// A tab stop is counted from the start of its own line, so how far one
-    /// advances depends on what precedes it, and a record can hold many lines.
-    #[test]
-    fn a_tab_advances_to_the_next_stop_on_its_own_line() {
-        assert_eq!(
-            expand_tabs("ab\tc"),
-            "ab  c",
-            "two columns to the next stop"
-        );
-        assert_eq!(expand_tabs("abc\td"), "abc d", "one column");
-        assert_eq!(expand_tabs("abcd\te"), "abcd    e", "a full stop");
-        assert_eq!(
-            expand_tabs("abcd\ne\tf"),
-            "abcd\ne   f",
-            "the second line counts from its own start, not from the first"
-        );
-    }
-
-    /// The console's selection maps a pointer position to a column by dividing
-    /// by one character's width, which is only true while every character is
-    /// one column wide.
-    #[test]
-    fn an_expanded_row_is_as_wide_as_it_looks() {
-        let mut chunks = Vec::new();
-        push_record_chunks(
-            &mut chunks,
-            &expand_tabs("\t\tLibX"),
-            LogLevel::Info,
-            32 * 1024,
-        );
-
-        assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].text.chars().count(), 12);
-        assert!(
-            !chunks[0].text.contains('\t'),
-            "a tab left in a row would make its columns lie"
-        );
-    }
-
     /// A plain document keeps the native selection; the console cannot.
     ///
     /// A text item's selection is confined to the element it belongs to, so on
@@ -25797,121 +25039,10 @@ mod tests {
         // The selection is applied to every row, including one built later by
         // the virtualized list.
         assert!(source.contains("chunk-input.set-selection-offsets("));
+        assert!(source.contains("changed at => { self.apply-selection(); }"));
         assert!(source.contains("init => { self.apply-selection(); }"));
         // Colors are per level and untouched by any of it.
         assert!(source.contains(r#"chunk.level == "error" || chunk.level == "fatal""#));
-    }
-
-    #[test]
-    fn a_sources_whole_content_is_drawn_even_when_the_view_is_not_following() {
-        let source = LiveLogSource::client(ephervex_model::InstanceId::new());
-        let mut state = LiveViewerState::default();
-        state.activate(source.clone());
-        let line = |text: &str| {
-            LiveLogLine::Client(ephervex_core::live_diagnostics::TailedLine {
-                text: text.to_owned(),
-                truncation: None,
-            })
-        };
-
-        // A saved log is opened with following off, so an arrival that is only
-        // counted rather than drawn leaves the view empty until it is opened a
-        // second time.
-        assert_eq!(
-            state.apply(LiveLogUpdate {
-                source: source.clone(),
-                generation: None,
-                reset: true,
-                missing: false,
-                source_truncated: false,
-                lines: vec![line("[12:00:00] [main/INFO]: opened")],
-            }),
-            LiveLogChange::Reset
-        );
-        // Growth is the case the pending-lines count exists for.
-        assert_eq!(
-            state.apply(LiveLogUpdate {
-                source: source.clone(),
-                generation: None,
-                reset: false,
-                missing: false,
-                source_truncated: false,
-                lines: vec![line("[12:00:01] [main/INFO]: grew")],
-            }),
-            LiveLogChange::Grew
-        );
-        // An update for a source this view is not on changes nothing at all.
-        assert_eq!(
-            state.apply(LiveLogUpdate {
-                source: LiveLogSource::client(ephervex_model::InstanceId::new()),
-                generation: None,
-                reset: true,
-                missing: false,
-                source_truncated: false,
-                lines: vec![line("[12:00:02] [main/INFO]: elsewhere")],
-            }),
-            LiveLogChange::Nothing
-        );
-        assert_eq!(state.history.len(), 2);
-    }
-
-    #[test]
-    fn large_live_history_uses_bounded_production_filter_and_chunk_updates() {
-        let source = LiveLogSource::client(ephervex_model::InstanceId::new());
-        let mut state = LiveViewerState::default();
-        state.activate(source.clone());
-
-        for batch in 0..100 {
-            let lines = (0..100)
-                .map(|line| {
-                    let index = batch * 100 + line;
-                    let level = if index % 25 == 0 { "ERROR" } else { "INFO" };
-                    LiveLogLine::Client(ephervex_core::live_diagnostics::TailedLine {
-                        text: format!(
-                            "[16:{:02}:{:02}] [Server thread/{level}] [large_fixture/]: event {index:05}",
-                            (index / 60) % 60,
-                            index % 60
-                        ),
-                        truncation: None,
-                    })
-                })
-                .collect();
-            assert_ne!(
-                state.apply(LiveLogUpdate {
-                    source: source.clone(),
-                    generation: None,
-                    reset: batch == 0,
-                    missing: false,
-                    source_truncated: false,
-                    lines,
-                }),
-                LiveLogChange::Nothing
-            );
-            let presentation = build_log_presentation(&state);
-            sync_log_chunks(&state.chunks, presentation.chunks);
-        }
-
-        assert_eq!(state.history.len(), 4_000);
-        assert!(state.history.history_truncated());
-        assert_eq!(state.chunks.row_count(), 4_000);
-
-        state.filter.set_all(false);
-        state.filter.set(LogLevel::Error, true);
-        let errors = build_log_presentation(&state);
-        assert_eq!(errors.match_count, 160);
-        assert!(
-            errors
-                .chunks
-                .iter()
-                .all(|chunk| chunk.level == "error" && chunk.text.contains("/ERROR]"))
-        );
-        sync_log_chunks(&state.chunks, errors.chunks);
-        assert_eq!(state.chunks.row_count(), 160);
-
-        state.search_query = "event 09999".to_owned();
-        let search = build_log_presentation(&state);
-        assert_eq!(search.match_count, 1);
-        assert!(search.chunks[0].text.contains("event 09999"));
     }
 
     #[test]

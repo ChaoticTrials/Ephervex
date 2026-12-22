@@ -37,6 +37,26 @@ within a launcher-owned directory**.
    mid-line, and an incomplete character at a window's far edge is dropped
    rather than reported as invalid data.
 
+   A bounded read is not a bounded log. The log viewer shows **every line of the
+   file**, whatever its size, and reads the ones in view from disk when they are
+   needed:
+
+   - A reader goes through the file in steps of at most 4 MiB and keeps an index
+     of positions and counts per level, not text. The index has a fixed largest
+     size: past it, neighboring entries are merged and each covers more of the
+     file.
+   - A viewer keeps at most 256 KiB or 2,000 rows of text, and reads what it
+     scrolls to through the index.
+   - Level counts come from the index and cover the whole file. A search is a
+     reader of its own that goes through the whole file and indexes only the
+     records that match, so neither is limited to what a viewer holds.
+   - Progress is reported while a file is read. Changing the search or closing
+     the viewer stops the reading at the next step.
+   - The index grows with the file. A file that was truncated, replaced, or
+     rewritten in place is read again from its beginning.
+   - A copy names what it takes: the selection, the lines shown, or the whole
+     log. One larger than 32 MiB is refused with that reason, never cut short.
+
 2. **Name-addressed, not path-addressed.** A listing yields entry *names*. Every
    subsequent operation - open, refresh, search, copy path, open containing
    folder - takes a scope (client instance, server, or the launcher) plus a
@@ -49,8 +69,7 @@ within a launcher-owned directory**.
 3. **Nothing is interpreted or rewritten.** Text is returned as text. No line is
    executed, no path found inside a log is opened, and content is never
    normalized - a crash report that has been "cleaned up" has lost the detail
-   somebody needed. Search operates on the text already read and never touches
-   the file.
+   somebody needed. A search reads and never writes.
 
 4. **Summaries are best-effort and never gate access.** A crash report's
    recognized headers are extracted where present, and an excerpt of its first
