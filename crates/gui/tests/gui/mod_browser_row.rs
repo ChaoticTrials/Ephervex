@@ -8,7 +8,7 @@ use crate::support;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use ephervex_gui::ui::{AppWindow, GuiI18n, InstanceRow, ModRow, ModSearchRow, ServerRow};
+use ephervex_gui::ui::{AppWindow, GuiI18n, InstanceRow, ModRow, ModSearchRow, ServerRow, Theme};
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use i_slint_backend_testing::{
     AccessibleRole, ElementHandle, TestingBackend, TestingBackendOptions,
@@ -948,6 +948,171 @@ fn the_missing_key_notice_opens_the_provider_settings() {
             "a {host}'s workspace stays open behind the settings for Back"
         );
     }
+}
+
+/// The rows above the results and the result cards share one left and one
+/// right edge, inset enough that a hard shadow stays inside the panel.
+#[test]
+fn the_browsers_rows_share_their_edges_with_the_result_cards() {
+    let ui = window();
+    for (server, count) in [(false, 1), (false, 12), (true, 1), (true, 12)] {
+        let results = (0..count)
+            .map(|index| result(&format!("mod-{index}"), "UtilitiX"))
+            .collect();
+        if server {
+            server_browser(&ui, modded_server(), results);
+        } else {
+            mod_browser(&ui, results);
+        }
+        for scale in [1.0, 1.25] {
+            ui.global::<Theme>().set_text_scale(scale);
+            settle(&ui);
+            let case = format!("server: {server}, results: {count}, scale: {scale}");
+            assert_browser_edges(&ui, server, &case);
+        }
+    }
+}
+
+fn assert_browser_edges(ui: &AppWindow, server: bool, case: &str) {
+    let edges = |element: &ElementHandle| {
+        let left = element.absolute_position().x;
+        (left, left + element.size().width)
+    };
+    let (content_left, content_right) = edges(&first_shown(
+        ElementHandle::find_by_element_type_name(ui, "ModBrowser"),
+        case,
+    ));
+    let theme = ui.global::<Theme>();
+    let left = content_left + theme.get_lift_room();
+    let right = content_right - theme.get_shadow_room();
+    let close = |a: f32, b: f32| (a - b).abs() < 0.5;
+
+    let cards = ElementHandle::find_by_element_id(ui, "ModBrowser::card").collect::<Vec<_>>();
+    assert!(!cards.is_empty(), "{case}: no result cards");
+    for card in &cards {
+        let (card_left, card_right) = edges(card);
+        assert!(
+            close(card_left, left) && close(card_right, right),
+            "{case}: a card spans {card_left}..{card_right}, not {left}..{right}"
+        );
+    }
+
+    let caption = lookup(if server {
+        "gui-server-catalog-compatibility"
+    } else {
+        "gui-catalog-compatibility"
+    });
+    let caption_left = edges(&first_shown(
+        ElementHandle::find_by_accessible_label(ui, &caption),
+        case,
+    ))
+    .0;
+    assert!(
+        close(caption_left, left),
+        "{case}: the caption starts at {caption_left}, not {left}"
+    );
+
+    let field_left = edges(&first_shown(
+        ElementHandle::find_by_element_id(ui, "ModBrowser::search-field"),
+        case,
+    ))
+    .0;
+    assert!(
+        close(field_left, left),
+        "{case}: the search field starts at {field_left}, not {left}"
+    );
+
+    let search = lookup("gui-search");
+    let button_right = edges(&first_shown(
+        ElementHandle::find_by_accessible_label(ui, &search)
+            .filter(|element| element.accessible_role() == Some(AccessibleRole::Button)),
+        case,
+    ))
+    .1;
+    assert!(
+        close(button_right, right),
+        "{case}: the Search button ends at {button_right}, not {right}"
+    );
+
+    let box_right = edges(&first_shown(
+        ElementHandle::find_by_element_id(ui, "ModBrowser::page-size"),
+        case,
+    ))
+    .1;
+    assert!(
+        close(box_right, right),
+        "{case}: the Results box ends at {box_right}, not {right}"
+    );
+}
+
+/// A failed "Load more" keeps the results, so the notice has to make room for
+/// every line it wraps to.
+#[test]
+fn a_wrapped_notice_ends_above_the_result_cards() {
+    let ui = window();
+    mod_browser(&ui, vec![result("utilitix", "UtilitiX")]);
+    support::update_host(&ui, 0, |view| {
+        view.browser_notice = "The key may be invalid or no longer authorized. "
+            .repeat(12)
+            .into();
+    });
+    for scale in [1.0, 1.25] {
+        ui.global::<Theme>().set_text_scale(scale);
+        settle(&ui);
+
+        let notice = first_shown(
+            ElementHandle::find_by_element_id(&ui, "ModBrowser::notice"),
+            "notice",
+        );
+        let card = first_shown(
+            ElementHandle::find_by_element_id(&ui, "ModBrowser::card"),
+            "card",
+        );
+        let bottom = notice.absolute_position().y + notice.size().height;
+        assert!(
+            bottom <= card.absolute_position().y,
+            "scale {scale}: the notice ends at {bottom}, below the first card's top at {}",
+            card.absolute_position().y
+        );
+    }
+}
+
+#[test]
+fn a_search_with_no_matches_centers_the_empty_state_in_the_free_space() {
+    let ui = window();
+    mod_browser(&ui, Vec::new());
+    support::update_host(&ui, 0, |view| {
+        view.browser_ran = true;
+        view.browser_next_offset = -1;
+    });
+    settle(&ui);
+
+    let search = first_shown(
+        ElementHandle::find_by_element_id(&ui, "ModBrowser::search-field"),
+        "search field",
+    );
+    let browser = first_shown(
+        ElementHandle::find_by_element_type_name(&ui, "ModBrowser"),
+        "browser",
+    );
+    let empty = lookup("gui-no-mod-results");
+    let title = first_shown(
+        ElementHandle::find_by_accessible_label(&ui, &empty),
+        "empty state title",
+    );
+    let top = search.absolute_position().y + search.size().height;
+    let bottom = browser.absolute_position().y + browser.size().height;
+    let middle = title.absolute_position().y + title.size().height / 2.0;
+    assert!(
+        (middle - f32::midpoint(top, bottom)).abs() < (bottom - top) / 6.0,
+        "the title sits at {middle}, not in the middle of {top}..{bottom}"
+    );
+}
+
+fn first_shown(mut elements: impl Iterator<Item = ElementHandle>, case: &str) -> ElementHandle {
+    elements
+        .find(|element| element.size().width > 0.0)
+        .expect(case)
 }
 
 /// The one element showing this text.

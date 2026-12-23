@@ -58,6 +58,9 @@ export component ModBrowser inherits Rectangle {
     callback set-page-size(string);
     callback open-provider-settings();
     VerticalLayout {
+        // Room for the hard shadows, which would otherwise stick out of the panel.
+        padding-left: Theme.lift-room;
+        padding-right: Theme.shadow-room;
         spacing: 10px;
         BodyText {
             text: root.for-server ? GuiI18n.text("gui-server-catalog-compatibility") : GuiI18n.text("gui-catalog-compatibility");
@@ -75,7 +78,7 @@ export component ModBrowser inherits Rectangle {
             }
             Rectangle { horizontal-stretch: 1; }
             Text { text: GuiI18n.text("gui-mod-results-per-page"); color: Theme.text-secondary; font-size: Theme.label-size; vertical-alignment: center; }
-            ValueComboBox { width: 92px; label: GuiI18n.text("gui-mod-results-per-page"); model: root.page-sizes; value: root.page-size-label; selected(value) => { root.set-page-size(value); } }
+            page-size := ValueComboBox { width: 92px; label: GuiI18n.text("gui-mod-results-per-page"); model: root.page-sizes; value: root.page-size-label; selected(value) => { root.set-page-size(value); } }
         }
         if root.for-server : InlineToggle {
             label: GuiI18n.text("gui-show-incompatible-mods");
@@ -102,7 +105,7 @@ export component ModBrowser inherits Rectangle {
                 clicked => { root.search(root.host.browser-provider, search-field.text); }
             }
         }
-        if root.host.browser-notice != "" : Rectangle {
+        if root.host.browser-notice != "" : notice := Rectangle {
             border-radius: Theme.card-radius;
             border-width: Theme.strong-border-width;
             border-color: Theme.danger;
@@ -123,58 +126,65 @@ export component ModBrowser inherits Rectangle {
             title: GuiI18n.text("gui-no-mod-results");
             message: root.for-server ? GuiI18n.text("gui-no-server-mod-results-detail") : GuiI18n.text("gui-no-mod-results-detail");
         }
-        ScrollView {
-            VerticalLayout {
-                padding-left: Theme.lift-room;
-                padding-top: Theme.lift-room;
-                padding-right: Theme.shadow-room;
-                padding-bottom: Theme.shadow-room;
-                spacing: 8px;
-                for mod in root.host.browser-results : Rectangle {
-                    height: 92px;
-                    clip: true;
-                    border-radius: Theme.card-radius;
-                    border-width: Theme.strong-border-width;
-                    border-color: Theme.border-strong;
-                    background: Theme.background;
-                    HorizontalLayout {
-                        padding: 10px;
-                        spacing: 11px;
-                        VerticalLayout { alignment: center; ModArtwork { icon: mod.icon; origin-kind: "user"; } }
-                        VerticalLayout {
-                            horizontal-stretch: 1;
-                            Heading { text: mod.title; font-size: Theme.row-heading-size; overflow: elide; }
-                            BodyText { text: mod.description; wrap: word-wrap; overflow: elide; vertical-alignment: top; height: Theme.body-size * 2.7; }
-                            BodyText { text: GuiI18n.values("gui-mod-result-meta", mod.author, mod.downloads != "" ? mod.note + " | " + mod.downloads : mod.note); color: Theme.text-muted; overflow: elide; }
-                        }
-                        // What the server makes of the mod sits over the action
-                        // it affects, as a managed mod's badges sit over its bin.
-                        VerticalLayout {
-                            alignment: center;
-                            spacing: 6px;
-                            if mod.server-support == "unknown" || mod.server-support == "client-only" : HorizontalLayout {
-                                alignment: end;
-                                if mod.server-support == "unknown" : SupportBadge { glyph: "?"; description: GuiI18n.text("gui-mod-server-support-unstated"); }
-                                if mod.server-support == "client-only" : Pill { text: GuiI18n.text("gui-mod-client-only"); tone-color: Theme.text-muted; content-height: 22px; }
+        // The list reaches back over the inset, so its cards line up with the
+        // rows above while their shadows and its scrollbar stay beside them.
+        Rectangle {
+            vertical-stretch: 1;
+            ScrollView {
+                x: -Theme.lift-room;
+                width: parent.width + Theme.lift-room + Theme.shadow-room;
+                VerticalLayout {
+                    padding-left: Theme.lift-room;
+                    padding-top: Theme.lift-room;
+                    padding-right: Theme.shadow-room;
+                    padding-bottom: Theme.shadow-room;
+                    spacing: 8px;
+                    for mod in root.host.browser-results : card := Rectangle {
+                        height: 92px;
+                        clip: true;
+                        border-radius: Theme.card-radius;
+                        border-width: Theme.strong-border-width;
+                        border-color: Theme.border-strong;
+                        background: Theme.background;
+                        HorizontalLayout {
+                            padding: 10px;
+                            spacing: 11px;
+                            VerticalLayout { alignment: center; ModArtwork { icon: mod.icon; origin-kind: "user"; } }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                Heading { text: mod.title; font-size: Theme.row-heading-size; overflow: elide; }
+                                BodyText { text: mod.description; wrap: word-wrap; overflow: elide; vertical-alignment: top; height: Theme.body-size * 2.7; }
+                                BodyText { text: GuiI18n.values("gui-mod-result-meta", mod.author, mod.downloads != "" ? mod.note + " | " + mod.downloads : mod.note); color: Theme.text-muted; overflow: elide; }
                             }
-                            AppButton {
-                                width: 120px;
-                                text: mod.installed ? GuiI18n.text("gui-mod-result-installed") : mod.queued ? GuiI18n.text("gui-mod-result-queued") : GuiI18n.text("gui-install");
-                                tone: mod.installed || mod.queued ? "secondary" : "primary";
-                                enabled: !mod.installed && !mod.queued && mod.blocked-reason == "";
-                                hint: mod.installed ? GuiI18n.text("gui-hint-mod-already-installed") : mod.queued ? GuiI18n.text("gui-hint-mod-already-queued") : mod.blocked-reason;
-                                clicked => { root.install(mod.project-id); }
+                            // What the server makes of the mod sits over the action
+                            // it affects, as a managed mod's badges sit over its bin.
+                            VerticalLayout {
+                                alignment: center;
+                                spacing: 6px;
+                                if mod.server-support == "unknown" || mod.server-support == "client-only" : HorizontalLayout {
+                                    alignment: end;
+                                    if mod.server-support == "unknown" : SupportBadge { glyph: "?"; description: GuiI18n.text("gui-mod-server-support-unstated"); }
+                                    if mod.server-support == "client-only" : Pill { text: GuiI18n.text("gui-mod-client-only"); tone-color: Theme.text-muted; content-height: 22px; }
+                                }
+                                AppButton {
+                                    width: 120px;
+                                    text: mod.installed ? GuiI18n.text("gui-mod-result-installed") : mod.queued ? GuiI18n.text("gui-mod-result-queued") : GuiI18n.text("gui-install");
+                                    tone: mod.installed || mod.queued ? "secondary" : "primary";
+                                    enabled: !mod.installed && !mod.queued && mod.blocked-reason == "";
+                                    hint: mod.installed ? GuiI18n.text("gui-hint-mod-already-installed") : mod.queued ? GuiI18n.text("gui-hint-mod-already-queued") : mod.blocked-reason;
+                                    clicked => { root.install(mod.project-id); }
+                                }
                             }
                         }
                     }
-                }
-                if root.host.browser-next-offset >= 0 : HorizontalLayout {
-                    alignment: center;
-                    AppButton {
-                        text: GuiI18n.text("gui-load-more");
-                        enabled: !root.host.browser-loading;
-                        hint: GuiI18n.text("gui-hint-results-loading");
-                        clicked => { root.load-more(root.host.browser-search-provider, root.host.browser-submitted, root.host.browser-next-offset); }
+                    if root.host.browser-next-offset >= 0 : HorizontalLayout {
+                        alignment: center;
+                        AppButton {
+                            text: GuiI18n.text("gui-load-more");
+                            enabled: !root.host.browser-loading;
+                            hint: GuiI18n.text("gui-hint-results-loading");
+                            clicked => { root.load-more(root.host.browser-search-provider, root.host.browser-submitted, root.host.browser-next-offset); }
+                        }
                     }
                 }
             }
