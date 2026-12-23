@@ -2810,6 +2810,7 @@ gui-mod-open-project-page-hint = Open project page
 gui-mod-reset-to-pack-version = Reset to Pack's Version
 gui-mod-project-page-opened = Opened the project's page in your browser.
 gui-mod-project-page-open-failed = Could not open a browser.
+gui-mod-project-page-unknown = The catalog did not say where this project's page is.
 gui-mod-version-changed = { $value } now runs the release you selected.
 gui-mod-already-current = { $value } is already the newest release that fits this Minecraft version and loader.
 gui-mod-repaired = { $value } was put back at its recorded release.
@@ -3477,6 +3478,9 @@ gui-mod-relation-required = Required
 gui-mod-relation-optional = Optional
 gui-mod-relation-incompatible = Incompatible
 gui-mod-relation-embedded = Bundled
+# The accessible name of a relation row, which opens that mod's project page.
+gui-mod-relation-open-project = Open the project page of { $value }
+gui-mod-relation-installed = installed
 gui-mod-relation-disabled = turned off
 gui-mod-relation-absent = not installed here
 gui-mod-relation-no-release = no release fits here

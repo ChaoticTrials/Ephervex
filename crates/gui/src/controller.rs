@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use copypasta::{ClipboardContext, ClipboardProvider as _};
 use ephervex_core::{
-    InstalledHost, OptionalSelection, ProviderFileIdentity, ServerArchiveEvidence, StorageCategory,
-    StorageRetention, WindowSize,
+    InstalledHost, ModPresence, OptionalSelection, ProviderFileIdentity, ServerArchiveEvidence,
+    StorageCategory, StorageRetention, WindowSize,
 };
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use ephervex_model::AbsentModPolicy;
@@ -4232,17 +4232,28 @@ fn register_mod_actions(ui: &AppWindow, commands: &Sender<Command>, workspace: &
             return;
         }
         let opened = ephervex_core::open_in_browser(url.as_str());
-        if let Some(ui) = weak.upgrade() {
-            ui.invoke_present_toast(
-                lookup(if opened {
-                    "gui-mod-project-page-opened"
-                } else {
-                    "gui-mod-project-page-open-failed"
-                })
-                .into(),
-                !opened,
-            );
+        let Some(ui) = weak.upgrade() else {
+            return;
+        };
+        if opened {
+            ui.invoke_present_toast(lookup("gui-mod-project-page-opened").into(), false);
+        } else {
+            show_project_page_failure(&ui, lookup("gui-mod-project-page-open-failed"));
         }
+    });
+
+    let sender = commands.clone();
+    ui.on_open_related_project(move |provider, project_id| {
+        let Some(provider) = ModProvider::parse(&provider) else {
+            return;
+        };
+        send(
+            &sender,
+            Command::OpenProjectPage {
+                provider,
+                project_id: project_id.to_string(),
+            },
+        );
     });
 
     let sender = commands.clone();
@@ -9871,6 +9882,7 @@ fn apply_event(
         }
         Event::DisabledModsDeletion(plan) => apply_disabled_mods_deletion(ui, &plan),
         Event::ModalError { scope, message } => apply_modal_error(ui, scope, message),
+        Event::ProjectPageFailed(message) => show_project_page_failure(ui, message),
         Event::HostError {
             host,
             surface,
@@ -12176,6 +12188,16 @@ fn apply_modal_error(ui: &AppWindow, scope: backend::ModalScope, message: String
     }
 }
 
+/// Says why a project page did not open: in Manage Mod while that is open,
+/// because the dialog lies over the toasts, and as a toast otherwise.
+fn show_project_page_failure(ui: &AppWindow, message: String) {
+    if ui.get_modal() == "mod-manage" {
+        ui.set_modal_error(message.into());
+    } else {
+        ui.invoke_present_toast(message.into(), true);
+    }
+}
+
 /// Finishes an operation's dialog: closes the one on screen when the operation
 /// owns it, and leaves any other alone.
 ///
@@ -12231,7 +12253,14 @@ fn relation_rows(rows: &[presentation::RelationRowPresentation]) -> Vec<Relation
     rows.iter()
         .map(|row| RelationRow {
             name: row.name.as_str().into(),
-            detail: row.detail.as_str().into(),
+            provider: row.provider.map_or("", ModProvider::as_str).into(),
+            project_id: row.project_id.as_deref().unwrap_or_default().into(),
+            presence: match row.presence {
+                ModPresence::Installed => "installed",
+                ModPresence::Disabled => "disabled",
+                ModPresence::Missing => "absent",
+            }
+            .into(),
             kind: row.kind.as_str().into(),
             state: row.state.as_str().into(),
             attention: row.attention,
@@ -12522,6 +12551,8 @@ fn apply_mod_removal_plan(
     ));
     apply_linked_section(ui, data.linked);
     ui.set_mod_action_pending(false);
+    // What the mod page said is not about this removal.
+    ui.set_modal_error(SharedString::default());
     ui.set_modal("mod-remove".into());
 }
 
@@ -22645,6 +22676,22 @@ mod tests {
     }
 
     #[test]
+    fn a_removal_confirmation_does_not_repeat_what_the_mod_page_said() {
+        let ui = test_window();
+        let (workspace, commands) = test_workspace_sending(&ui);
+        let host = ephervex_model::InstanceId::new().to_string();
+        let request = ask_from_manager(&ui, &workspace, &commands, &host, PlanKind::Removal);
+
+        show_project_page_failure(&ui, "No page".into());
+        assert_eq!(ui.get_modal_error(), "No page");
+
+        apply_mod_removal_plan(&ui, removal_plan(request, &host), &workspace);
+
+        assert_eq!(ui.get_modal(), "mod-remove");
+        assert!(ui.get_modal_error().is_empty());
+    }
+
+    #[test]
     fn a_removal_plan_is_shown_once_and_a_repeat_does_not_reopen_the_dialog() {
         let ui = test_window();
         let (workspace, commands) = test_workspace_sending(&ui);
@@ -23166,6 +23213,30 @@ mod tests {
 
         assert_eq!(ui.get_modal(), "mod-result");
         assert!(workspace.browser.installs.borrow().active.is_none());
+    }
+
+    #[test]
+    fn a_project_page_that_does_not_open_is_explained_where_the_user_can_read_it() {
+        let ui = test_window();
+        let toasts = toasts(&ui);
+        ui.set_modal("mod-manage".into());
+        ui.set_mod_action_pending(true);
+
+        show_project_page_failure(&ui, "No page".into());
+
+        assert_eq!(ui.get_modal_error(), "No page");
+        assert!(toasts.borrow().is_empty());
+        assert!(
+            ui.get_mod_action_pending(),
+            "a link that fails does not answer a change still under way"
+        );
+
+        ui.set_modal(SharedString::default());
+        ui.set_modal_error(SharedString::default());
+        show_project_page_failure(&ui, "No page".into());
+
+        assert!(ui.get_modal_error().is_empty());
+        assert_eq!(toasts.borrow().len(), 1);
     }
 
     #[test]

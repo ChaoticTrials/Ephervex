@@ -1300,14 +1300,16 @@ pub fn provided_requirements_notice(needs: &RequiredMods) -> Option<String> {
 }
 
 /// One recorded relation, as a mod's own page lists it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelationRowPresentation {
     /// What a reader reads: the catalog's own title where one is known, and
     /// the bare project id only where none is.
     pub name: String,
-    /// The exact provider project id, kept beside a resolved title as the
-    /// technical identity behind it. Empty when the name is already the id.
-    pub detail: String,
+    /// The catalog and the project id in it, which lead to the project's page.
+    pub provider: Option<ModProvider>,
+    pub project_id: Option<String>,
+    /// Whether the mod is here and loading, here and turned off, or not here.
+    pub presence: ModPresence,
     /// What the catalog called the relation.
     pub kind: String,
     /// How that jar stands here, where one is here at all. Empty when it is
@@ -1322,20 +1324,22 @@ impl RelationRowPresentation {
     /// One row, given whatever the catalog has since said about the projects
     /// no jar here matches.
     fn new(related: &RelatedMod, declared: &BTreeMap<String, DeclaredProject>) -> Self {
-        let (state, attention) = match related.presence {
-            Some(ModPresence::Installed) => (String::new(), false),
-            Some(ModPresence::Disabled) => (lookup("gui-mod-relation-disabled"), true),
+        let loading = related.presence == Some(ModPresence::Installed);
+        let state = match related.presence {
+            Some(ModPresence::Installed) => String::new(),
+            Some(ModPresence::Disabled) => lookup("gui-mod-relation-disabled"),
             // A jar this host records and does not currently have. Restoring
             // it is the answer, and the row says so.
-            Some(ModPresence::Missing) => (lookup("gui-mod-relation-absent"), true),
+            Some(ModPresence::Missing) => lookup("gui-mod-relation-absent"),
             // Nothing here matches the declaration at all, so what the row may
             // honestly say depends on what the catalog knows about it.
-            None => (unmatched_state(related, declared), true),
+            None => unmatched_state(related, declared),
         };
-        let (name, detail) = declared_name(related, declared);
         Self {
-            name,
-            detail,
+            name: declared_name(related, declared),
+            provider: related.provider,
+            project_id: related.project_id.clone(),
+            presence: related.presence.unwrap_or(ModPresence::Missing),
             kind: lookup(match related.kind {
                 ModRelationKind::Required => "gui-mod-relation-required",
                 ModRelationKind::Optional => "gui-mod-relation-optional",
@@ -1343,38 +1347,32 @@ impl RelationRowPresentation {
                 ModRelationKind::Embedded => "gui-mod-relation-embedded",
             }),
             state,
-            attention,
+            // Doing without an optional mod is ordinary, and so is doing
+            // without one this mod does not work with.
+            attention: match related.kind {
+                ModRelationKind::Required => !loading,
+                ModRelationKind::Incompatible => loading,
+                ModRelationKind::Optional | ModRelationKind::Embedded => false,
+            },
         }
     }
 }
 
-/// What to call a relation, and what identity to keep beside the name.
+/// What to call a relation.
 ///
 /// A project id is what the catalog stated and what everything resolves
-/// against, but it is not what anybody recognizes a mod by. Where the catalog
-/// has since answered with a title, the title leads and the id stays as the
-/// technical detail under it. Where it has not, the id is all there is and is
-/// shown once rather than twice.
-fn declared_name(
-    related: &RelatedMod,
-    declared: &BTreeMap<String, DeclaredProject>,
-) -> (String, String) {
+/// against, but it is not what anybody recognizes a mod by. The catalog's title
+/// names the row where it has since answered with one, and the id only where it
+/// has not.
+fn declared_name(related: &RelatedMod, declared: &BTreeMap<String, DeclaredProject>) -> String {
     // A jar of this host answers for itself. It is already named by the mod
     // list, and its project id is not the question the reader has here.
-    let Some(project_id) = related
+    related
         .project_id
         .as_deref()
         .filter(|_| related.logical_path.is_none())
-    else {
-        return (related.name.clone(), String::new());
-    };
-    declared
-        .get(project_id)
-        .and_then(|project| project.title.clone())
-        .map_or_else(
-            || (related.name.clone(), String::new()),
-            |title| (title, project_id.to_owned()),
-        )
+        .and_then(|project_id| declared.get(project_id)?.title.clone())
+        .unwrap_or_else(|| related.name.clone())
 }
 
 /// What to say about a declaration no jar of this host matches.
@@ -2224,6 +2222,7 @@ mod tests {
             name: name.to_owned(),
             logical_path: presence.map(|_| std::path::PathBuf::from(format!("mods/{name}"))),
             presence,
+            provider: None,
             project_id: None,
         }
     }
@@ -2235,6 +2234,7 @@ mod tests {
             name: project_id.to_owned(),
             logical_path: None,
             presence: None,
+            provider: Some(ModProvider::Modrinth),
             project_id: Some(project_id.to_owned()),
         }
     }
@@ -2299,6 +2299,45 @@ mod tests {
     }
 
     #[test]
+    fn an_optional_mod_that_is_not_here_is_not_a_warning() {
+        let optional = RelatedMod {
+            kind: ModRelationKind::Optional,
+            ..declares_project("200200")
+        };
+        let view = ModRelationPresentation::new(
+            &relations_requiring(vec![optional, declares_project("200200")]),
+            &answered("200200", ProjectAvailability::NoCompatibleRelease),
+        );
+
+        let state = lookup("gui-mod-relation-no-release");
+        assert!(view.requires.iter().all(|row| row.state == state));
+        assert!(
+            !view.requires[0].attention,
+            "the optional one is only stated"
+        );
+        assert!(view.requires[1].attention, "the required one is a warning");
+    }
+
+    #[test]
+    fn a_mod_declared_incompatible_is_a_warning_only_while_it_loads() {
+        let attention = |presence| {
+            ModRelationPresentation::new(
+                &relations_requiring(vec![related(
+                    "Clashing.jar",
+                    ModRelationKind::Incompatible,
+                    presence,
+                )]),
+                &BTreeMap::new(),
+            )
+            .requires[0]
+                .attention
+        };
+        assert!(attention(Some(ModPresence::Installed)));
+        assert!(!attention(Some(ModPresence::Disabled)));
+        assert!(!attention(None));
+    }
+
+    #[test]
     fn a_declared_project_says_which_kind_of_missing_it_is() {
         let cases = [
             (
@@ -2352,29 +2391,28 @@ mod tests {
     }
 
     #[test]
-    fn a_resolved_declaration_is_named_by_its_title_and_keeps_its_id() {
+    fn a_resolved_declaration_is_named_by_its_title() {
         let view = ModRelationPresentation::new(
             &relations_requiring(vec![declares_project("200200")]),
             &answered("200200", ProjectAvailability::NoCompatibleRelease),
         );
         assert_eq!(view.requires[0].name, "Absent Library");
         assert_eq!(
-            view.requires[0].detail, "200200",
-            "the exact id the catalog stated stays beside the name it resolved to"
+            view.requires[0].project_id.as_deref(),
+            Some("200200"),
+            "the exact id the catalog stated still leads to the project's page"
         );
 
-        // Nothing answered, so the id is the whole of what is known and is
-        // shown once rather than as its own technical detail.
+        // Nothing answered, so the id is the whole of what is known.
         let unresolved = ModRelationPresentation::new(
             &relations_requiring(vec![declares_project("200200")]),
             &BTreeMap::new(),
         );
         assert_eq!(unresolved.requires[0].name, "200200");
-        assert!(unresolved.requires[0].detail.is_empty());
     }
 
     #[test]
-    fn a_jar_this_host_already_has_is_named_by_the_list_and_carries_no_id() {
+    fn a_jar_this_host_already_has_is_named_by_the_list() {
         let view = ModRelationPresentation::new(
             &relations_requiring(vec![related(
                 "LibX.jar",
@@ -2384,10 +2422,7 @@ mod tests {
             &BTreeMap::new(),
         );
         assert_eq!(view.requires[0].name, "LibX.jar");
-        assert!(
-            view.requires[0].detail.is_empty(),
-            "a jar that is here is not a project the reader has to look up"
-        );
+        assert_eq!(view.requires[0].presence, ModPresence::Installed);
     }
 
     #[test]

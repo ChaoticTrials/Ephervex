@@ -232,6 +232,17 @@ export global Theme {
     // reason: a pack's few hundred mods would otherwise all be laid out,
     // drawn and described to assistive technology on every scroll step.
     out property <length> mod-row-height: 62px * text-scale;
+    // One release in Manage Mod, and the height its list asks for and the least
+    // it keeps when the relations under it want the room.
+    out property <length> release-row-height: max(46px, 46px * text-scale);
+    out property <length> release-list-preferred-height: 5.5 * release-row-height;
+    out property <length> release-list-min-height: 1.5 * release-row-height;
+    // One relation in Manage Mod.
+    out property <length> relation-row-height: 28px * text-scale;
+    // The tallest a relation list grows before it scrolls, and the least it is
+    // drawn at when it has more rows than the dialog has room for.
+    out property <length> relation-list-max-height: 300px * text-scale;
+    out property <length> relation-list-min-height: 48px * text-scale;
     // The smallest a pane of a split workspace is drawn. Below it the
     // panes keep this size and are cut off at the window's edge instead of
     // overlapping or squeezing their headers, and the pane geometry

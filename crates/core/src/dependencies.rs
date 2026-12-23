@@ -246,6 +246,8 @@ pub struct RelatedMod {
     pub logical_path: Option<PathBuf>,
     /// How that jar stands, when one is here.
     pub presence: Option<ModPresence>,
+    /// The catalog `project_id` is an id of.
+    pub provider: Option<ModProvider>,
     pub project_id: Option<String>,
 }
 
@@ -1851,6 +1853,7 @@ impl ModGraph {
                         name: relation.target.display_name().to_owned(),
                         logical_path: None,
                         presence: None,
+                        provider: self.entries[index].provider,
                         project_id: relation.target.project_id().map(ToOwned::to_owned),
                     },
                     |found| {
@@ -1860,6 +1863,7 @@ impl ModGraph {
                             name: entry.name.clone(),
                             logical_path: Some(entry.logical_path.clone()),
                             presence: Some(entry.presence),
+                            provider: self.entries[found].provider,
                             project_id: entry.project_id.clone(),
                         }
                     },
@@ -1884,6 +1888,7 @@ impl ModGraph {
                         name: entry.mod_entry.name.clone(),
                         logical_path: Some(entry.mod_entry.logical_path.clone()),
                         presence: Some(entry.mod_entry.presence),
+                        provider: entry.provider,
                         project_id: entry.mod_entry.project_id.clone(),
                     });
                 }

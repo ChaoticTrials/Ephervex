@@ -345,20 +345,51 @@ impl ModVersionChoices {
     /// the wrong project.
     #[must_use]
     pub fn project_url(&self) -> Option<String> {
-        match self.provider {
-            ModProvider::Modrinth => {
-                let handle = self.project.slug.as_deref().unwrap_or(&self.project.id);
-                Some(format!("https://modrinth.com/mod/{handle}"))
-            }
-            ModProvider::CurseForge => self
-                .project
-                .slug
-                .as_deref()
-                .map(|slug| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}")),
-            // Non-exhaustive so a future provider can be added without a
-            // breaking change here; nothing today can build its URL.
-            _ => None,
+        project_page_url(
+            self.provider,
+            &self.project.id,
+            self.project.slug.as_deref(),
+        )
+    }
+}
+
+/// The address of a project's page, from what is known of its identity.
+fn project_page_url(provider: ModProvider, id: &str, slug: Option<&str>) -> Option<String> {
+    match provider {
+        ModProvider::Modrinth => Some(format!("https://modrinth.com/mod/{}", slug.unwrap_or(id))),
+        ModProvider::CurseForge => {
+            slug.map(|slug| format!("https://www.curseforge.com/minecraft/mc-mods/{slug}"))
         }
+        // Non-exhaustive so a future provider can be added without a
+        // breaking change here; nothing today can build its URL.
+        _ => None,
+    }
+}
+
+impl App {
+    /// The page of a project known only by its id.
+    ///
+    /// Asks the catalog only where the id alone does not give the address,
+    /// which is CurseForge. `None` when the catalog's answer does not either.
+    pub async fn project_page_of(
+        &self,
+        provider: ModProvider,
+        project_id: &str,
+        reporter: &OperationReporter,
+        cancel: &CancellationToken,
+    ) -> CoreResult<Option<String>> {
+        if let Some(url) = project_page_url(provider, project_id, None) {
+            return Ok(Some(url));
+        }
+        let project = self
+            .mod_provider(provider)?
+            .project(project_id, reporter, cancel)
+            .await?;
+        Ok(project_page_url(
+            provider,
+            &project.id,
+            project.slug.as_deref(),
+        ))
     }
 }
 

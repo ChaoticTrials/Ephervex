@@ -106,7 +106,14 @@ fn relation_rows(relations: &[recorded::Relation]) -> Vec<RelationRow> {
         .iter()
         .map(|relation| RelationRow {
             name: relation.name.clone().into(),
-            detail: SharedString::default(),
+            provider: "modrinth".into(),
+            project_id: relation.project.clone().into(),
+            presence: if relation.present {
+                "installed"
+            } else {
+                "absent"
+            }
+            .into(),
             kind: lookup(if relation.kind == "required" {
                 "gui-mod-relation-required"
             } else {

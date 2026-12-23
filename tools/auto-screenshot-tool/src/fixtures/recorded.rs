@@ -111,6 +111,7 @@ pub(crate) struct Release {
 #[derive(Deserialize)]
 pub(crate) struct Relation {
     pub(crate) name: String,
+    pub(crate) project: String,
     pub(crate) kind: String,
     pub(crate) present: bool,
 }

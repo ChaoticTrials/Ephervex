@@ -531,6 +531,51 @@ mod tests {
         .expect("the host's own state is readable")
     }
 
+    #[tokio::test]
+    async fn a_project_page_is_looked_up_only_where_the_id_does_not_give_the_address() {
+        let base = tempfile::tempdir().expect("temp dir");
+        let server = MockServer::start().await;
+        let (app, ..) = instance_declaring_two_absent_projects(base.path(), &server);
+        serve_project_classes(&server).await;
+        Mock::given(method("GET"))
+            .and(route(format!("/v1/mods/{FIRST_DECLARED}")))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                format!(
+                    r#"{{"data":{{"id":{FIRST_DECLARED},"gameId":432,"name":"Absent Library","slug":"absent-library","classId":{MODS_CLASS_ID}}}}}"#
+                ),
+                "application/json",
+            ))
+            .mount(&server)
+            .await;
+        let reporter = OperationReporter::silent("test");
+        let cancel = CancellationToken::new();
+
+        let modrinth = app
+            .project_page_of(ModProvider::Modrinth, "AABBCCDD", &reporter, &cancel)
+            .await
+            .expect("nothing has to be asked");
+        assert_eq!(
+            modrinth.as_deref(),
+            Some("https://modrinth.com/mod/AABBCCDD")
+        );
+        assert!(
+            server
+                .received_requests()
+                .await
+                .is_some_and(|requests| requests.is_empty()),
+            "an address the id gives needs no request"
+        );
+
+        let curseforge = app
+            .project_page_of(ModProvider::CurseForge, FIRST_DECLARED, &reporter, &cancel)
+            .await
+            .expect("the catalog answers");
+        assert_eq!(
+            curseforge.as_deref(),
+            Some("https://www.curseforge.com/minecraft/mc-mods/absent-library")
+        );
+    }
+
     #[test]
     fn availability_is_judged_against_the_committed_target_while_the_index_row_lags() {
         let base = tempfile::tempdir().expect("temp dir");

@@ -762,6 +762,11 @@ pub enum Command {
         host: InstalledHost,
         path: PathBuf,
     },
+    /// Open the page of a project known only by its id in the browser.
+    OpenProjectPage {
+        provider: ModProvider,
+        project_id: String,
+    },
     /// Delete several mods' jars in one call, in dependency order.
     ///
     /// What the dialog sends once the user has agreed that taking one jar off
@@ -2491,6 +2496,9 @@ pub enum Event {
         scope: ModalScope,
         message: String,
     },
+    /// Why a mod's project page did not open. Not a [`Self::ModalError`],
+    /// because it says nothing about a change the dialog is waiting for.
+    ProjectPageFailed(String),
     /// A failure on one host's surface, shown wherever a pane shows that
     /// surface of that host and nowhere else.
     HostError {
@@ -6470,6 +6478,18 @@ fn run_worker(
                     events.clone(),
                     move |app, events, runtime| {
                         resolve_declared_relations(&app, &runtime, host, &path, &events);
+                    },
+                );
+            }
+            Command::OpenProjectPage {
+                provider,
+                project_id,
+            } => {
+                spawn_detached(
+                    app.paths().clone(),
+                    events.clone(),
+                    move |app, events, runtime| {
+                        open_project_page(&app, &runtime, provider, &project_id, &events);
                     },
                 );
             }
@@ -14258,6 +14278,33 @@ fn resolve_declared_relations(
         Ok(_) => {}
         Err(error) => tracing::warn!(%error, "declared projects could not be resolved"),
     }
+}
+
+/// Opens a project's page, asking its catalog for the address where the id
+/// alone does not give it.
+fn open_project_page(
+    app: &App,
+    runtime: &tokio::runtime::Runtime,
+    provider: ModProvider,
+    project_id: &str,
+    events: &Sender<Event>,
+) {
+    let reporter = OperationReporter::silent("opening-project-page");
+    let page = runtime.block_on(app.project_page_of(
+        provider,
+        project_id,
+        &reporter,
+        &CancellationToken::new(),
+    ));
+    let _ = events.send(match page {
+        Ok(Some(url)) if ephervex_core::open_in_browser(&url) => Event::Toast {
+            message: lookup("gui-mod-project-page-opened"),
+            error: false,
+        },
+        Ok(Some(_)) => Event::ProjectPageFailed(lookup("gui-mod-project-page-open-failed")),
+        Ok(None) => Event::ProjectPageFailed(lookup("gui-mod-project-page-unknown")),
+        Err(error) => Event::ProjectPageFailed(localized_error(&error)),
+    });
 }
 
 fn send_mod_relations(

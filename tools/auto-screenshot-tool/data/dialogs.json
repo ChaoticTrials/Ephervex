@@ -45,6 +45,7 @@
   "requires": [
    {
     "name": "Balm",
+    "project": "balm",
     "kind": "required",
     "present": true
    }
@@ -97,6 +98,7 @@
   "requires": [
    {
     "name": "Refined Storage",
+    "project": "refined-storage",
     "kind": "required",
     "present": true
    }

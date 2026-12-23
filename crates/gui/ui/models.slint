@@ -254,12 +254,15 @@ export struct ImpactRow {
 // arrives localized: the markup places these, it does not word them.
 export struct RelationRow {
     name: string,
-    // The exact provider project id, when the name above is the catalog's
-    // own title. Empty when the name is already the id, so nothing is
-    // printed twice.
-    detail: string,
+    // The catalog and the project's id in it, which lead to its page. Empty
+    // when the relation named no project.
+    provider: string,
+    project-id: string,
+    // "installed", "disabled", or "absent".
+    presence: string,
     kind: string,
-    // How the jar stands here, empty when it is simply loading.
+    // How the jar stands here, or why it is not here, shown on hover. Empty
+    // when it is simply loading.
     state: string,
     attention: bool,
 }

@@ -5,7 +5,7 @@ import { ModArtwork } from "../components/artwork.slint";
 import { ContextTouchArea, PopupMenu } from "../components/menus.slint";
 import { AppButton, BusySpinner, EmptyState, IconButton, Pill, TextField, Toggle } from "../components/controls.slint";
 import { CardRowFill, CardScroll } from "../components/surface.slint";
-import { BodyText, Heading } from "../components/text.slint";
+import { BodyText, FieldLabel, Heading, HoverNote } from "../components/text.slint";
 import { GuiI18n, ModRows } from "../globals.slint";
 import { HostView, ImpactRow, LinkedTargetRow, ModRow, RelationRow } from "../models.slint";
 import { Theme } from "../theme.slint";
@@ -39,70 +39,135 @@ export component ImpactList inherits Rectangle {
     }
 }
 
-// The recorded relations of one mod, in one direction.
+// One recorded relation: whether the mod is here, its name, and what the
+// relation said. A press opens the project's page where one is known.
+component RelationEntry inherits Rectangle {
+    in property <RelationRow> entry;
+    callback open-project();
+    private property <bool> linked: root.entry.project-id != "" && root.entry.provider != "";
+    private property <string> presence-text: root.entry.presence == "installed" ? GuiI18n.text("gui-mod-relation-installed") : root.entry.state;
+    height: Theme.relation-row-height;
+    border-radius: Theme.chip-radius;
+    background: root.linked && area.has-hover ? Theme.surface : transparent;
+    // A role is fixed for an element, so a row that leads somewhere carries one
+    // of its own.
+    if root.linked : Rectangle {
+        accessible-role: button;
+        accessible-label: GuiI18n.value("gui-mod-relation-open-project", root.entry.name);
+        accessible-action-default => { root.open-project(); }
+    }
+    HorizontalLayout {
+        padding-left: 6px;
+        padding-right: 6px;
+        spacing: 8px;
+        cross-axis-alignment: center;
+        Image {
+            width: Theme.button-icon-size;
+            height: Theme.button-icon-size;
+            source: root.entry.presence == "installed" ? @image-url("../../../../assets/icons/check.svg") : root.entry.presence == "disabled" ? @image-url("../../../../assets/icons/power.svg") : @image-url("../../../../assets/icons/close.svg");
+            image-fit: contain;
+            colorize: root.entry.attention ? Theme.warning : root.entry.presence == "installed" ? Theme.success : Theme.text-muted;
+            accessible-role: image;
+            accessible-label: root.presence-text;
+        }
+        name := Text {
+            text: root.entry.name;
+            color: root.linked && area.has-hover ? Theme.accent : Theme.text;
+            font-size: Theme.row-heading-size;
+            overflow: elide;
+        }
+        if root.linked : Image {
+            width: 13px;
+            height: 13px;
+            source: @image-url("../../../../assets/icons/external-link.svg");
+            image-fit: contain;
+            colorize: area.has-hover ? Theme.accent : Theme.text-muted;
+        }
+        Rectangle { horizontal-stretch: 1; }
+        Text {
+            text: root.entry.kind;
+            color: Theme.text-secondary;
+            font-size: Theme.label-size;
+        }
+    }
+    area := TouchArea {
+        mouse-cursor: root.linked ? pointer : default;
+        clicked => { if root.linked { root.open-project(); } }
+    }
+    HoverNote {
+        // The symbol says what it stands for, and why the mod is not here.
+        text: area.mouse-x < name.x ? root.presence-text : name.preferred-width > name.width ? root.entry.name : root.linked ? GuiI18n.text("gui-mod-open-project-page-hint") : "";
+        hovered: area.has-hover;
+        pointer-x: area.mouse-x;
+        pointer-y: area.mouse-y;
+    }
+}
+
+// The recorded relations of one mod, in one direction, under their heading.
 //
-// Fixed height rather than sized to its contents: the two sit side by side
-// on a mod's page, and a box that grew with its list would leave the pair
-// uneven and push the version list around as different mods are opened.
-export component RelationList inherits Rectangle {
+// The box asks for the height of its rows up to a limit and scrolls past it.
+// In a dialog short of room it gives way down to its least height.
+component RelationList inherits VerticalLayout {
+    in property <string> title;
     in property <[RelationRow]> rows;
-    // What to show in place of an empty list.
-    in property <string> note;
-    // Tall enough for two rows carrying a project id under the name, which
-    // is the taller of the two shapes a row takes.
-    height: 96px * Theme.text-scale;
-    border-radius: Theme.card-radius;
-    border-width: Theme.strong-border-width;
-    border-color: Theme.border-strong;
-    background: Theme.background;
-    CardScroll {
-        inset: 9px;
-        VerticalLayout { alignment: start; padding-left: 9px; padding-right: 9px; spacing: 3px;
-            if root.rows.length == 0 : BodyText {
-                text: root.note;
-                color: Theme.text-muted;
-                wrap: word-wrap;
-            }
-            for entry in root.rows : HorizontalLayout {
-                spacing: 6px;
-                height: entry.detail == "" ? 19px : 32px;
-                // The name a reader reads, with the id it resolves against
-                // under it rather than beside it: the id is what to quote
-                // in a bug report and never what to scan the list by.
-                VerticalLayout {
-                    alignment: center;
-                    horizontal-stretch: 1;
-                    Text {
-                        text: entry.name;
-                        color: Theme.text-secondary;
-                        font-size: Theme.label-size;
-                        overflow: elide;
-                    }
-                    if entry.detail != "" : Text {
-                        text: entry.detail;
-                        color: Theme.text-muted;
-                        font-size: Theme.caption-size;
-                        overflow: elide;
-                    }
-                }
-                // What the relation said, and how the jar stands, in that
-                // order: the kind is the durable fact, the state changes
-                // with every toggle.
-                Text {
-                    text: entry.kind;
-                    color: Theme.text-muted;
-                    font-size: Theme.caption-size;
-                    vertical-alignment: center;
-                }
-                if entry.state != "" : Text {
-                    text: entry.state;
-                    color: entry.attention ? Theme.warning : Theme.text-muted;
-                    font-size: Theme.caption-size;
-                    vertical-alignment: center;
-                }
+    callback open-project(string, string);
+    private property <length> inset: 9px;
+    private property <length> wanted-height: min(entries.preferred-height + 2 * root.inset, Theme.relation-list-max-height);
+    spacing: 5px;
+    // Two lists side by side are equally wide whatever their rows say.
+    horizontal-stretch: 1;
+    preferred-width: 0px;
+    min-width: 0px;
+    FieldLabel { text: root.title; }
+    Rectangle {
+        vertical-stretch: 1;
+        preferred-height: root.wanted-height;
+        min-height: min(root.wanted-height, Theme.relation-list-min-height);
+        border-radius: Theme.card-radius;
+        border-width: Theme.strong-border-width;
+        border-color: Theme.border-strong;
+        background: Theme.background;
+        CardScroll {
+            inset: root.inset;
+            entries := VerticalLayout { alignment: start; padding-left: root.inset; padding-right: root.inset; spacing: 2px;
+                for row in root.rows : RelationEntry { entry: row; open-project => { root.open-project(row.provider, row.project-id); } }
             }
         }
     }
+}
+
+// A direction with no relations: its heading and why there is nothing under it.
+component RelationNote inherits VerticalLayout {
+    in property <string> title;
+    in property <string> note;
+    spacing: 5px;
+    vertical-stretch: 0;
+    FieldLabel { text: root.title; }
+    BodyText { text: root.note; color: Theme.text-muted; wrap: word-wrap; }
+}
+
+// Both directions of one mod's relations, because the question a reader has is
+// symmetric: what this needs, and what would stop working without it. The
+// warning the toggle raises is the same data, one closure further.
+//
+// A direction with nothing to list is a line of text above or below, so the
+// other one has the whole width.
+export component RelationsPanel inherits VerticalLayout {
+    in property <[RelationRow]> requires;
+    in property <string> requires-note;
+    in property <[RelationRow]> required-by;
+    in property <string> required-by-note;
+    // The catalog and the id of the project whose page to open.
+    callback open-project(string, string);
+    spacing: 11px;
+    vertical-stretch: 0;
+    if root.requires.length == 0 : RelationNote { title: GuiI18n.text("gui-mod-requires"); note: root.requires-note; }
+    if root.requires.length > 0 || root.required-by.length > 0 : HorizontalLayout {
+        spacing: 10px;
+        if root.requires.length > 0 : RelationList { title: GuiI18n.text("gui-mod-requires"); rows: root.requires; open-project(provider, id) => { root.open-project(provider, id); } }
+        if root.required-by.length > 0 : RelationList { title: GuiI18n.text("gui-mod-required-by"); rows: root.required-by; open-project(provider, id) => { root.open-project(provider, id); } }
+    }
+    if root.required-by.length == 0 : RelationNote { title: GuiI18n.text("gui-mod-required-by"); note: root.required-by-note; }
 }
 
 export component LinkedTargetsPanel inherits Rectangle {
