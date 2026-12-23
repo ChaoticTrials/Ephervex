@@ -770,6 +770,7 @@ enum IsolateCommand {
     Answer {
         #[command(flatten)]
         host: HostArgs,
+        /// What testing the current configuration showed.
         #[arg(value_enum)]
         answer: IsolationAnswerArg,
     },
@@ -1033,7 +1034,10 @@ enum ApiCommand {
         client_id: Option<String>,
     },
     /// Set the advanced custom User-Agent, or clear it.
-    SetUserAgent { user_agent: Option<String> },
+    SetUserAgent {
+        /// The User-Agent to send. Omit to clear.
+        user_agent: Option<String>,
+    },
     /// Read a CurseForge API key from standard input and store it in the
     /// system keyring.
     ///
@@ -1095,6 +1099,7 @@ enum PreferencesCommand {
     },
     /// Stop applying a preference, keeping its value for later.
     Unmanage {
+        /// Preference name, e.g. `gui_scale`.
         #[arg(value_parser = parse_preference_key)]
         preference: PreferenceKey,
     },
@@ -1109,7 +1114,10 @@ enum MinecraftCommand {
         limit: Option<usize>,
     },
     /// Resolve one release's complete metadata.
-    Version { id: String },
+    Version {
+        /// The release's version ID, as shown by `ephervex minecraft versions`.
+        id: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1120,7 +1128,10 @@ enum JavaCommand {
     /// Rescan for Java runtimes, ignoring the cached result.
     Refresh,
     /// Probe one Java executable and report what it is.
-    Test { path: PathBuf },
+    Test {
+        /// The Java executable to probe.
+        path: PathBuf,
+    },
     /// Show which runtime would run a Minecraft version, and why.
     ///
     /// With `--instance` or `--server`, shows the runtime that host would
@@ -1302,7 +1313,10 @@ enum InstanceCommand {
     /// Create a client instance.
     Create(CreateInstanceArgs),
     /// Show one client instance in full.
-    Show { id: InstanceId },
+    Show {
+        /// The instance's ID, as shown by `ephervex instances list`.
+        id: InstanceId,
+    },
     /// Stop a running launch of this instance that a background process owns.
     ///
     /// Works from any command after the launch started, including one started
@@ -1312,6 +1326,7 @@ enum InstanceCommand {
     /// background process is gone cannot be reached this way; the desktop
     /// application's force stop handles it.
     Stop {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// Which launch to stop, for an instance running more than one.
         ///
@@ -1328,6 +1343,7 @@ enum InstanceCommand {
     },
     /// Copy an instance, files and all, into a new one.
     Duplicate {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// The copy's name. Defaults to the original's plus " (copy)".
         #[arg(long)]
@@ -1348,6 +1364,7 @@ enum InstanceCommand {
     /// Read from the instance's own `.launcher/source/`, never from the
     /// original archive. Server creation uses this retained recipe.
     Recipe {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// Which side to plan for. The server plan lists what "Create Server"
         /// installs by default, including mods the pack does not say belong on
@@ -1360,6 +1377,7 @@ enum InstanceCommand {
     },
     /// Open one of an instance's folders in the desktop's file manager.
     Open {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// Which folder: root, minecraft, mods, config, logs, crash-reports,
         /// resourcepacks, shaderpacks, or saves.
@@ -1377,6 +1395,7 @@ enum InstanceCommand {
     /// would run with, the Java its Minecraft and loader expect, and whether
     /// the two fit.
     Runtime {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// Use this Java executable instead of the selected one.
         #[arg(long, value_name = "PATH")]
@@ -1409,6 +1428,7 @@ enum InstanceCommand {
     /// a terminal to ask on, pass `--yes`. The servers that were deleted are
     /// listed afterwards.
     Delete {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// Leave the instance directory on disk.
         #[arg(long)]
@@ -1439,6 +1459,7 @@ enum InstanceCommand {
     /// asked to keep could not be moved. It is still temporary then, and the
     /// output says why.
     Persist {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// Move only this linked server. Repeatable, and naming any server at
         /// all leaves every server you did not name where it is.
@@ -1449,14 +1470,21 @@ enum InstanceCommand {
         no_servers: bool,
     },
     /// Mark an instance as a favorite so it lists first.
-    Favorite { id: InstanceId },
+    Favorite {
+        /// The instance's ID, as shown by `ephervex instances list`.
+        id: InstanceId,
+    },
     /// Remove an instance's favorite mark.
-    Unfavorite { id: InstanceId },
+    Unfavorite {
+        /// The instance's ID, as shown by `ephervex instances list`.
+        id: InstanceId,
+    },
     /// Put an instance in a group, or take it out of its group with `--none`.
     ///
     /// The group must already exist; see `ephervex groups create`. Grouping
     /// never moves the instance or changes its id.
     Group {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// The group's name, without regard to case.
         #[arg(required_unless_present = "none")]
@@ -1473,6 +1501,7 @@ enum InstanceCommand {
     /// the instance shows its loader's symbol. `--json` reports the stored
     /// file as `icon`.
     Icon {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// The image file to use.
         #[arg(required_unless_present = "clear")]
@@ -1489,6 +1518,7 @@ enum InstanceCommand {
     /// without a user name or password, at most 2048 bytes long. It is stored
     /// exactly as given. `--json` reports it as `issue_link`.
     Issue {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         /// The issue address, such as https://github.com/owner/repo/issues/42.
         #[arg(conflicts_with = "clear")]
@@ -1504,6 +1534,7 @@ enum InstanceCommand {
     /// them. Steps are named by the number shown beside them. `--json` reports
     /// `steps` (each with `id`, `text` and `done`), `note` and `reproduced`.
     Case {
+        /// The instance's ID, as shown by `ephervex instances list`.
         id: InstanceId,
         #[command(subcommand)]
         action: Option<CaseAction>,
@@ -1513,7 +1544,10 @@ enum InstanceCommand {
     /// The summary is Markdown with the Minecraft version, the loader, and
     /// every enabled mod. When the case has steps, it also lists how to
     /// reproduce the bug and the issue link. `--json` reports it as `summary`.
-    Summary { id: InstanceId },
+    Summary {
+        /// The instance's ID, as shown by `ephervex instances list`.
+        id: InstanceId,
+    },
 }
 
 /// What a case command changes.
@@ -1733,6 +1767,7 @@ enum ServerCommand {
     Install {
         /// The server to install.
         id: ServerId,
+        /// Use this Java executable for installation.
         #[arg(long)]
         java: Option<PathBuf>,
         /// Install this published server archive as the server's content.
@@ -1852,6 +1887,7 @@ enum ServerCommand {
     Start {
         /// The server to start.
         id: ServerId,
+        /// Use this Java executable instead of the selected one.
         #[arg(long)]
         java: Option<PathBuf>,
         /// Run the server in the background and return once it is running.
@@ -1893,6 +1929,7 @@ enum ServerCommand {
     Output {
         /// The server whose output to show.
         id: ServerId,
+        /// Show at most this many lines.
         #[arg(long, default_value_t = 200)]
         lines: usize,
     },
@@ -1930,6 +1967,7 @@ struct CreateInstanceArgs {
     /// Minecraft version id, e.g. `1.20.1`.
     #[arg(long)]
     minecraft: String,
+    /// Loader for the instance.
     #[arg(long, value_enum, default_value_t = LoaderArg::Vanilla)]
     loader: LoaderArg,
     /// Exact loader build. Required for Forge and NeoForge.
@@ -13462,6 +13500,25 @@ mod tests {
 
         assert_eq!(json["signed_in"], false);
         assert!(json["default"].is_null(), "{json}");
+    }
+
+    #[test]
+    fn every_argument_has_a_help_description() {
+        fn undescribed(command: &clap::Command, path: &str, missing: &mut Vec<String>) {
+            for argument in command.get_arguments() {
+                if argument.get_help().is_none() {
+                    missing.push(format!("{path} {}", argument.get_id()));
+                }
+            }
+            for subcommand in command.get_subcommands() {
+                let path = format!("{path} {}", subcommand.get_name());
+                undescribed(subcommand, &path, missing);
+            }
+        }
+
+        let mut missing = Vec::new();
+        undescribed(&Cli::command(), "ephervex", &mut missing);
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 
     #[test]
