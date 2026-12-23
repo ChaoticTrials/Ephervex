@@ -1769,7 +1769,6 @@ dependencies = [
 name = "ephervex-model"
 version = "1.2.0"
 dependencies = [
- "chrono",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1847,9 +1846,6 @@ name = "ephervex-server"
 version = "1.2.0"
 dependencies = [
  "chrono",
- "ephervex-download",
- "ephervex-loaders",
- "ephervex-minecraft",
  "ephervex-model",
  "rustix 1.1.6",
  "serde",

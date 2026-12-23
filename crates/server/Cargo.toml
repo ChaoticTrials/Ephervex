@@ -13,10 +13,8 @@ workspace = true
 
 [dependencies]
 ephervex-model.workspace = true
-ephervex-download.workspace = true
-ephervex-loaders.workspace = true
-ephervex-minecraft.workspace = true
-tokio.workspace = true
+# `net` is for the control socket and the TCP connection checks.
+tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
