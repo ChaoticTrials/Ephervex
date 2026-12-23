@@ -186,7 +186,7 @@ fn a_server_that_cannot_be_joined_says_why_on_its_connect_button() {
 #[test]
 fn the_report_card_copies_exactly_the_summary_it_shows() {
     let mut view = client_with_server();
-    view.client.summary = "Conveyor dupe\n\nMinecraft: 1.20.1".into();
+    view.report_summary = "## Versions\n\n- Minecraft: 1.20.1".into();
     let ui = window(1600, view);
     assert!(drawn(&ui, "ReportCard"));
     let copied = Rc::new(RefCell::new(Vec::new()));
@@ -195,8 +195,28 @@ fn the_report_card_copies_exactly_the_summary_it_shows() {
     press(&ui, &lookup("gui-report-copy"));
     assert_eq!(
         copied.borrow().as_slice(),
-        ["Conveyor dupe\n\nMinecraft: 1.20.1"]
+        ["## Versions\n\n- Minecraft: 1.20.1"]
     );
+}
+
+#[test]
+fn the_report_card_cannot_copy_before_the_summary_is_read_and_says_why_it_failed() {
+    let mut view = client_with_server();
+    view.report_error = "The instance could not be read.".into();
+    for (view, reason) in [
+        (client_with_server(), lookup("gui-report-loading")),
+        (view, "The instance could not be read.".into()),
+    ] {
+        let ui = window(1600, view);
+        let button = ElementHandle::find_by_accessible_label(&ui, &lookup("gui-report-copy"))
+            .find(|element| element.size().width > 0.0)
+            .expect("the copy button");
+        assert_eq!(button.accessible_enabled(), Some(false));
+        assert_eq!(
+            button.accessible_description().as_deref(),
+            Some(reason.as_str())
+        );
+    }
 }
 
 #[test]

@@ -4316,6 +4316,7 @@ gui-issue-link-open-failed = The issue link could not be opened in the browser.
 gui-report-title = Copy summary for the issue
 gui-report-detail = Exactly this text is copied. Paste it into the bug report.
 gui-report-copy = Copy summary
+gui-report-loading = Reading the instance...
 
 gui-issue-link-optional = Issue link (optional)
 gui-create-with-server = Also create a linked server

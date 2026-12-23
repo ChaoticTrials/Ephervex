@@ -346,6 +346,9 @@ export component HostStorageCard inherits SideCard {
 // The text an instance adds to a bug report, shown as it will be copied.
 export component ReportCard inherits SideCard {
     in property <string> summary;
+    // Why the summary could not be written, empty when it could.
+    in property <string> error;
+    property <string> shown: root.error != "" ? root.error : root.summary != "" ? root.summary : GuiI18n.text("gui-report-loading");
     callback copy(string);
     DisplayHeading { text: GuiI18n.text("gui-report-title"); font-size: Theme.item-title-size; }
     BodyText { text: GuiI18n.text("gui-report-detail"); font-size: Theme.label-size; color: Theme.text-secondary; wrap: word-wrap; }
@@ -370,13 +373,13 @@ export component ReportCard inherits SideCard {
                     y: 0px;
                     width: parent.visible-width;
                     vertical-alignment: top;
-                    text: root.summary;
-                    color: Theme.text;
+                    text: root.shown;
+                    color: root.error != "" ? Theme.danger : Theme.text;
                     font-family: Theme.mono-family;
                     font-size: Theme.caption-size;
                     wrap: word-wrap;
                     accessible-role: AccessibleRole.text;
-                    accessible-label: root.summary;
+                    accessible-label: root.shown;
                 }
             }
         }
@@ -389,6 +392,8 @@ export component ReportCard inherits SideCard {
             text: GuiI18n.text("gui-report-copy");
             tone: "primary";
             icon: @image-url("../../../../assets/icons/copy.svg");
+            enabled: root.summary != "";
+            hint: root.shown;
             clicked => { root.copy(root.summary); }
         }
     }

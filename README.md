@@ -75,8 +75,8 @@ interface backed by the same GUI-independent application core.
   desktop interface and on the command line;
 * a Case record for each instance (issue link, reproduction steps, a note, a
   reproduced counter, and a history), kept apart from the instance files, with
-  a copyable plain-text issue summary and the matching `instance issue` and
-  `instance case` commands;
+  a copyable Markdown issue summary listing the mods and the steps, and the
+  matching `instance issue` and `instance case` commands;
 * local snapshots of a client instance or server with capture, restore, rename,
   and delete in the desktop interface and with `ephervex snapshot`.
 

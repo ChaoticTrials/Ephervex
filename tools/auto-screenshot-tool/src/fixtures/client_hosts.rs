@@ -32,6 +32,15 @@ const STATE_NAMES: [&str; 13] = [
     "client-crash-reports",
 ];
 
+/// The versions part of the text the report card copies, in the layout the
+/// summary uses.
+fn report_versions(client: &InstanceRow) -> String {
+    format!(
+        "## Versions\n\n- Minecraft: {}\n- Loader: {}\n\n<details>\n<summary>Mods ({})</summary>\n\n- Cloth Config API 11.1.118\n- JourneyMap 5.9.18\n- chest-tweaks.jar (version unknown)\n\n</details>",
+        client.minecraft, client.loader, client.mods
+    )
+}
+
 /// Opens the first client's workspace on one surface of its single pane.
 fn open_surface(
     ui: &AppWindow,
@@ -90,6 +99,7 @@ fn open_instance_pane(
         allow_pack_mod_changes: true,
         ..HostView::default()
     };
+    view.report_summary = report_versions(&view.client).into();
     configure(&mut view);
     ui.set_host_views(rows(vec![view]));
     let log_index = if let Some(log) = log {
@@ -356,17 +366,17 @@ pub(crate) fn client_case(ui: &AppWindow) {
         text: text.into(),
         done,
     };
-    // The text the report card copies, in the layout the summary uses.
-    let summary = format!(
-        "CaveStone\nIssue: {ISSUE}\n\nMinecraft: 1.20.1\nLoader: Forge 47.4.10\nMods: 64\nStorage: Persistent\n\nSteps:\n1. [x] Create a world with the default settings\n2. [x] Place a chest next to the spawn point and fill it\n3. [ ] Stop the world and start it again\n\nSeen again 2 times.\n\nNote:\n{NOTE}"
-    );
     open_surface(
         ui,
         Surface::Case,
         |view| {
+            view.report_summary = format!(
+                "{}\n\n## How to reproduce\n\n1. Create a world with the default settings\n2. Place a chest next to the spawn point and fill it\n3. Stop the world and start it again\n\nIssue: {ISSUE}",
+                report_versions(&view.client)
+            )
+            .into();
             view.client = InstanceRow {
                 issue_link: ISSUE.into(),
-                summary: summary.into(),
                 case_steps: rows(vec![
                     step(1, "Create a world with the default settings", true),
                     step(2, "Place a chest next to the spawn point and fill it", true),

@@ -2902,7 +2902,8 @@ export component AppWindow inherits Window {
                     create => { root.open-create-linked-server(root.column-host.id, root.column-host.client.name); }
                 }
                 if root.shows-host-column && root.column-host.kind == "client" : ReportCard {
-                    summary: root.column-host.client.summary;
+                    summary: root.column-host.report-summary;
+                    error: root.column-host.report-error;
                     copy(text) => { root.copy-text(text); }
                 }
                 if root.shows-host-column : BundleCard {

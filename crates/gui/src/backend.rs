@@ -121,6 +121,8 @@ pub enum Command {
     },
     /// Reads what happened to a host.
     LoadHostEvents(InstalledHost),
+    /// Writes the text an instance adds to a bug report.
+    LoadIssueSummary(InstanceId),
     /// Probes an executable the user named and gives a host's verdict on it.
     CheckHostJavaPath {
         host: InstalledHost,
@@ -2101,6 +2103,12 @@ pub enum Event {
     HostRuntime(HostRuntimeData),
     /// A host's Java, as [`Command::LoadHostJava`] read it.
     HostJava(Box<HostJavaData>),
+    /// An instance's bug report text, as [`Command::LoadIssueSummary`] wrote
+    /// it, or why it could not be written.
+    IssueSummary {
+        instance: InstanceId,
+        summary: Result<String, String>,
+    },
     /// What happened to a host, as [`Command::LoadHostEvents`] read it.
     HostEvents {
         host: InstalledHost,
@@ -7000,6 +7008,17 @@ fn run_worker(
             Command::LoadHostEvents(host) => {
                 let rows = crate::history_view::rows(&app.host_events(host), chrono::Local::now());
                 let _ = events.send(Event::HostEvents { host, rows });
+            }
+            Command::LoadIssueSummary(instance) => {
+                let summary = app.issue_summary(instance).map_err(|error| {
+                    tracing::warn!(
+                        message_id = error.message_id(),
+                        detail = %ErrorChain(&error),
+                        "the issue summary could not be written"
+                    );
+                    localized_error(&error)
+                });
+                let _ = events.send(Event::IssueSummary { instance, summary });
             }
             Command::LoadHostJava { host, choices } => {
                 let inventory = Arc::clone(&java_inventory);

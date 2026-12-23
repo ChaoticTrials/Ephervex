@@ -292,10 +292,18 @@ Open the **Case** tab, next to **Overview**, to write the case down:
 <ThemeScreenshot state="client-case" alt="The Case tab of an instance with two of three steps done, a note, a reproduced count, and the history" />
 
 The host page also has a **Copy summary for the issue** card. **Copy summary**
-copies plain text for a bug report: the name, the issue link, the Minecraft
-version, loader, mod count, storage, linked server, your steps with their
-done marks, and how often the bug was seen again. It contains no paths from
-your computer.
+copies Markdown for a bug report, in two sections:
+
+- **Versions** lists the Minecraft version, the loader and its build, and every
+  enabled mod with its version in a collapsible list. Disabled and missing mods
+  are left out. A mod whose version Ephervex cannot prove, such as a jar you
+  added by hand, is listed by file name as "version unknown".
+- **How to reproduce** lists your steps in order, followed by the issue link if
+  one is set. It is left out when there are no steps.
+
+The summary does not include the instance name, the note, the reproduced count,
+or any paths from your computer. It is built from what is on your computer,
+without contacting any service.
 
 </TabItem>
 <TabItem value="cli" label="CLI">

@@ -46,8 +46,6 @@ export struct InstanceRow {
     snapshot-deletion-note: string,
     // The issue or bug report the instance reproduces, empty when none is set.
     issue-link: string,
-    // What the instance contributes to a bug report, as plain text.
-    summary: string,
     id: string,
     name: string,
     minecraft: string,
@@ -1098,6 +1096,10 @@ export struct HostView {
     bundle-result: string,
     bundle-result-path: string,
     bundle-error: string,
+    // What a client adds to a bug report, as Markdown, and why it could not
+    // be written. Both empty until it has been read.
+    report-summary: string,
+    report-error: string,
 }
 
 // One pane: which host view it shows, on which surface, and where.

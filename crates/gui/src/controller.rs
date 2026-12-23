@@ -5863,6 +5863,24 @@ impl Workspace {
                 send(&self.commands, Command::LoadHostEvents(host));
             }
         }
+        self.request_issue_summary(None);
+    }
+
+    /// Asks for the bug report text of the instance whose report card can be
+    /// on screen, which is the only one in a single pane. `changed` limits
+    /// this to a change in that host.
+    fn request_issue_summary(&self, changed: Option<InstalledHost>) {
+        let Some((host, _)) = self.state.borrow().single_content() else {
+            return;
+        };
+        if changed.is_some_and(|changed| changed != host) {
+            return;
+        }
+        if let InstalledHost::Instance(instance) = host
+            && !self.importing.borrow().knows(instance)
+        {
+            send(&self.commands, Command::LoadIssueSummary(instance));
+        }
     }
 
     /// Whether `host` is an instance a pack import is still creating, or has
@@ -6297,6 +6315,22 @@ fn apply_pane_change(ui: &AppWindow, workspace: &Workspace, change: PaneChange) 
         }
         _ => {}
     }
+}
+
+/// Writes an instance's bug report text where its report card reads it.
+fn apply_issue_summary(
+    workspace: &Workspace,
+    instance: InstanceId,
+    summary: Result<String, String>,
+) {
+    let (text, error) = match summary {
+        Ok(text) => (text, String::new()),
+        Err(error) => (String::new(), error),
+    };
+    workspace.update(InstalledHost::Instance(instance), |view| {
+        view.report_summary = text.into();
+        view.report_error = error.into();
+    });
 }
 
 /// Writes what happened to a host into every pane showing it.
@@ -9413,6 +9447,10 @@ fn apply_event(
             unverifiable,
         } => apply_loader_change_plan(ui, instance, &version, unverifiable),
         Event::ManagedMods(data) => {
+            // The bug report text lists the mods that are on.
+            if let Some(host) = backend::parse_mod_host(&data.host_kind, &data.host) {
+                workspace.request_issue_summary(Some(host));
+            }
             // Kept with the host it belongs to, checked by kind as well as id,
             // so a server's list never lands in the panel of the instance it
             // is linked to. A host no pane shows keeps nothing; opening it
@@ -9730,6 +9768,9 @@ fn apply_event(
         }
         Event::HostJava(data) => java_runtime::apply_host_java(workspace, &data),
         Event::HostEvents { host, rows } => apply_host_events(workspace, host, &rows),
+        Event::IssueSummary { instance, summary } => {
+            apply_issue_summary(workspace, instance, summary);
+        }
         Event::HostJavaPathChecked { host, result } => {
             java_runtime::apply_path_checked(workspace, host, &result);
         }
@@ -11176,21 +11217,6 @@ fn apply_snapshot(
 }
 
 /// One instance as the list holds it.
-/// What the instance contributes to a bug report.
-fn instance_summary(item: &crate::presentation::InstancePresentation) -> String {
-    ephervex_core::issue_summary(&ephervex_core::IssueSummaryFacts {
-        name: &item.name,
-        issue_link: &item.issue_link,
-        minecraft: &item.minecraft,
-        loader: &item.loader,
-        mods: item.mods,
-        storage: &item.storage,
-        linked_servers: item.linked_servers,
-        paired_server: item.pair.as_ref().map_or("", |pair| pair.name.as_str()),
-        case: &item.case,
-    })
-}
-
 fn listed_instance(
     item: crate::presentation::InstancePresentation,
     groups: &[ephervex_core::InstanceGroup],
@@ -11202,7 +11228,6 @@ fn listed_instance(
         .and_then(|group| groups.iter().position(|candidate| candidate.id == group.id))
         .map_or(-1, to_i32);
     let last_run = backend::format_last_run(item.last_launched_at, now);
-    let summary = instance_summary(&item);
     let connect = item.launch_and_connect.first();
     let row = InstanceRow {
         snapshot_deletion_note: item.snapshot_deletion_note.into(),
@@ -11270,7 +11295,6 @@ fn listed_instance(
         case_done: to_i32(item.case.steps.iter().filter(|step| step.done).count()),
         case_note: item.case.note.as_str().into(),
         issue_link: item.issue_link.as_str().into(),
-        summary: summary.into(),
         case_reproduced: i32::try_from(item.case.reproduced).unwrap_or(i32::MAX),
         group_id: group.map_or_else(SharedString::default, |group| group.id.to_string().into()),
         group_name: group.map_or_else(SharedString::default, |group| group.name.as_str().into()),
@@ -16601,14 +16625,16 @@ mod tests {
                 failure: Some("replacement failed".to_owned()),
             },
         );
-        // The shown hosts also read their Java and history again; only
-        // diagnoses count here.
+        // The shown hosts also read their Java, history, and report text
+        // again; only diagnoses count here.
         let sent: Vec<_> = commands
             .try_iter()
             .filter(|command| {
                 !matches!(
                     command,
-                    Command::LoadHostJava { .. } | Command::LoadHostEvents(_)
+                    Command::LoadHostJava { .. }
+                        | Command::LoadHostEvents(_)
+                        | Command::LoadIssueSummary(_)
                 )
             })
             .collect();
@@ -16802,6 +16828,79 @@ mod tests {
                 .try_iter()
                 .any(|command| matches!(command, Command::LoadHostEvents(asked) if asked == host))
         );
+    }
+
+    fn asked_for_summary(commands: &std::sync::mpsc::Receiver<Command>) -> Vec<InstanceId> {
+        commands
+            .try_iter()
+            .filter_map(|command| match command {
+                Command::LoadIssueSummary(instance) => Some(instance),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_the_instance_alone_on_screen_is_asked_for_its_summary() {
+        let ui = test_window();
+        let (workspace, commands) = test_workspace_sending(&ui);
+        let (client, server) = (client_host(), server_host());
+        let InstalledHost::Instance(instance) = client else {
+            panic!("a client host");
+        };
+
+        workspace.open(&ui, client, Surface::Overview);
+        assert_eq!(asked_for_summary(&commands), [instance]);
+
+        workspace.show_pair(&ui, client, server);
+        assert_eq!(asked_for_summary(&commands), []);
+    }
+
+    #[test]
+    fn a_change_to_the_shown_instances_mods_reads_its_summary_again() {
+        let ui = test_window();
+        let (workspace, commands) = test_workspace_sending(&ui);
+        let client = client_host();
+        let InstalledHost::Instance(instance) = client else {
+            panic!("a client host");
+        };
+        workspace.open(&ui, client, Surface::Mods);
+        asked_for_summary(&commands);
+
+        let mods_of = |host: InstalledHost| {
+            Event::ManagedMods(backend::ManagedModsData {
+                host: host.id(),
+                host_kind: host.kind().to_owned(),
+                mods: Vec::new(),
+                mods_are_the_users: true,
+                notice: String::new(),
+                partial: false,
+                lookup: 0,
+            })
+        };
+        deliver_event(&ui, &workspace, mods_of(client_host()));
+        assert_eq!(asked_for_summary(&commands), [], "another instance");
+        deliver_event(&ui, &workspace, mods_of(client));
+        assert_eq!(asked_for_summary(&commands), [instance]);
+    }
+
+    #[test]
+    fn a_summary_reaches_the_shown_instance_and_a_failure_replaces_it() {
+        let ui = test_window();
+        let (workspace, client, _) = listed_workspace(&ui);
+        let InstalledHost::Instance(instance) = client else {
+            panic!("a client host");
+        };
+        workspace.open(&ui, client, Surface::Overview);
+
+        let summary = Ok("## Versions".to_owned());
+        deliver_event(&ui, &workspace, Event::IssueSummary { instance, summary });
+        assert_eq!(first_view(&ui).report_summary, "## Versions");
+
+        let summary = Err("unreadable".to_owned());
+        deliver_event(&ui, &workspace, Event::IssueSummary { instance, summary });
+        assert_eq!(first_view(&ui).report_summary, "");
+        assert_eq!(first_view(&ui).report_error, "unreadable");
     }
 
     #[test]
@@ -20344,11 +20443,6 @@ mod tests {
         let row = listed_instance(item, &[], chrono::Utc::now(), chrono::Utc::now()).row;
 
         assert_eq!(row.issue_link, "https://example.com/issues/7");
-        assert!(
-            row.summary.contains("Issue: https://example.com/issues/7"),
-            "the summary names the issue: {}",
-            row.summary
-        );
     }
 
     #[test]
