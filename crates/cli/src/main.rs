@@ -1508,6 +1508,12 @@ enum InstanceCommand {
         #[command(subcommand)]
         action: Option<CaseAction>,
     },
+    /// Print the summary of an instance for a bug report.
+    ///
+    /// The summary is Markdown with the Minecraft version, the loader, and
+    /// every enabled mod. When the case has steps, it also lists how to
+    /// reproduce the bug and the issue link. `--json` reports it as `summary`.
+    Summary { id: InstanceId },
 }
 
 /// What a case command changes.
@@ -2840,6 +2846,17 @@ async fn run_instance_command(
         }
         InstanceCommand::Case { id, action } => {
             run_instance_case(app, *id, action.as_ref(), json)?;
+        }
+        InstanceCommand::Summary { id } => {
+            let summary = app.issue_summary(*id)?;
+            if json {
+                print_json(&serde_json::json!({
+                    "id": id.to_string(),
+                    "summary": summary,
+                }));
+            } else {
+                outln!("{summary}");
+            }
         }
     }
     Ok(())

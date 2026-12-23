@@ -227,3 +227,25 @@ fn what_happened_to_an_instance_is_listed_oldest_first() {
     assert!(text.contains("created  temporary"), "{text}");
     assert!(text.contains("reproduced  1"), "{text}");
 }
+
+#[test]
+fn the_summary_for_a_bug_report_lists_the_versions_and_the_steps() {
+    let sandbox = Sandbox::new();
+    let id = sandbox.create("Alpha");
+
+    let before = stdout(&sandbox.ok(&["instance", "summary", &id]));
+    assert_eq!(
+        before,
+        "## Versions\n\n- Minecraft: 1.20.1\n- Loader: Vanilla\n- Mods: none\n"
+    );
+
+    sandbox.ok(&["instance", "case", &id, "add-step", "Place a belt"]);
+    let json = sandbox.json(&["--json", "instance", "summary", &id]);
+    assert_eq!(json["id"], id.as_str());
+    let summary = json["summary"].as_str().expect("summary");
+    assert!(
+        summary.ends_with("## How to reproduce\n\n1. Place a belt"),
+        "{summary}"
+    );
+    assert!(!summary.contains("Alpha"), "{summary}");
+}
