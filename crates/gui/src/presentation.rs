@@ -1356,6 +1356,16 @@ impl RelationRowPresentation {
             },
         }
     }
+
+    /// One mod that names the open one. The open mod does not need it, so only
+    /// a conflict with it is worth noticing.
+    fn dependent(related: &RelatedMod, declared: &BTreeMap<String, DeclaredProject>) -> Self {
+        let row = Self::new(related, declared);
+        Self {
+            attention: row.attention && related.kind == ModRelationKind::Incompatible,
+            ..row
+        }
+    }
 }
 
 /// What to call a relation.
@@ -1435,7 +1445,7 @@ impl ModRelationPresentation {
             required_by: relations
                 .required_by
                 .iter()
-                .map(|related| RelationRowPresentation::new(related, declared))
+                .map(|related| RelationRowPresentation::dependent(related, declared))
                 .collect(),
             // Only the outgoing side depends on this mod's catalog having been
             // asked. What other mods name is recorded on their entries, and is
@@ -2316,6 +2326,41 @@ mod tests {
             "the optional one is only stated"
         );
         assert!(view.requires[1].attention, "the required one is a warning");
+    }
+
+    #[test]
+    fn a_mod_that_is_off_is_a_warning_where_it_is_required_and_not_where_it_requires() {
+        for presence in [ModPresence::Disabled, ModPresence::Missing] {
+            let off = related("Other.jar", ModRelationKind::Required, Some(presence));
+            let view = ModRelationPresentation::new(
+                &ephervex_core::ModRelations {
+                    target: impacted("LibX.jar", 0),
+                    requires: vec![off.clone()],
+                    required_by: vec![off],
+                },
+                &BTreeMap::new(),
+            );
+            assert!(view.requires[0].attention, "{presence:?}");
+            assert!(!view.required_by[0].attention, "{presence:?}");
+            assert_eq!(view.required_by[0].presence, presence);
+        }
+    }
+
+    #[test]
+    fn a_loading_mod_that_declares_this_one_incompatible_is_a_warning() {
+        let view = ModRelationPresentation::new(
+            &ephervex_core::ModRelations {
+                target: impacted("LibX.jar", 0),
+                requires: Vec::new(),
+                required_by: vec![related(
+                    "Clashing.jar",
+                    ModRelationKind::Incompatible,
+                    Some(ModPresence::Installed),
+                )],
+            },
+            &BTreeMap::new(),
+        );
+        assert!(view.required_by[0].attention);
     }
 
     #[test]
