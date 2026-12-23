@@ -85,6 +85,44 @@ fn home_search_and_filters_share_one_row_inside_the_column() {
 }
 
 #[test]
+fn filter_panel_chips_keep_their_shadow_and_show_their_state_by_their_fill() {
+    const CHIPS: [&str; 4] = [
+        "gui-all",
+        "gui-temporary",
+        "gui-persistent",
+        "gui-favorites-only",
+    ];
+    let ui = support::test_window();
+    ui.set_loading(false);
+    ui.set_instance_filters_open(true);
+    for (name, palette) in support::built_in_palettes(&ui) {
+        ui.global::<Theme>().set_palette(palette);
+        let show = |filter: &str, favorites: bool| {
+            ui.set_instance_filter(filter.into());
+            ui.set_instance_favorites_only(favorites);
+            settle(&ui);
+            support::fills_over_hard_shadows(&ui, &CHIPS, name)
+        };
+        let all = show("all", false);
+        let temporary = show("temporary", true);
+        let persistent = show("persistent", false);
+
+        for (chip, on, off) in [
+            (0, &all, &temporary),
+            (1, &temporary, &all),
+            (2, &persistent, &all),
+            (3, &temporary, &all),
+        ] {
+            assert_ne!(
+                on[chip], off[chip],
+                "{} looks the same on and off in {name}",
+                CHIPS[chip]
+            );
+        }
+    }
+}
+
+#[test]
 fn the_filter_toggle_opens_the_panel_and_carries_the_count_of_choices() {
     let ui = tight();
     ui.set_instance_favorites_only(true);

@@ -7,12 +7,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use ephervex_gui::ui::{
-    AppWindow, GuiI18n, HostView, InstanceRow, ModRows, ServerRow, Theme, WorkspacePaneRow,
-    WorkspaceSurfaceRow,
+    AppWindow, BuiltInPalettes, GuiI18n, HostView, InstanceRow, ModRows, ServerRow, Theme,
+    ThemePalette, WorkspacePaneRow, WorkspaceSurfaceRow,
 };
 use ephervex_gui::workspace_layout::Surface;
 use ephervex_i18n::{Arg, lookup, lookup_args};
-use i_slint_backend_testing::{TestingBackend, TestingBackendOptions};
+use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptions};
 use slint::{ComponentHandle, Model, ModelRc, PhysicalSize, VecModel};
 
 fn surfaces(surfaces: &[Surface]) -> ModelRc<WorkspaceSurfaceRow> {
@@ -295,4 +295,52 @@ pub(crate) fn follow_acknowledgements(ui: &AppWindow) {
             });
         }
     });
+}
+
+/// Every built-in palette, by the name an assertion reports.
+pub(crate) fn built_in_palettes(ui: &AppWindow) -> [(&'static str, ThemePalette); 6] {
+    let palettes = ui.global::<BuiltInPalettes>();
+    [
+        ("workbench", palettes.get_workbench()),
+        ("workbench-dark", palettes.get_workbench_dark()),
+        ("halloween", palettes.get_halloween()),
+        ("christmas", palettes.get_christmas()),
+        ("pride", palettes.get_pride()),
+        ("april-fools", palettes.get_april_fools()),
+    ]
+}
+
+/// Renders the window, checks the hard shadow under each control named by its
+/// accessible label, and returns the color of each one's fill.
+pub(crate) fn fills_over_hard_shadows(
+    ui: &AppWindow,
+    names: &[&str],
+    palette: &str,
+) -> Vec<[u8; 3]> {
+    slint::platform::update_timers_and_animations();
+    let image = ui.window().take_snapshot().expect("render");
+    let pixel = |x: f32, y: f32| {
+        // Positions inside the window are small and not negative.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let (x, y) = (x as u32, y as u32);
+        let at = image.as_slice()[(y * image.width() + x) as usize];
+        [at.r, at.g, at.b]
+    };
+    let shadow = ui.global::<Theme>().get_shadow_hard();
+    let shadow = [shadow.red(), shadow.green(), shadow.blue()];
+    names
+        .iter()
+        .map(|&name| {
+            let control = ElementHandle::find_by_accessible_label(ui, &lookup(name))
+                .find(|element| element.size().width > 0.0)
+                .expect(name);
+            let (at, size) = (control.absolute_position(), control.size());
+            assert_eq!(
+                pixel(at.x + size.width / 2.0, at.y + size.height + 1.0),
+                shadow,
+                "{name} has no hard shadow in {palette}"
+            );
+            pixel(at.x + 5.0, at.y + size.height / 2.0)
+        })
+        .collect()
 }

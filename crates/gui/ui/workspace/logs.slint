@@ -11,7 +11,7 @@ import { Theme } from "../theme.slint";
 import { LogOutput } from "log-output.slint";
 
 // One log level in the toolbar: its name and how many records have it. It
-// takes the level's own fill while it is shown and sits back while it is not.
+// takes the level's own fill while it is shown and mutes its label while it is not.
 component LevelChip inherits Rectangle {
     in property <string> text;
     in property <int> count;
@@ -30,9 +30,8 @@ component LevelChip inherits Rectangle {
         width: root.width;
         height: root.height;
         radius: Theme.small-radius;
-        lift: root.selected ? Theme.shadow-offset-small : 0px;
+        lift: Theme.shadow-offset-small;
         fill: root.selected ? root.tone : area.has-hover ? Theme.elevated : Theme.surface;
-        animate lift { duration: 80ms; }
         label := Text {
             text: root.text + " " + root.count;
             color: root.selected ? Theme.text : Theme.text-muted;
@@ -148,7 +147,7 @@ export component LiveLogViewer inherits Rectangle {
                 LevelChip { text: "DEBUG"; count: root.debug-count; tone: Theme.well; accessible-name: GuiI18n.text("gui-filter-debug"); selected: root.debug-enabled; clicked => { root.set-level("debug", !root.debug-enabled); } }
                 LevelChip { text: "TRACE"; count: root.trace-count; tone: Theme.well; accessible-name: GuiI18n.text("gui-filter-trace"); selected: root.trace-enabled; clicked => { root.set-level("trace", !root.trace-enabled); } }
                 LevelChip { text: "FATAL"; count: root.fatal-count; tone: Theme.danger-soft; accessible-name: GuiI18n.text("gui-filter-fatal"); selected: root.fatal-enabled; clicked => { root.set-level("fatal", !root.fatal-enabled); } }
-                LevelChip { text: GuiI18n.text("gui-log-level-other"); count: root.other-count; tone: Theme.elevated; accessible-name: GuiI18n.text("gui-filter-other"); selected: root.other-enabled; clicked => { root.set-level("other", !root.other-enabled); } }
+                LevelChip { text: GuiI18n.text("gui-log-level-other"); count: root.other-count; tone: Theme.well; accessible-name: GuiI18n.text("gui-filter-other"); selected: root.other-enabled; clicked => { root.set-level("other", !root.other-enabled); } }
                 Rectangle { horizontal-stretch: 1; }
             }
             }

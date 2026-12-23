@@ -602,9 +602,8 @@ export component FilterChip inherits Rectangle {
         width: root.width;
         height: root.height;
         radius: Theme.small-radius;
-        lift: root.selected ? Theme.shadow-offset-small : 0px;
+        lift: Theme.shadow-offset-small;
         fill: root.selected ? Theme.selection-strong : area.has-hover ? Theme.elevated : Theme.surface;
-        animate lift { duration: 80ms; }
         label := Text {
             text: root.text;
             color: Theme.text;

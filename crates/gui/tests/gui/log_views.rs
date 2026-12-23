@@ -12,7 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use ephervex_gui::ui::{
-    AppWindow, DiagnosticRow, GuiI18n, InstanceRow, LogChunk, LogView, ServerRow,
+    AppWindow, DiagnosticRow, GuiI18n, InstanceRow, LogChunk, LogView, ServerRow, Theme,
 };
 use ephervex_i18n::{Arg, lookup, lookup_args};
 use i_slint_backend_testing::{
@@ -279,6 +279,56 @@ impl GrowingLog {
 
     fn newest(&self) -> String {
         format!("line {}", self.next.get() - 1)
+    }
+}
+
+#[test]
+fn log_chips_keep_their_shadow_and_show_their_state_by_their_fill() {
+    // The chips that pick the source keep their state here; the rest are switched.
+    const SOURCES: usize = 3;
+    const CHIPS: [&str; 12] = [
+        "gui-server-captured-output",
+        "gui-log-files",
+        "gui-crash-reports",
+        "gui-wrap-lines",
+        "gui-filter-all-levels",
+        "gui-filter-error",
+        "gui-filter-warn",
+        "gui-filter-info",
+        "gui-filter-debug",
+        "gui-filter-trace",
+        "gui-filter-fatal",
+        "gui-filter-other",
+    ];
+    let ui = window();
+    server_logs(&ui);
+    for (name, palette) in support::built_in_palettes(&ui) {
+        ui.global::<Theme>().set_palette(palette);
+        let filtered = |enabled: bool| {
+            move |view: &mut LogView| {
+                view.wrap_lines = enabled;
+                view.trace_enabled = enabled;
+                view.debug_enabled = enabled;
+                view.info_enabled = enabled;
+                view.warn_enabled = enabled;
+                view.error_enabled = enabled;
+                view.fatal_enabled = enabled;
+                view.other_enabled = enabled;
+            }
+        };
+        set_view(&ui, filtered(false));
+        settle(&ui);
+        let off = support::fills_over_hard_shadows(&ui, &CHIPS, name);
+        set_view(&ui, filtered(true));
+        settle(&ui);
+        let on = support::fills_over_hard_shadows(&ui, &CHIPS, name);
+
+        for (index, chip) in CHIPS.iter().enumerate().skip(SOURCES) {
+            assert_ne!(
+                off[index], on[index],
+                "{chip} looks the same on and off in {name}"
+            );
+        }
     }
 }
 
