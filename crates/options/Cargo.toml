@@ -12,7 +12,6 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
-ephervex-model.workspace = true
 # Release ordering has one owner; the fallback to an earlier release's data
 # compares versions with its identifier type.
 ephervex-minecraft.workspace = true

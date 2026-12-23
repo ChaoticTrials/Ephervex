@@ -1535,7 +1535,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1565,7 +1564,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "uuid",
  "zip",
 ]
@@ -1657,7 +1655,6 @@ dependencies = [
  "tokio",
  "toml 1.1.8+spec-1.1.0",
  "tracing",
- "tracing-subscriber",
  "x11rb",
  "zip",
 ]
@@ -1781,7 +1778,6 @@ version = "1.2.0"
 dependencies = [
  "ephervex-download",
  "ephervex-minecraft",
- "ephervex-model",
  "ephervex-storage",
  "reqwest",
  "rustix 1.1.6",

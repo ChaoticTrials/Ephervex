@@ -29,7 +29,6 @@ chrono.workspace = true
 copypasta.workspace = true
 rfd.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 # User theme files in the themes folder. See `theme_files`.
 toml.workspace = true
 
